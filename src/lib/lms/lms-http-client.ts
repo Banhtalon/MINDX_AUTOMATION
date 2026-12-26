@@ -71,6 +71,7 @@ export const MINDX_LOGIN_WITH_USERNAME_MUTATION = `
 
 export interface FindAllStudentWorksOptions {
   timeoutMs?: number;
+  noPlaywrightBootstrap?: boolean;
   classSessionId?: string;
   studentId?: string;
   classSessionIds?: string[];
@@ -166,6 +167,61 @@ export interface TeacherScheduleSlotMapResult {
   slotIdsByClassCode: Map<string, Set<string>>;
   upcomingSlotIdsByClassCode: Map<string, Set<string>>;
 }
+
+export interface LmsTeacherDirectoryEntry {
+  id: string;
+  fullName: string;
+  username: string;
+  workEmail: string;
+  isActive: boolean;
+}
+
+export interface LmsTeachersDirectoryResult {
+  teachers: LmsTeacherDirectoryEntry[];
+  directoryComplete: boolean;
+  pagesFetched: number;
+  totalReported?: number;
+  error?: string;
+}
+
+const LMS_WORK_EMAIL_REGEX = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+function sanitizeValidatedWorkEmail(raw: unknown): string {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean || clean.length > 254 || /[\r\n\s]/.test(clean)) return "";
+  return LMS_WORK_EMAIL_REGEX.test(clean) ? clean : "";
+}
+
+const LMS_TEACHERS_DIRECTORY_QUERY_WITH_PAGINATION = `
+  query LmsTeachersDirectory($centres: [String], $pageIndex: Int) {
+    teachers(payload: { centres_in: $centres, pageIndex: $pageIndex, itemsPerPage: 100 }) {
+      data {
+        id
+        fullName
+        username
+        email
+        isActive
+      }
+      pagination {
+        total
+      }
+    }
+  }
+`;
+
+const LMS_TEACHERS_DIRECTORY_QUERY_NO_PAGINATION = `
+  query LmsTeachersDirectory($centres: [String], $pageIndex: Int) {
+    teachers(payload: { centres_in: $centres, pageIndex: $pageIndex, itemsPerPage: 100 }) {
+      data {
+        id
+        fullName
+        username
+        email
+        isActive
+      }
+    }
+  }
+`;
 
 const TEACHER_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
 const TEACHER_SCHEDULE_CACHE_TTL_MS = 2 * 60 * 1000;
@@ -5275,6 +5331,7 @@ export class LmsHttpClient {
           variables,
           operationName: minimal ? "AdminFindWorksMinimal" : "AdminFindWorks",
           timeoutMs: options?.timeoutMs,
+          noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
         });
 
       try {
@@ -5577,7 +5634,7 @@ export class LmsHttpClient {
   public async findClassesMissAttendOrComment(
     role: LmsAuthRole,
     variables: Record<string, unknown>,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; noPlaywrightBootstrap?: boolean }
   ): Promise<{ data: any[]; error?: string }> {
     const activeSecrets = [resolveLmsCredentialsForRole(role).password];
     let res = await this.gql<any>({
@@ -5586,6 +5643,7 @@ export class LmsHttpClient {
       variables,
       operationName: "classesMissAttendOrComment",
       timeoutMs: options?.timeoutMs,
+      noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
     });
 
     if (
@@ -5598,6 +5656,7 @@ export class LmsHttpClient {
         variables,
         operationName: "classesMissAttendOrCommentMinimal",
         timeoutMs: options?.timeoutMs,
+        noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
       });
     }
 
@@ -5620,7 +5679,7 @@ export class LmsHttpClient {
   public async getTeacherByUserId(
     role: LmsAuthRole,
     userId: string,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; noPlaywrightBootstrap?: boolean }
   ): Promise<{
     id: string;
     username?: string;
@@ -5636,6 +5695,7 @@ export class LmsHttpClient {
       variables: { user: cleanUser },
       operationName: "teacherByUserId",
       timeoutMs: options?.timeoutMs,
+      noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
     });
     if (Array.isArray(res.errors) && res.errors.length > 0) {
       return null;
@@ -5645,11 +5705,13 @@ export class LmsHttpClient {
 
   public async getTeacherProfileByCurrentToken(
     role: LmsAuthRole = "TEACHER",
-    options?: { timeoutMs?: number; forceRefresh?: boolean }
+    options?: { timeoutMs?: number; forceRefresh?: boolean; noPlaywrightBootstrap?: boolean }
   ): Promise<TeacherProfileByTokenResult | null> {
     ensureQueueNotStopped();
     try {
-      const tokenRec = await this.getValidTokenRecord(role);
+      const tokenRec = await this.getValidTokenRecord(role, {
+        noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
+      });
       const userId = String(tokenRec?.userId || "").trim();
       if (!userId) return null;
 
@@ -5670,6 +5732,7 @@ export class LmsHttpClient {
 
       const rawTeacher = await this.getTeacherByUserId(role, userId, {
         timeoutMs: options?.timeoutMs,
+        noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
       });
       const tid = String(rawTeacher?.id || "").trim();
       if (!tid) return null;
@@ -5695,6 +5758,300 @@ export class LmsHttpClient {
         throw err;
       }
       return null;
+    }
+  }
+
+  /**
+   * Fetches the paginated LMS Teacher Directory scoped strictly to the specified `centreIds`.
+   * - Fail-closed on empty `centreIds` (never treats unscoped directory as verified/complete).
+   * - Queries ONLY work `email` (never `personalEmail`).
+   * - Falls back cleanly if the GraphQL schema rejects `pagination { total }`.
+   * - Marks `directoryComplete = true` ONLY when zero GraphQL errors occurred and pagination
+   *   terminally proved the end of the result set (`items.length < 100` or `collected >= total`).
+   * - Respects `options.noPlaywrightBootstrap` so background HTTP-only sync never launches Playwright.
+   */
+  public async fetchTeachersDirectory(
+    role: LmsAuthRole,
+    centreIds: string[],
+    options?: {
+      timeoutMs?: number;
+      noPlaywrightBootstrap?: boolean;
+      maxPages?: number;
+    }
+  ): Promise<LmsTeachersDirectoryResult> {
+    const cleanCentres = dedupeNonEmptyStrings(centreIds);
+    if (cleanCentres.length === 0) {
+      return {
+        teachers: [],
+        directoryComplete: false,
+        pagesFetched: 0,
+        error:
+          "Thiếu phạm vi cơ sở (centreIds) khi tải danh bạ giáo viên LMS — bắt buộc chỉ định ít nhất 1 mã cơ sở.",
+      };
+    }
+
+    const ITEMS_PER_PAGE = 100;
+    const rawMaxPages = options?.maxPages;
+    const maxPages =
+      rawMaxPages !== undefined && Number.isFinite(Number(rawMaxPages))
+        ? Math.max(1, Math.min(50, Math.floor(Number(rawMaxPages))))
+        : 10;
+    const activeSecrets = [resolveLmsCredentialsForRole(role).password];
+    const queryVariants = [
+      LMS_TEACHERS_DIRECTORY_QUERY_WITH_PAGINATION,
+      LMS_TEACHERS_DIRECTORY_QUERY_NO_PAGINATION,
+    ];
+
+    const isGraphqlSchemaFieldError = (errors?: any[]): boolean => {
+      if (!Array.isArray(errors) || errors.length === 0) return false;
+      const combined = errors.map((e) => String(e?.message || "")).join(" | ");
+      return /cannot query field|unknown field|unknown argument|did you mean|field .* doesn'?t exist|not defined by type|graphql_validation_failed/i.test(
+        combined
+      );
+    };
+
+    const extractDirectoryTotal = (conn: any): number | undefined => {
+      const raw = conn?.pagination?.total;
+      if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") {
+        return undefined;
+      }
+      const n = Number(raw);
+      return Number.isInteger(n) && n >= 0 ? n : undefined;
+    };
+
+    const collected: LmsTeacherDirectoryEntry[] = [];
+    const seenIds = new Set<string>();
+    let pagesFetched = 0;
+    let totalReported: number | undefined = undefined;
+    let activeVariantIdx = 0;
+    let skippedMissingIdCount = 0;
+
+    try {
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+        ensureQueueNotStopped();
+        let res = await this.gql<any>({
+          role,
+          query: queryVariants[activeVariantIdx],
+          variables: {
+            centres: cleanCentres,
+            pageIndex,
+          },
+          operationName: "LmsTeachersDirectory",
+          timeoutMs: options?.timeoutMs,
+          noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
+        });
+
+        while (
+          pageIndex === 0 &&
+          activeVariantIdx + 1 < queryVariants.length &&
+          Array.isArray(res.errors) &&
+          res.errors.length > 0 &&
+          isGraphqlSchemaFieldError(res.errors)
+        ) {
+          activeVariantIdx++;
+          res = await this.gql<any>({
+            role,
+            query: queryVariants[activeVariantIdx],
+            variables: {
+              centres: cleanCentres,
+              pageIndex,
+            },
+            operationName: "LmsTeachersDirectory",
+            timeoutMs: options?.timeoutMs,
+            noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
+          });
+        }
+
+        if (Array.isArray(res.errors) && res.errors.length > 0) {
+          return {
+            teachers: collected,
+            directoryComplete: false,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+            error: redactSecrets(
+              String(res.errors[0]?.message || "GraphQL teachers directory error"),
+              activeSecrets
+            ),
+          };
+        }
+
+        if (typeof res.status === "number" && (res.status < 200 || res.status >= 300)) {
+          return {
+            teachers: collected,
+            directoryComplete: false,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+            error: `HTTP ${res.status} khi tải danh bạ giáo viên LMS (teachers).`,
+          };
+        }
+
+        const conn = res.data?.teachers;
+        const pageList = conn?.data;
+        if (!conn || typeof conn !== "object" || !Array.isArray(pageList)) {
+          return {
+            teachers: collected,
+            directoryComplete: false,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+            error: "Phản hồi danh bạ giáo viên LMS (teachers.data) không hợp lệ.",
+          };
+        }
+
+        pagesFetched++;
+        const pageTotal = extractDirectoryTotal(conn);
+        if (pageTotal !== undefined) {
+          totalReported =
+            totalReported === undefined ? pageTotal : Math.max(totalReported, pageTotal);
+        }
+
+        let addedOnThisPage = 0;
+        for (const item of pageList) {
+          if (!item || typeof item !== "object") {
+            skippedMissingIdCount++;
+            continue;
+          }
+          const id = String((item as any).id ?? "").trim();
+          if (!id) {
+            skippedMissingIdCount++;
+            continue;
+          }
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+          collected.push({
+            id,
+            fullName: String((item as any).fullName ?? "").normalize("NFC").trim(),
+            username: String((item as any).username ?? "").trim(),
+            workEmail: sanitizeValidatedWorkEmail((item as any).email),
+            isActive:
+              (item as any).isActive !== false &&
+              (item as any).isActive !== 0 &&
+              String((item as any).isActive ?? "").trim().toLowerCase() !== "false",
+          });
+          addedOnThisPage++;
+        }
+
+        if (skippedMissingIdCount > 0) {
+          return {
+            teachers: collected,
+            directoryComplete: false,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+            error: `Danh bạ giáo viên LMS có ${skippedMissingIdCount} bản ghi thiếu mã giáo viên (id) — không thể xác nhận đầy đủ.`,
+          };
+        }
+
+        const makeEmptyDirectoryResult = (): LmsTeachersDirectoryResult => ({
+          teachers: [],
+          directoryComplete: false,
+          pagesFetched,
+          ...(totalReported !== undefined ? { totalReported } : {}),
+          error:
+            "Danh bạ giáo viên LMS trả về 0 giáo viên cho cơ sở này — từ chối xác nhận đầy đủ để bảo vệ danh bạ đã lưu.",
+        });
+
+        if (totalReported !== undefined && collected.length >= totalReported) {
+          if (collected.length === 0) {
+            return makeEmptyDirectoryResult();
+          }
+          return {
+            teachers: collected,
+            directoryComplete: true,
+            pagesFetched,
+            totalReported,
+          };
+        }
+
+        if (pageList.length === 0) {
+          if (totalReported !== undefined && collected.length < totalReported) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              totalReported,
+              error: `Danh bạ giáo viên LMS chưa đủ (${collected.length}/${totalReported}) — trang ${pageIndex} trả rỗng sớm.`,
+            };
+          }
+          if (collected.length === 0) {
+            return makeEmptyDirectoryResult();
+          }
+          return {
+            teachers: collected,
+            directoryComplete: true,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+          };
+        }
+
+        if (addedOnThisPage === 0) {
+          return {
+            teachers: collected,
+            directoryComplete: false,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+            error: `Phân trang danh bạ giáo viên LMS bị lặp dữ liệu tại trang ${pageIndex} (thu được ${collected.length}${totalReported !== undefined ? `/${totalReported}` : ""} giáo viên).`,
+          };
+        }
+
+        if (pageList.length < ITEMS_PER_PAGE) {
+          if (totalReported !== undefined && collected.length < totalReported) {
+            continue;
+          }
+          if (collected.length === 0) {
+            return makeEmptyDirectoryResult();
+          }
+          return {
+            teachers: collected,
+            directoryComplete: true,
+            pagesFetched,
+            ...(totalReported !== undefined ? { totalReported } : {}),
+          };
+        }
+      }
+
+      if (totalReported !== undefined && collected.length >= totalReported) {
+        if (collected.length === 0) {
+          return {
+            teachers: [],
+            directoryComplete: false,
+            pagesFetched,
+            totalReported,
+            error:
+              "Danh bạ giáo viên LMS trả về 0 giáo viên cho cơ sở này — từ chối xác nhận đầy đủ để bảo vệ danh bạ đã lưu.",
+          };
+        }
+        return {
+          teachers: collected,
+          directoryComplete: true,
+          pagesFetched,
+          totalReported,
+        };
+      }
+
+      return {
+        teachers: collected,
+        directoryComplete: false,
+        pagesFetched,
+        ...(totalReported !== undefined ? { totalReported } : {}),
+        error: `Phân trang danh bạ giáo viên LMS chạm giới hạn ${maxPages} trang (thu được ${collected.length}${totalReported !== undefined ? `/${totalReported}` : ""} giáo viên, chưa xác nhận đủ danh bạ).`,
+      };
+    } catch (err) {
+      if (
+        isQueueStoppedError(err) ||
+        isLmsAuthFailureError(err) ||
+        isLmsTransientAuthError(err)
+      ) {
+        throw err;
+      }
+      return {
+        teachers: collected,
+        directoryComplete: false,
+        pagesFetched,
+        ...(totalReported !== undefined ? { totalReported } : {}),
+        error: redactSecrets(
+          err instanceof Error ? err.message : String(err || "Unknown error"),
+          activeSecrets
+        ),
+      };
     }
   }
 
@@ -5858,7 +6215,12 @@ export class LmsHttpClient {
   public async findStudentLettersByClass(
     role: LmsAuthRole,
     lmsClassId: string,
-    options?: { timeoutMs?: number; itemsPerPage?: number; maxPages?: number }
+    options?: {
+      timeoutMs?: number;
+      itemsPerPage?: number;
+      maxPages?: number;
+      noPlaywrightBootstrap?: boolean;
+    }
   ): Promise<{
     letters: any[];
     status: "COMPLETE" | "INCOMPLETE" | "ERROR";
@@ -6008,6 +6370,7 @@ export class LmsHttpClient {
           },
           operationName: "FindStudentLettersByClass",
           timeoutMs: options?.timeoutMs,
+          noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
         });
 
         // On page 0, gracefully fall back across optional schema fields (`pagination.total`, `total`, `classId`, `sourceContent`)
@@ -6030,6 +6393,7 @@ export class LmsHttpClient {
             },
             operationName: "FindStudentLettersByClass",
             timeoutMs: options?.timeoutMs,
+            noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
           });
         }
 

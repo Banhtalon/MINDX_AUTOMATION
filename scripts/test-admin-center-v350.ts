@@ -66,6 +66,22 @@ function collectSourceFiles(dir: string): string[] {
   return out;
 }
 
+const _v350TwoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
+const DEFAULT_CURRENT_SESSION_UTC_MS = Date.UTC(
+  _v350TwoDaysAgo.getUTCFullYear(),
+  _v350TwoDaysAgo.getUTCMonth(),
+  _v350TwoDaysAgo.getUTCDate(),
+  10,
+  0,
+  0
+);
+
+function formatUtcMsAsDmy(ms: number): string {
+  const d = new Date(ms + 7 * 3600_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
+}
+
 function makeCodingClassByIdGql(params: {
   lmsClassId: string;
   classCode: string;
@@ -75,6 +91,7 @@ function makeCodingClassByIdGql(params: {
   mainTeacher: string;
   students: Array<{ id: string; fullName: string }>;
   currentSessionNumber: number;
+  anchorCurrentSessionUtcMs?: number;
   attendancePresentIndices?: number[];
   missingCommentStudentIds?: string[];
   btvnUngradedForStudentId?: string;
@@ -86,10 +103,13 @@ function makeCodingClassByIdGql(params: {
   const presentSet = new Set(params.attendancePresentIndices || [0, 1]);
   const slots: any[] = [];
   const totalSlots = Math.max(14, params.currentSessionNumber);
+  const anchorMs = params.anchorCurrentSessionUtcMs ?? DEFAULT_CURRENT_SESSION_UTC_MS;
   for (let i = 0; i < totalSlots; i++) {
     const sn = i + 1;
     const occurred = sn <= params.currentSessionNumber;
-    const slotDate = new Date(Date.UTC(2026, 9, 1 + i * 7, 10, 0, 0)).toISOString();
+    const slotDate = new Date(
+      anchorMs + (sn - params.currentSessionNumber) * 7 * 86_400_000
+    ).toISOString();
     const studentAttendance = params.students.map((stu, stuIdx) => {
       if (!occurred) {
         return {
@@ -479,12 +499,44 @@ async function main() {
       <div class="regular-class" data-class-code="205ALHP-CODING12" data-instructor="Nguyễn Minh An" data-ta="Trần Bảo" data-session-number="12" data-special-event="CHECKPOINT" data-time="08:00-10:00">205ALHP-CODING12 Buổi 12</div>
       <div class="regular-class" data-class-code="205ALHP-ROB04" data-block="ROBOTICS" data-instructor="Lê Thị Cúc" data-session-number="4" data-special-event="CP1" data-time="14:00-16:00">205ALHP-ROB04 Buổi 4</div>
     `;
+    const {
+      getVietnamIsoWeek,
+      getIsoWeekDateRange,
+      getPreviousIsoWeek,
+    } = await import("../src/lib/admin-center/admin-teaching-scraper");
+    const fmtDmy = (iso: string) => {
+      const [y, m, d] = iso.split("-");
+      return `${d}/${m}/${y}`;
+    };
+    const curVnWeek = getVietnamIsoWeek();
+    const curIsoRange = getIsoWeekDateRange(curVnWeek.year, curVnWeek.week)!;
+    const prevIsoWeek = getPreviousIsoWeek(curVnWeek.week, curVnWeek.year)!;
+    const prevIsoRange = getIsoWeekDateRange(prevIsoWeek.year, prevIsoWeek.week)!;
+    const curSessDmy = formatUtcMsAsDmy(DEFAULT_CURRENT_SESSION_UTC_MS);
+    const curDlDmy = formatUtcMsAsDmy(DEFAULT_CURRENT_SESSION_UTC_MS + 86_400_000);
     const sampleCheckHtml = `
+      <header class="cs-topbar"><div class="cs-brand-sub">Tuần ${curVnWeek.week} (${fmtDmy(curIsoRange.mondayIso)} - ${fmtDmy(curIsoRange.sundayIso)})</div></header>
+      <input id="week-input" value="${curVnWeek.week}"><input id="year-input" value="${curVnWeek.year}">
+      <script>const selectedWeek = ${curVnWeek.week}; const selectedYear = ${curVnWeek.year};</script>
       <table><thead><tr><th>STT</th><th>Mã lớp</th><th>Buổi</th><th>Ngày học</th><th>Giảng viên chính</th><th>Trợ giảng</th><th>Khối</th><th>Deadline Zalo</th><th>NX Zalo</th><th>Deadline LMS</th><th>NX LMS</th><th>Mô tả vấn đề</th><th>Ghi chú</th><th>Tình trạng đánh giá</th></tr></thead>
       <tbody>
-        <tr><td>1</td><td>205ALHP-CODING12</td><td>12</td><td>17/12/2026</td><td>Nguyễn Minh An</td><td>Trần Bảo</td><td>Coding</td><td>18/12/2026</td><td>Quá hạn</td><td>18/12/2026</td><td>Đúng hạn</td><td>Thiếu NX 1 HV</td><td></td><td>Chưa đủ</td></tr>
-        <tr><td>2</td><td>205ALHP-ROB04</td><td>4</td><td>22/10/2026</td><td>Lê Thị Cúc</td><td></td><td>Robotics</td><td>23/10/2026</td><td>Đúng hạn</td><td>23/10/2026</td><td>Đúng hạn</td><td></td><td></td><td>Đủ</td></tr>
+        <tr><td>1</td><td>205ALHP-CODING12</td><td>12</td><td>${curSessDmy}</td><td>Nguyễn Minh An</td><td>Trần Bảo</td><td>Coding</td><td>${curDlDmy}</td><td>Quá hạn</td><td>${curDlDmy}</td><td>Đúng hạn</td><td>Thiếu NX 1 HV</td><td></td><td>Chưa đủ</td></tr>
+        <tr><td>2</td><td>205ALHP-ROB04</td><td>4</td><td>${curSessDmy}</td><td>Lê Thị Cúc</td><td></td><td>Robotics</td><td>${curDlDmy}</td><td>Đúng hạn</td><td>${curDlDmy}</td><td>Đúng hạn</td><td></td><td></td><td>Đủ</td></tr>
       </tbody></table>
+    `;
+    const sampleEmptyCurrentCheckHtml = `
+      <header class="cs-topbar"><div class="cs-brand-sub">Tuần ${curVnWeek.week} (${fmtDmy(curIsoRange.mondayIso)} - ${fmtDmy(curIsoRange.sundayIso)})</div></header>
+      <input id="week-input" value="${curVnWeek.week}"><input id="year-input" value="${curVnWeek.year}">
+      <script>const selectedWeek = ${curVnWeek.week}; const selectedYear = ${curVnWeek.year};</script>
+      <table><thead><tr><th>STT</th><th>Mã lớp</th><th>Buổi</th><th>Ngày học</th><th>Giảng viên chính</th><th>Trợ giảng</th><th>Khối</th><th>Deadline Zalo</th><th>NX Zalo</th><th>Deadline LMS</th><th>NX LMS</th><th>Mô tả vấn đề</th><th>Ghi chú</th><th>Tình trạng đánh giá</th></tr></thead>
+      <tbody></tbody></table>
+    `;
+    const samplePrevCheckHtml = `
+      <header class="cs-topbar"><div class="cs-brand-sub">Tuần ${prevIsoWeek.week} (${fmtDmy(prevIsoRange.mondayIso)} - ${fmtDmy(prevIsoRange.sundayIso)})</div></header>
+      <input id="week-input" value="${prevIsoWeek.week}"><input id="year-input" value="${prevIsoWeek.year}">
+      <script>const selectedWeek = ${prevIsoWeek.week}; const selectedYear = ${prevIsoWeek.year};</script>
+      <table><thead><tr><th>STT</th><th>Mã lớp</th><th>Buổi</th><th>Ngày học</th><th>Giảng viên chính</th><th>Trợ giảng</th><th>Khối</th><th>Deadline Zalo</th><th>NX Zalo</th><th>Deadline LMS</th><th>NX LMS</th><th>Mô tả vấn đề</th><th>Ghi chú</th><th>Tình trạng đánh giá</th></tr></thead>
+      <tbody></tbody></table>
     `;
     const sampleHocBuHtml = `
       <table><thead><tr><th>STT</th><th>Mã lớp</th><th>Học viên</th><th>Buổi</th><th>Giảng viên</th><th>Trạng thái</th></tr></thead>
@@ -524,7 +576,10 @@ async function main() {
         </tr>
       </tbody></table>
     `;
-    const parsedRealCheck = parseTeachingCheckNhanXetHtml(realCheckboxHtml, 1750000000 * 1000);
+    const parsedRealCheck = parseTeachingCheckNhanXetHtml(
+      realCheckboxHtml,
+      Date.parse("2026-11-14T12:00:00+07:00")
+    );
     assert.equal(parsedRealCheck.length, 2);
     assert.equal(parsedRealCheck[0].zaloStatus, "Đã hoàn thành");
     assert.equal(parsedRealCheck[0].lmsStatus, "Chưa hoàn thành (Quá hạn)");
@@ -688,6 +743,7 @@ async function main() {
       httpClient: {
         getHtmlPage: async (rel: string) => {
           if (rel.includes("index.php")) return sampleIndexHtml;
+          if (rel.includes("check_nhanxet.php") && rel.includes("week=")) return samplePrevCheckHtml;
           if (rel.includes("check_nhanxet.php")) return sampleCheckHtml;
           if (rel.includes("hocbu.php")) return sampleHocBuHtml;
           return "";
@@ -921,12 +977,12 @@ async function main() {
       transport: fakeRcTransport as any,
     });
     assert.equal(codingSyncRes.success, true, `Unexpected BTVN sync error: ${codingSyncRes.error}`);
-    assert.equal(codingSyncRes.status, "VERIFIED");
+    assert.equal(codingSyncRes.status, "NEEDS_ATTENTION");
     assert.equal(codingSyncRes.matchedCount, 2);
     assert.deepEqual(codingSyncRes.unmatchedStudentNames, ["Trần Minh Thư"]);
     assert(remoteExercises.every((e) => e.exercise_type !== "cp2" && e.exercise_type !== "final"), "btvnOnly must not declare CP2/Final");
     const afterSyncRow = adminCenterRepo.findClass("205ALHP-CODING12")!;
-    assert.equal(afterSyncRow.btvnSyncStatus, "VERIFIED");
+    assert.equal(afterSyncRow.btvnSyncStatus, "NEEDS_ATTENTION");
     assert.equal(JSON.parse(afterSyncRow.btvnSummaryJson).isOutOfSyncWithTeaching, false);
     // Manual override table on Teacher must remain empty
     assert.equal(reportCardRepo.findOne("205ALHP-CODING12"), undefined);
@@ -2298,6 +2354,7 @@ async function main() {
             return JSON.stringify({ recordsFiltered: 250, data: [] });
           }
           if (rel.includes("index.php")) return sampleIndexHtml;
+          if (rel.includes("check_nhanxet.php") && rel.includes("week=")) return samplePrevCheckHtml;
           if (rel.includes("check_nhanxet.php")) return sampleCheckHtml;
           return "";
         },
@@ -2318,13 +2375,30 @@ async function main() {
     // [R2-07] ISO timestamp normalization (Asia/Ho_Chi_Minh UTC+7) must reject wrong/blank-date check_nhanxet.php rows and match UTC+7 rollover
     assert.equal(normalizeDateToIsoYmd("2026-12-17T10:00:00.000Z"), "2026-12-17");
     assert.equal(normalizeDateToIsoYmd("2026-12-16T17:00:00.000Z"), "2026-12-17");
+    const r207NowMs = Date.UTC(2026, 11, 19, 10, 0, 0);
+    const r207Gql = makeCodingClassByIdGql({
+      lmsClassId: "lms_r203",
+      classCode: "205ALHP-R203",
+      courseName: "GameMaker Basic",
+      startDate: "2026-08-01",
+      endDate: "2026-11-20",
+      mainTeacher: "Nguyễn Minh An",
+      students: [
+        { id: "r1", fullName: "Phạm Gia Huy" },
+        { id: "r2", fullName: "Lê Quốc Bảo" },
+      ],
+      currentSessionNumber: 12,
+      anchorCurrentSessionUtcMs: Date.UTC(2026, 11, 17, 10, 0, 0),
+      attendancePresentIndices: [0, 1],
+    });
     for (const wrongDateStr of ["1999-01-01", "2026-12-10", ""]) {
       const wrongDateAudit = computeAdminClassAudits({
         centerCode: "205ALHP",
+        nowMs: r207NowMs,
         rawClassMeta: { classCode: "205ALHP-R203", lmsClassId: "lms_r203", status: "Running" },
-        classByIdData: r203Gql.classByIdData,
-        submissionGqlData: r203Gql.submissionGqlData,
-        studentWorks: r203Gql.studentWorks,
+        classByIdData: r207Gql.classByIdData,
+        submissionGqlData: r207Gql.submissionGqlData,
+        studentWorks: r207Gql.studentWorks,
         teachingCheckRows: [
           {
             classCode: "205ALHP-R203",
@@ -2353,15 +2427,16 @@ async function main() {
       assert.equal(wrongDateWeekly.lmsCheckStatus, "Chưa xác minh");
     }
 
-    const utcPlus7RolloverClassById = structuredClone(r203Gql.classByIdData);
+    const utcPlus7RolloverClassById = structuredClone(r207Gql.classByIdData);
     utcPlus7RolloverClassById.slots[11].date = "2026-12-16T17:00:00.000Z";
     utcPlus7RolloverClassById.slots[11].startTime = "2026-12-16T17:00:00.000Z";
     const vnRolloverAudit = computeAdminClassAudits({
       centerCode: "205ALHP",
+      nowMs: r207NowMs,
       rawClassMeta: { classCode: "205ALHP-R203", lmsClassId: "lms_r203", status: "Running" },
       classByIdData: utcPlus7RolloverClassById,
-      submissionGqlData: r203Gql.submissionGqlData,
-      studentWorks: r203Gql.studentWorks,
+      submissionGqlData: r207Gql.submissionGqlData,
+      studentWorks: r207Gql.studentWorks,
       teachingCheckRows: [
         {
           classCode: "205ALHP-R203",
@@ -2536,7 +2611,7 @@ async function main() {
     // [R3-02] Same-millisecond sequential scans must generate unique runIds without UNIQUE constraint error
     const origDateNow = Date.now;
     try {
-      const fixedNow = 1794680000000;
+      const fixedNow = origDateNow();
       Date.now = () => fixedNow;
       resetAdminScanProgressForTest();
       const stoppedSameMs = await scanAdminCenterClasses({
@@ -2802,7 +2877,8 @@ async function main() {
       httpClient: {
         getHtmlPage: async (rel: string) => {
           if (rel.startsWith("/index.php")) return `<div class="regular-class"></div>`;
-          if (rel.startsWith("/check_nhanxet.php")) return `<table><thead><tr><th>Mã lớp</th></tr></thead><tbody></tbody></table>`;
+          if (rel.startsWith("/check_nhanxet.php") && rel.includes("week=")) return samplePrevCheckHtml;
+          if (rel.startsWith("/check_nhanxet.php")) return sampleEmptyCurrentCheckHtml;
           if (rel.startsWith("/hocbu.php")) return `<table><thead><tr><th>Mã lớp</th></tr></thead><tbody></tbody></table>`;
           return "";
         },
@@ -3289,7 +3365,8 @@ async function main() {
         httpClient: {
           getHtmlPage: async (rel: string) => {
             if (rel.startsWith("/index.php")) return `<div class="regular-class"></div>`;
-            if (rel.startsWith("/check_nhanxet.php")) return `<table><thead><tr><th>Mã lớp</th></tr></thead><tbody></tbody></table>`;
+            if (rel.startsWith("/check_nhanxet.php") && rel.includes("week=")) return samplePrevCheckHtml;
+            if (rel.startsWith("/check_nhanxet.php")) return sampleEmptyCurrentCheckHtml;
             if (rel.startsWith("/hocbu.php")) return `<table><thead><tr><th>Mã lớp</th></tr></thead><tbody></tbody></table>`;
             return "";
           },

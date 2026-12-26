@@ -52,9 +52,35 @@ export async function POST(req: Request) {
       );
     }
 
-    const classCode = body?.classCode
-      ? String(body.classCode).trim().toUpperCase()
-      : undefined;
+    if (
+      body?.classCode !== undefined &&
+      body?.classCode !== null &&
+      typeof body.classCode !== "string"
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Tham số classCode không hợp lệ (phải là chuỗi mã lớp).",
+        },
+        { status: 400 }
+      );
+    }
+
+    const classCode =
+      typeof body?.classCode === "string" && body.classCode.trim()
+        ? body.classCode.trim().toUpperCase()
+        : undefined;
+    if (rawScope !== "SINGLE_CLASS" && classCode) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: redactSecrets(
+            `Tham số không hợp lệ: không được truyền classCode ("${classCode}") khi chế độ quét là "${rawScope}". Vui lòng chọn chế độ SINGLE_CLASS.`
+          ),
+        },
+        { status: 400 }
+      );
+    }
     if (rawScope === "SINGLE_CLASS" && (!classCode || !isValidLmsClassCode(classCode))) {
       return NextResponse.json(
         {

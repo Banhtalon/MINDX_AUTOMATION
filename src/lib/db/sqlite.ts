@@ -5,9 +5,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
 import "../spck/spck-ui-helpers";
-import { normalizeVietnameseName as _normalizeVietnameseName, stripVietnameseDiacritics as _stripVietnameseDiacritics } from "../utils/vietnamese-match";
+import {
+  normalizeVietnameseName as _normalizeVietnameseName,
+  normalizeVietnameseNamePreserveTones as _normalizeVietnameseNamePreserveTones,
+  stripVietnameseDiacritics as _stripVietnameseDiacritics,
+} from "../utils/vietnamese-match";
 const sharedStripDiacritics = typeof _stripVietnameseDiacritics === "function" ? _stripVietnameseDiacritics : (console as any).__mindxVietnameseMatch?.stripVietnameseDiacritics;
 const sharedNormViName = typeof _normalizeVietnameseName === "function" ? _normalizeVietnameseName : (console as any).__mindxVietnameseMatch?.normalizeVietnameseName;
+const sharedNormViNamePreserveTones: (name: string) => string =
+  typeof _normalizeVietnameseNamePreserveTones === "function"
+    ? _normalizeVietnameseNamePreserveTones
+    : (console as any).__mindxVietnameseMatch?.normalizeVietnameseNamePreserveTones ||
+      ((name: string) =>
+        String(name || "")
+          .normalize("NFC")
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, " "));
 
 let dbInstance: Database.Database | null = null;
 let dbInstancePathKey: string | null = null;
@@ -535,6 +549,60 @@ function initSchema(db: Database.Database) {
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    -- 15. admin_teacher_directory (Đợt 2A — center-scoped verified LMS teacher directory)
+    CREATE TABLE IF NOT EXISTS admin_teacher_directory (
+      centerCode TEXT NOT NULL,
+      lmsTeacherId TEXT NOT NULL,
+      fullName TEXT NOT NULL,
+      fullNameNormalizedTones TEXT NOT NULL,
+      username TEXT NOT NULL DEFAULT '',
+      workEmail TEXT NOT NULL DEFAULT '',
+      isActive INTEGER NOT NULL DEFAULT 1,
+      directoryRunId TEXT NOT NULL DEFAULT '',
+      syncedAt TEXT NOT NULL,
+      PRIMARY KEY(centerCode, lmsTeacherId)
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_teacher_directory_center_name
+      ON admin_teacher_directory(centerCode, fullNameNormalizedTones, isActive);
+    CREATE INDEX IF NOT EXISTS idx_admin_teacher_directory_center_username
+      ON admin_teacher_directory(centerCode, username);
+
+    -- 16. admin_teacher_identity_links (Đợt 2A — manually confirmed exact-tone name -> lmsTeacherId links)
+    CREATE TABLE IF NOT EXISTS admin_teacher_identity_links (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      centerCode TEXT NOT NULL,
+      exactNameTones TEXT NOT NULL,
+      lmsTeacherId TEXT NOT NULL,
+      confirmedBy TEXT NOT NULL DEFAULT 'local-admin',
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      invalidatedReason TEXT DEFAULT NULL,
+      confirmedAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      UNIQUE(centerCode, exactNameTones)
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_teacher_identity_links_center_status
+      ON admin_teacher_identity_links(centerCode, status);
+    CREATE INDEX IF NOT EXISTS idx_admin_teacher_identity_links_teacher
+      ON admin_teacher_identity_links(centerCode, lmsTeacherId);
+
+    -- 17. admin_center_scan_snapshots (Đợt 2A — immutable scan snapshots for reports, Delta & 0-PII CSV)
+    CREATE TABLE IF NOT EXISTS admin_center_scan_snapshots (
+      snapshotId TEXT PRIMARY KEY,
+      runId TEXT NOT NULL UNIQUE,
+      centerCode TEXT NOT NULL,
+      scanScope TEXT NOT NULL,
+      scanIncludeMakeup INTEGER NOT NULL DEFAULT 1,
+      ruleVersion TEXT NOT NULL,
+      sourceCompletenessJson TEXT NOT NULL DEFAULT '{}',
+      kpisJson TEXT NOT NULL DEFAULT '{}',
+      itemsJson TEXT NOT NULL DEFAULT '[]',
+      classesJson TEXT NOT NULL DEFAULT '[]',
+      bcnbVerifiedAt TEXT DEFAULT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_center_scan_snapshots_lookup
+      ON admin_center_scan_snapshots(centerCode, scanIncludeMakeup, ruleVersion, createdAt);
   `);
 
   try {
@@ -13021,6 +13089,99 @@ export interface AdminCenterScanRunRecord {
   finishedAt?: string | null;
 }
 
+export interface AdminTeacherDirectoryRecord {
+  centerCode: string;
+  lmsTeacherId: string;
+  fullName: string;
+  fullNameNormalizedTones: string;
+  username: string;
+  workEmail: string;
+  isActive: number;
+  directoryRunId: string;
+  syncedAt: string;
+}
+
+export interface AdminTeacherDirectoryUpsertInput {
+  lmsTeacherId?: string;
+  id?: string;
+  fullName: string;
+  fullNameNormalizedTones?: string;
+  username?: string;
+  workEmail?: string;
+  isActive?: boolean | number;
+  syncedAt?: string;
+}
+
+export interface AdminReplaceTeacherDirectoryResult {
+  replacedCount: number;
+  invalidatedLinksCount: number;
+  invalidatedExactNames: string[];
+}
+
+export type AdminTeacherIdentityLinkStatus = "ACTIVE" | "INVALIDATED";
+
+export interface AdminTeacherIdentityLinkRecord {
+  id?: number;
+  centerCode: string;
+  exactNameTones: string;
+  lmsTeacherId: string;
+  confirmedBy: string;
+  status: AdminTeacherIdentityLinkStatus;
+  invalidatedReason: string | null;
+  confirmedAt: string;
+  updatedAt: string;
+}
+
+export interface AdminCenterScanSnapshotRecord {
+  snapshotId: string;
+  runId: string;
+  centerCode: string;
+  scanScope: string;
+  scanIncludeMakeup: number;
+  ruleVersion: string;
+  sourceCompletenessJson: string;
+  kpisJson: string;
+  itemsJson: string;
+  classesJson: string;
+  bcnbVerifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminSaveScanSnapshotWithRunCompletionParams {
+  snapshotId?: string;
+  runId: string;
+  centerCode: string;
+  scanScope: AdminCenterScanRunRecord["scanScope"];
+  scanIncludeMakeup: boolean | number;
+  ruleVersion: string;
+  totalClasses: number;
+  scannedClasses: number;
+  failedClassesJson?: string;
+  summaryJson?: string;
+  finishedAt?: string;
+  sourceCompletenessJson: string;
+  kpisJson: string;
+  itemsJson: string;
+  classesJson: string;
+  bcnbVerifiedAt?: string | null;
+  createdAt?: string;
+  /**
+   * Optional active classCode keep-list pruned atomically inside the same BEGIN IMMEDIATE
+   * transaction as scan-run COMPLETED update and immutable snapshot insertion.
+   * Only runs when provided with >= 1 non-empty classCode (never pass during background auto-sync).
+   */
+  pruneCenterClassesKeepList?: string[];
+}
+
+const ADMIN_DIRECTORY_WORK_EMAIL_REGEX =
+  /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+function sanitizeDirectoryWorkEmail(raw: unknown): string {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean || clean.length > 254 || /[\r\n\s]/.test(clean)) return "";
+  return ADMIN_DIRECTORY_WORK_EMAIL_REGEX.test(clean) ? clean : "";
+}
+
 export const adminCenterRepo = {
   upsertClass(
     record: Omit<AdminCenterClassRecord, "updatedAt"> & { updatedAt?: string }
@@ -13317,6 +13478,524 @@ export const adminCenterRepo = {
         `SELECT * FROM admin_center_scan_runs WHERE centerCode = ? ORDER BY rowid DESC LIMIT 1`
       )
       .get(centerCode) as AdminCenterScanRunRecord | undefined;
+  },
+
+  replaceTeacherDirectory(
+    rawCenterCode: string,
+    directoryRunId: string,
+    entries: AdminTeacherDirectoryUpsertInput[],
+    options?: { directoryComplete?: boolean; syncedAt?: string }
+  ): AdminReplaceTeacherDirectoryResult {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) {
+      throw new Error("[adminCenterRepo.replaceTeacherDirectory] Thiếu centerCode.");
+    }
+    if (!Array.isArray(entries)) {
+      throw new Error("[adminCenterRepo.replaceTeacherDirectory] Danh sách entries không hợp lệ.");
+    }
+    if (options?.directoryComplete === false) {
+      throw new Error(
+        "[adminCenterRepo.replaceTeacherDirectory] Từ chối ghi đè danh bạ giáo viên khi directoryComplete=false."
+      );
+    }
+    if (entries.length === 0) {
+      throw new Error(
+        "[adminCenterRepo.replaceTeacherDirectory] Danh sách giáo viên rỗng (0 bản ghi) — từ chối xóa trắng danh bạ đã lưu."
+      );
+    }
+
+    const cleanRunId = String(directoryRunId || "").trim();
+    const nowIso = String(options?.syncedAt || "").trim() || new Date().toISOString();
+
+    return runImmediateTransaction(db, () => {
+      const dedupedByTeacherId = new Map<string, AdminTeacherDirectoryRecord>();
+      for (const raw of entries) {
+        if (!raw || typeof raw !== "object") continue;
+        const lmsTeacherId = String(raw.lmsTeacherId ?? raw.id ?? "").trim();
+        if (!lmsTeacherId) continue;
+        const fullName = String(raw.fullName ?? "").normalize("NFC").trim();
+        const fullNameNormalizedTones = sharedNormViNamePreserveTones(
+          raw.fullNameNormalizedTones || fullName
+        );
+        const username = String(raw.username ?? "").trim();
+        const workEmail = sanitizeDirectoryWorkEmail(raw.workEmail);
+        const isActive =
+          raw.isActive === false || raw.isActive === 0 ? 0 : 1;
+        const syncedAt = String(raw.syncedAt || "").trim() || nowIso;
+
+        dedupedByTeacherId.set(lmsTeacherId, {
+          centerCode,
+          lmsTeacherId,
+          fullName,
+          fullNameNormalizedTones,
+          username,
+          workEmail,
+          isActive,
+          directoryRunId: cleanRunId,
+          syncedAt,
+        });
+      }
+
+      const normalizedRows = Array.from(dedupedByTeacherId.values());
+      if (normalizedRows.length === 0) {
+        throw new Error(
+          "[adminCenterRepo.replaceTeacherDirectory] Không có bản ghi giáo viên hợp lệ nào (0 lmsTeacherId) — từ chối xóa trắng danh bạ đã lưu."
+        );
+      }
+
+      db.prepare(`DELETE FROM admin_teacher_directory WHERE centerCode = ?`).run(
+        centerCode
+      );
+
+      const insertStmt = db.prepare(`
+        INSERT INTO admin_teacher_directory (
+          centerCode, lmsTeacherId, fullName, fullNameNormalizedTones,
+          username, workEmail, isActive, directoryRunId, syncedAt
+        )
+        VALUES (
+          @centerCode, @lmsTeacherId, @fullName, @fullNameNormalizedTones,
+          @username, @workEmail, @isActive, @directoryRunId, @syncedAt
+        )
+      `);
+
+      const activeCountByNameTones = new Map<string, number>();
+      for (const row of normalizedRows) {
+        insertStmt.run(row);
+        if (row.isActive === 1 && row.fullNameNormalizedTones) {
+          activeCountByNameTones.set(
+            row.fullNameNormalizedTones,
+            (activeCountByNameTones.get(row.fullNameNormalizedTones) || 0) + 1
+          );
+        }
+      }
+
+      const activeLinks = db
+        .prepare(
+          `SELECT * FROM admin_teacher_identity_links WHERE centerCode = ? AND status = 'ACTIVE'`
+        )
+        .all(centerCode) as AdminTeacherIdentityLinkRecord[];
+
+      const invalidateStmt = db.prepare(`
+        UPDATE admin_teacher_identity_links
+        SET status = 'INVALIDATED',
+            invalidatedReason = ?,
+            updatedAt = ?
+        WHERE id = ?
+      `);
+
+      const invalidatedExactNames: string[] = [];
+      for (const link of activeLinks) {
+        const normalizedLinkName = sharedNormViNamePreserveTones(link.exactNameTones);
+        const dirEntry = dedupedByTeacherId.get(String(link.lmsTeacherId || "").trim());
+
+        let reason: string | null = null;
+        if (!dirEntry) {
+          reason = "TEACHER_MISSING_FROM_DIRECTORY";
+        } else if (dirEntry.isActive !== 1) {
+          reason = "TEACHER_INACTIVE";
+        } else if (dirEntry.fullNameNormalizedTones !== normalizedLinkName) {
+          reason = "TEACHER_NAME_CHANGED";
+        } else if ((activeCountByNameTones.get(normalizedLinkName) || 0) >= 2) {
+          reason = "DUPLICATE_ACTIVE_NAME_IN_DIRECTORY";
+        }
+
+        if (reason && link.id !== undefined) {
+          invalidateStmt.run(reason, nowIso, link.id);
+          invalidatedExactNames.push(link.exactNameTones);
+        }
+      }
+
+      return {
+        replacedCount: normalizedRows.length,
+        invalidatedLinksCount: invalidatedExactNames.length,
+        invalidatedExactNames,
+      };
+    });
+  },
+
+  listTeacherDirectory(rawCenterCode: string): AdminTeacherDirectoryRecord[] {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return [];
+    return db
+      .prepare(
+        `SELECT * FROM admin_teacher_directory
+         WHERE centerCode = ?
+         ORDER BY isActive DESC, fullNameNormalizedTones ASC, lmsTeacherId ASC`
+      )
+      .all(centerCode) as AdminTeacherDirectoryRecord[];
+  },
+
+  listTeacherIdentityLinks(rawCenterCode: string): AdminTeacherIdentityLinkRecord[] {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return [];
+    return db
+      .prepare(
+        `SELECT * FROM admin_teacher_identity_links
+         WHERE centerCode = ?
+         ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC, exactNameTones ASC, id ASC`
+      )
+      .all(centerCode) as AdminTeacherIdentityLinkRecord[];
+  },
+
+  confirmTeacherIdentityLink(
+    rawCenterCode: string,
+    rawExactNameTones: string,
+    rawLmsTeacherId: string,
+    confirmedBy: string = "local-admin"
+  ): AdminTeacherIdentityLinkRecord {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    const exactNameTones = sharedNormViNamePreserveTones(rawExactNameTones);
+    const lmsTeacherId = String(rawLmsTeacherId || "").trim();
+    const actor = String(confirmedBy || "local-admin").trim() || "local-admin";
+
+    if (!centerCode) {
+      throw new Error("[adminCenterRepo.confirmTeacherIdentityLink] Thiếu centerCode.");
+    }
+    if (!exactNameTones) {
+      throw new Error("[adminCenterRepo.confirmTeacherIdentityLink] Thiếu exactNameTones.");
+    }
+    if (!lmsTeacherId) {
+      throw new Error("[adminCenterRepo.confirmTeacherIdentityLink] Thiếu lmsTeacherId.");
+    }
+
+    return runImmediateTransaction(db, () => {
+      const target = db
+        .prepare(
+          `SELECT * FROM admin_teacher_directory WHERE centerCode = ? AND lmsTeacherId = ?`
+        )
+        .get(centerCode, lmsTeacherId) as AdminTeacherDirectoryRecord | undefined;
+
+      if (!target) {
+        throw new Error(
+          `[adminCenterRepo.confirmTeacherIdentityLink] Không tìm thấy giáo viên lmsTeacherId='${lmsTeacherId}' trong danh bạ cơ sở ${centerCode}.`
+        );
+      }
+      if (target.isActive !== 1) {
+        throw new Error(
+          `[adminCenterRepo.confirmTeacherIdentityLink] Giáo viên lmsTeacherId='${lmsTeacherId}' đang ngừng hoạt động (isActive=0).`
+        );
+      }
+      const targetNormName = sharedNormViNamePreserveTones(
+        target.fullNameNormalizedTones || target.fullName
+      );
+      if (targetNormName !== exactNameTones) {
+        throw new Error(
+          `[adminCenterRepo.confirmTeacherIdentityLink] Họ tên có dấu trong danh bạ ('${target.fullName}') không khớp chính xác với '${exactNameTones}'.`
+        );
+      }
+
+      const activeSameNameRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM admin_teacher_directory
+           WHERE centerCode = ? AND fullNameNormalizedTones = ? AND isActive = 1`
+        )
+        .get(centerCode, exactNameTones) as { cnt: number } | undefined;
+      const activeSameNameCount = Number(activeSameNameRow?.cnt || 0);
+      if (activeSameNameCount !== 1) {
+        throw new Error(
+          `[adminCenterRepo.confirmTeacherIdentityLink] Có ${activeSameNameCount} giáo viên đang hoạt động trùng họ tên '${exactNameTones}' tại cơ sở ${centerCode} — yêu cầu duy nhất 1 giáo viên.`
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO admin_teacher_identity_links (
+          centerCode, exactNameTones, lmsTeacherId, confirmedBy,
+          status, invalidatedReason, confirmedAt, updatedAt
+        )
+        VALUES (?, ?, ?, ?, 'ACTIVE', NULL, ?, ?)
+        ON CONFLICT(centerCode, exactNameTones) DO UPDATE SET
+          lmsTeacherId = excluded.lmsTeacherId,
+          confirmedBy = excluded.confirmedBy,
+          status = 'ACTIVE',
+          invalidatedReason = NULL,
+          confirmedAt = excluded.confirmedAt,
+          updatedAt = excluded.updatedAt
+      `).run(centerCode, exactNameTones, lmsTeacherId, actor, nowIso, nowIso);
+
+      return db
+        .prepare(
+          `SELECT * FROM admin_teacher_identity_links WHERE centerCode = ? AND exactNameTones = ?`
+        )
+        .get(centerCode, exactNameTones) as AdminTeacherIdentityLinkRecord;
+    });
+  },
+
+  invalidateTeacherIdentityLink(
+    rawCenterCode: string,
+    rawExactNameTones: string,
+    reason: string
+  ): AdminTeacherIdentityLinkRecord | undefined {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    const exactNameTones = sharedNormViNamePreserveTones(rawExactNameTones);
+    const cleanReason = String(reason || "MANUAL_INVALIDATION").trim() || "MANUAL_INVALIDATION";
+    if (!centerCode || !exactNameTones) return undefined;
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(
+          `SELECT * FROM admin_teacher_identity_links WHERE centerCode = ? AND exactNameTones = ?`
+        )
+        .get(centerCode, exactNameTones) as AdminTeacherIdentityLinkRecord | undefined;
+      if (!existing) return undefined;
+
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        UPDATE admin_teacher_identity_links
+        SET status = 'INVALIDATED',
+            invalidatedReason = ?,
+            updatedAt = ?
+        WHERE centerCode = ? AND exactNameTones = ?
+      `).run(cleanReason, nowIso, centerCode, exactNameTones);
+
+      return db
+        .prepare(
+          `SELECT * FROM admin_teacher_identity_links WHERE centerCode = ? AND exactNameTones = ?`
+        )
+        .get(centerCode, exactNameTones) as AdminTeacherIdentityLinkRecord;
+    });
+  },
+
+  saveScanSnapshotWithRunCompletion(
+    params: AdminSaveScanSnapshotWithRunCompletionParams
+  ): AdminCenterScanSnapshotRecord {
+    const db = getDb();
+    const runId = String(params.runId || "").trim();
+    const centerCode = String(params.centerCode || "").trim().toUpperCase();
+    const scanScope = params.scanScope;
+    const ruleVersion = String(params.ruleVersion || "").trim();
+    const snapshotId =
+      String(params.snapshotId || "").trim() || `snap_${crypto.randomUUID()}`;
+
+    if (!runId) {
+      throw new Error("[adminCenterRepo.saveScanSnapshotWithRunCompletion] Thiếu runId.");
+    }
+    if (!centerCode) {
+      throw new Error("[adminCenterRepo.saveScanSnapshotWithRunCompletion] Thiếu centerCode.");
+    }
+    if (!scanScope) {
+      throw new Error("[adminCenterRepo.saveScanSnapshotWithRunCompletion] Thiếu scanScope.");
+    }
+    if (!ruleVersion) {
+      throw new Error("[adminCenterRepo.saveScanSnapshotWithRunCompletion] Thiếu ruleVersion.");
+    }
+
+    const scanIncludeMakeup = params.scanIncludeMakeup ? 1 : 0;
+    const totalClasses = Math.max(0, Math.floor(Number(params.totalClasses || 0)));
+    const scannedClasses = Math.max(0, Math.floor(Number(params.scannedClasses || 0)));
+    const finishedAt = String(params.finishedAt || "").trim() || new Date().toISOString();
+    const explicitCreatedAt = String(params.createdAt || "").trim() || null;
+
+    return runImmediateTransaction(db, () => {
+      const existingRun = db
+        .prepare(`SELECT * FROM admin_center_scan_runs WHERE runId = ?`)
+        .get(runId) as AdminCenterScanRunRecord | undefined;
+
+      if (!existingRun) {
+        throw new Error(
+          `[adminCenterRepo.saveScanSnapshotWithRunCompletion] Không tìm thấy phiên quét runId='${runId}' trong admin_center_scan_runs.`
+        );
+      }
+      if (String(existingRun.centerCode || "").trim().toUpperCase() !== centerCode) {
+        throw new Error(
+          `[adminCenterRepo.saveScanSnapshotWithRunCompletion] centerCode không khớp (run='${existingRun.centerCode}', snapshot='${centerCode}').`
+        );
+      }
+
+      db.prepare(`
+        UPDATE admin_center_scan_runs
+        SET status = 'COMPLETED',
+            totalClasses = ?,
+            scannedClasses = ?,
+            failedClassesJson = ?,
+            summaryJson = ?,
+            finishedAt = ?
+        WHERE runId = ?
+      `).run(
+        totalClasses,
+        scannedClasses,
+        params.failedClassesJson !== undefined
+          ? String(params.failedClassesJson || "[]")
+          : existingRun.failedClassesJson,
+        params.summaryJson !== undefined
+          ? String(params.summaryJson || "{}")
+          : existingRun.summaryJson,
+        finishedAt,
+        runId
+      );
+
+      db.prepare(`
+        INSERT INTO admin_center_scan_snapshots (
+          snapshotId, runId, centerCode, scanScope, scanIncludeMakeup,
+          ruleVersion, sourceCompletenessJson, kpisJson, itemsJson,
+          classesJson, bcnbVerifiedAt, createdAt
+        )
+        VALUES (
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, COALESCE(?, datetime('now', 'localtime'))
+        )
+      `).run(
+        snapshotId,
+        runId,
+        centerCode,
+        scanScope,
+        scanIncludeMakeup,
+        ruleVersion,
+        String(params.sourceCompletenessJson || "{}"),
+        String(params.kpisJson || "{}"),
+        String(params.itemsJson || "[]"),
+        String(params.classesJson || "[]"),
+        params.bcnbVerifiedAt ?? null,
+        explicitCreatedAt
+      );
+
+      if (Array.isArray(params.pruneCenterClassesKeepList)) {
+        const normalizedKeep = Array.from(
+          new Set(
+            params.pruneCenterClassesKeepList
+              .map((c) => String(c || "").trim().toUpperCase())
+              .filter(Boolean)
+          )
+        );
+        if (normalizedKeep.length > 0) {
+          const placeholders = normalizedKeep.map(() => "?").join(", ");
+          db.prepare(
+            `DELETE FROM admin_center_classes WHERE centerCode = ? AND classCode NOT IN (${placeholders})`
+          ).run(centerCode, ...normalizedKeep);
+        }
+      }
+
+      return db
+        .prepare(`SELECT * FROM admin_center_scan_snapshots WHERE snapshotId = ?`)
+        .get(snapshotId) as AdminCenterScanSnapshotRecord;
+    });
+  },
+
+  getScanSnapshotById(snapshotId: string): AdminCenterScanSnapshotRecord | undefined {
+    const db = getDb();
+    const cleanId = String(snapshotId || "").trim();
+    if (!cleanId) return undefined;
+    return db
+      .prepare(`SELECT * FROM admin_center_scan_snapshots WHERE snapshotId = ?`)
+      .get(cleanId) as AdminCenterScanSnapshotRecord | undefined;
+  },
+
+  getLatestScanSnapshot(
+    rawCenterCode: string,
+    opts?: { scanIncludeMakeup?: boolean; ruleVersion?: string }
+  ): AdminCenterScanSnapshotRecord | undefined {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return undefined;
+
+    const conditions: string[] = [`centerCode = ?`];
+    const params: unknown[] = [centerCode];
+
+    if (opts?.scanIncludeMakeup !== undefined) {
+      conditions.push(`scanIncludeMakeup = ?`);
+      params.push(opts.scanIncludeMakeup ? 1 : 0);
+    }
+    if (opts?.ruleVersion) {
+      conditions.push(`ruleVersion = ?`);
+      params.push(String(opts.ruleVersion).trim());
+    }
+
+    return db
+      .prepare(
+        `SELECT * FROM admin_center_scan_snapshots
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY createdAt DESC, rowid DESC
+         LIMIT 1`
+      )
+      .get(...params) as AdminCenterScanSnapshotRecord | undefined;
+  },
+
+  getPreviousScanSnapshot(
+    rawCenterCode: string,
+    beforeSnapshotId: string,
+    opts?: { scanIncludeMakeup?: boolean; ruleVersion?: string }
+  ): AdminCenterScanSnapshotRecord | undefined {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    const cleanSnapshotId = String(beforeSnapshotId || "").trim();
+    if (!centerCode || !cleanSnapshotId) return undefined;
+
+    const anchor = db
+      .prepare(
+        `SELECT rowid AS _rowid, createdAt
+         FROM admin_center_scan_snapshots
+         WHERE snapshotId = ? AND centerCode = ?`
+      )
+      .get(cleanSnapshotId, centerCode) as { _rowid: number; createdAt: string } | undefined;
+    if (!anchor) return undefined;
+
+    const conditions: string[] = [
+      `centerCode = ?`,
+      `(createdAt < ? OR (createdAt = ? AND rowid < ?))`,
+    ];
+    const params: unknown[] = [
+      centerCode,
+      anchor.createdAt,
+      anchor.createdAt,
+      anchor._rowid,
+    ];
+
+    if (opts?.scanIncludeMakeup !== undefined) {
+      conditions.push(`scanIncludeMakeup = ?`);
+      params.push(opts.scanIncludeMakeup ? 1 : 0);
+    }
+    if (opts?.ruleVersion) {
+      conditions.push(`ruleVersion = ?`);
+      params.push(String(opts.ruleVersion).trim());
+    }
+
+    return db
+      .prepare(
+        `SELECT * FROM admin_center_scan_snapshots
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY createdAt DESC, rowid DESC
+         LIMIT 1`
+      )
+      .get(...params) as AdminCenterScanSnapshotRecord | undefined;
+  },
+
+  listScanSnapshots(
+    rawCenterCode: string,
+    limit: number = 20
+  ): AdminCenterScanSnapshotRecord[] {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 20)));
+    return db
+      .prepare(
+        `SELECT * FROM admin_center_scan_snapshots
+         WHERE centerCode = ?
+         ORDER BY createdAt DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(centerCode, safeLimit) as AdminCenterScanSnapshotRecord[];
+  },
+
+  getLatestClassUpdatedAt(rawCenterCode: string): string | null {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return null;
+    const row = db
+      .prepare(
+        `SELECT MAX(updatedAt) AS latestUpdatedAt
+         FROM admin_center_classes
+         WHERE centerCode = ?`
+      )
+      .get(centerCode) as { latestUpdatedAt: string | null } | undefined;
+    return row?.latestUpdatedAt ? String(row.latestUpdatedAt) : null;
   },
 };
 

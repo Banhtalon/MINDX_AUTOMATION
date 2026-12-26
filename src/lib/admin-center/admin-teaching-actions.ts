@@ -20,7 +20,11 @@ import {
   mergeExistingTeachingTasksWithStandardFive,
 } from "../gemini/teaching-project-generator";
 import { isValidLmsClassCode } from "../lms/lms-class-url";
-import { isRemoteStudentInactive } from "../utils/vietnamese-match";
+import {
+  isRemoteStudentInactive,
+  normalizeVietnameseName,
+  normalizeVietnameseNamePreserveTones,
+} from "../utils/vietnamese-match";
 import {
   isLmsApiReadEnabled,
   isLmsAuthFailureError,
@@ -291,15 +295,34 @@ async function refreshSingleClassSnapshotInsideQueue(
       null
     );
     if (prevWeekly && nextWeekly) {
-      if (!nextWeekly.zaloStatus && prevWeekly.zaloStatus) {
+      const nextHasOnlyUnverifiedZalo =
+        !nextWeekly.zaloStatus || nextWeekly.zaloStatus === "Chưa xác minh";
+      if (nextHasOnlyUnverifiedZalo && prevWeekly.zaloStatus) {
         nextWeekly.zaloStatus = prevWeekly.zaloStatus;
         nextWeekly.zaloDeadline = prevWeekly.zaloDeadline;
         nextWeekly.isZaloLateOrMissing = prevWeekly.isZaloLateOrMissing;
+        if (prevWeekly.zaloChannelState !== undefined) {
+          nextWeekly.zaloChannelState = prevWeekly.zaloChannelState;
+        }
       }
-      if (!nextWeekly.lmsCheckStatus && prevWeekly.lmsCheckStatus) {
+      const nextHasOnlyUnverifiedLms =
+        !nextWeekly.lmsCheckStatus || nextWeekly.lmsCheckStatus === "Chưa xác minh";
+      if (nextHasOnlyUnverifiedLms && prevWeekly.lmsCheckStatus) {
         nextWeekly.lmsCheckStatus = prevWeekly.lmsCheckStatus;
         nextWeekly.lmsDeadline = prevWeekly.lmsDeadline;
         nextWeekly.isLmsLateOrMissing = prevWeekly.isLmsLateOrMissing;
+        if (prevWeekly.lmsChannelState !== undefined) {
+          nextWeekly.lmsChannelState = prevWeekly.lmsChannelState;
+        }
+      }
+      if (prevWeekly.bcnbWeekVerified !== undefined) {
+        nextWeekly.bcnbWeekVerified = prevWeekly.bcnbWeekVerified;
+      }
+      if (prevWeekly.bcnbVerifiedAt !== undefined) {
+        nextWeekly.bcnbVerifiedAt = prevWeekly.bcnbVerifiedAt;
+      }
+      if (prevWeekly.bcnbUnverifiedReason !== undefined) {
+        nextWeekly.bcnbUnverifiedReason = prevWeekly.bcnbUnverifiedReason;
       }
       if (!nextWeekly.checkIssueNote && prevWeekly.checkIssueNote) {
         nextWeekly.checkIssueNote = prevWeekly.checkIssueNote;
@@ -435,18 +458,104 @@ async function syncSingleBtvnInsideQueue(
       };
     }
 
-    const transport: TeachingReportCardHttpTransport =
+    const rawTransport: TeachingReportCardHttpTransport =
       options?.transport ||
       new LiveTeachingReportCardHttpTransport(undefined, undefined, {
         username: adminCfg.adminTeachingUsername,
         password: adminCfg.adminTeachingPassword,
       });
 
+    // B6 tone-preserving guard: prevent ASCII fallback from cross-writing scores between
+    // two accented Vietnamese students with different tones (e.g. "Trần Hà" vs "Trần Hạ").
+    const remoteStudents = await rawTransport.getStudents(classCode);
+    const activeRemoteTones = new Set<string>();
+    const accentedRemoteByNoTone = new Map<string, Set<string>>();
+    for (const rs of Array.isArray(remoteStudents) ? remoteStudents : []) {
+      if (isRemoteStudentInactive(rs?.status)) continue;
+      const rTone = normalizeVietnameseNamePreserveTones(String(rs?.student_name || ""));
+      const rNoTone = normalizeVietnameseName(String(rs?.student_name || ""));
+      if (!rTone || !rNoTone) continue;
+      activeRemoteTones.add(rTone);
+      if (rTone !== rNoTone) {
+        let toneSet = accentedRemoteByNoTone.get(rNoTone);
+        if (!toneSet) {
+          toneSet = new Set<string>();
+          accentedRemoteByNoTone.set(rNoTone, toneSet);
+        }
+        toneSet.add(rTone);
+      }
+    }
+
+    const toneBlockedStudentIds = new Set<string>();
+    const toneBlockedNames: string[] = [];
+    for (const stu of computed.students) {
+      if (!stu.isActive) continue;
+      const lTone = normalizeVietnameseNamePreserveTones(stu.fullName);
+      const lNoTone = normalizeVietnameseName(stu.fullName);
+      if (!lTone || !lNoTone) continue;
+      if (activeRemoteTones.has(lTone)) continue;
+      const localHasDiacritics = lTone !== lNoTone;
+      const remoteAccentedTones = accentedRemoteByNoTone.get(lNoTone);
+      if (
+        localHasDiacritics &&
+        remoteAccentedTones &&
+        remoteAccentedTones.size > 0 &&
+        !remoteAccentedTones.has(lTone)
+      ) {
+        toneBlockedStudentIds.add(stu.studentId);
+        toneBlockedNames.push(stu.fullName);
+      }
+    }
+
+    const computedForSync =
+      toneBlockedStudentIds.size > 0
+        ? {
+            ...computed,
+            students: computed.students.filter(
+              (s) => !toneBlockedStudentIds.has(s.studentId)
+            ),
+          }
+        : computed;
+
+    const remainingSyncableStudents = computedForSync.students.filter(
+      (s) => s.isActive && s.btvnAvgNorm !== null
+    );
+    if (remainingSyncableStudents.length === 0 && toneBlockedNames.length > 0) {
+      const msg = redactSecrets(
+        `Không thể ghép chính xác dấu tiếng Việt cho ${toneBlockedNames.length} học viên trên Teaching (${toneBlockedNames.join(", ")}). Đã dừng đẩy điểm để tránh ghi nhầm học viên khác.`
+      );
+      adminCenterRepo.updateBtvnSyncState(classCode, {
+        btvnSyncStatus: "NEEDS_ATTENTION",
+        btvnLastError: msg,
+      });
+      return {
+        success: false,
+        statusCode: 200,
+        classCode,
+        status: "NEEDS_ATTENTION",
+        matchedCount: 0,
+        unmatchedStudentNames: toneBlockedNames,
+        pushedScoresCount: 0,
+        error: msg,
+      };
+    }
+
+    const cachedTransport: TeachingReportCardHttpTransport = {
+      getStudents: async (cc: string) =>
+        cc.trim().toUpperCase() === classCode
+          ? remoteStudents
+          : rawTransport.getStudents(cc),
+      getExercises: (cc) => rawTransport.getExercises(cc),
+      getScores: (cc) => rawTransport.getScores(cc),
+      addMultiExercise: (payload) => rawTransport.addMultiExercise(payload),
+      saveScores: (payload) => rawTransport.saveScores(payload),
+    };
+
     const syncRes = await executeReportCardTeachingTransportSync({
       classId: classCode,
-      computed,
+      computed: computedForSync,
       isRobotics: false,
-      transport,
+      transport: cachedTransport,
       allowPartialStudentMatch: true,
       btvnOnly: true,
       skipNullSlotVerification: true,
@@ -454,8 +563,11 @@ async function syncSingleBtvnInsideQueue(
     });
 
     const syncedAt = new Date().toISOString();
-    const unmatchedStudentNames = syncRes.skippedStudents.map(
-      (s) => s.localFullName
+    const unmatchedStudentNames = Array.from(
+      new Set([
+        ...toneBlockedNames,
+        ...syncRes.skippedStudents.map((s) => s.localFullName),
+      ])
     );
     const currentBtvnSummary = safeParseJson<AdminBtvnCodingSummary>(
       record?.btvnSummaryJson,
@@ -477,6 +589,27 @@ async function syncSingleBtvnInsideQueue(
       }
     );
 
+    const warningParts: string[] = [];
+    if (toneBlockedNames.length > 0) {
+      warningParts.push(
+        `Đã bỏ qua ${toneBlockedNames.length} HV do lệch dấu tiếng Việt với Teaching (${toneBlockedNames.join(", ")})`
+      );
+    }
+    if (syncRes.skippedWarning) {
+      warningParts.push(syncRes.skippedWarning);
+    } else if (syncRes.skippedStudents.length > 0) {
+      warningParts.push(
+        `Chưa khớp được ${syncRes.skippedStudents.length} học viên trên Teaching (${syncRes.skippedStudents
+          .map((s) => s.localFullName)
+          .join(", ")})`
+      );
+    }
+    const safeSkippedWarning =
+      warningParts.length > 0
+        ? redactSecrets(warningParts.join(" | "))
+        : undefined;
+
+    const hasUnmatched = unmatchedStudentNames.length > 0;
     const updatedBtvnSummary: AdminBtvnCodingSummary = {
       ...currentBtvnSummary,
       teachingDeclaredBtvnSessions: Array.from(
@@ -490,15 +623,27 @@ async function syncSingleBtvnInsideQueue(
         syncRes.scoresToSave.length
       ),
       isOutOfSyncWithTeaching: false,
+      syncSeverity: hasUnmatched ? "INSUFFICIENT_DATA" : "NONE",
+      unmatchedStudents: unmatchedStudentNames.length,
+      mismatchedCells: 0,
+      missingCells: 0,
+      mismatchedSessions: [],
+      missingSessions: [],
+      hasInsufficientData: hasUnmatched,
+      ...(hasUnmatched
+        ? {
+            syncDetailNote: `Đã đẩy ${syncRes.scoresToSave.length} ô; còn ${unmatchedStudentNames.length} HV chưa khớp trên Teaching`,
+          }
+        : { syncDetailNote: undefined }),
     };
 
-    const safeSkippedWarning = syncRes.skippedWarning
-      ? redactSecrets(syncRes.skippedWarning)
-      : undefined;
+    const finalBtvnSyncStatus: AdminBtvnSyncStatus = hasUnmatched
+      ? "NEEDS_ATTENTION"
+      : "VERIFIED";
 
     adminCenterRepo.updateBtvnSyncState(classCode, {
-      btvnSyncStatus: "VERIFIED",
-      btvnSyncedAt: syncedAt,
+      btvnSyncStatus: finalBtvnSyncStatus,
+      btvnSyncedAt: hasUnmatched ? null : syncedAt,
       btvnLastError: safeSkippedWarning || null,
       btvnSummaryJson: JSON.stringify(updatedBtvnSummary),
     });
@@ -507,9 +652,11 @@ async function syncSingleBtvnInsideQueue(
       jobId,
       jobType: "CUSTOM",
       classId: classCode,
-      level: syncRes.skippedStudents.length > 0 ? "WARN" : "INFO",
+      level: hasUnmatched ? "WARN" : "INFO",
       message: redactSecrets(
-        `Admin BTVN Sync VERIFIED cho lớp ${classCode}: ${syncRes.scoresToSave.length} ô điểm BTVN (${syncRes.studentMatches.size} HV khớp Teaching).`
+        `Admin BTVN Sync ${finalBtvnSyncStatus} cho lớp ${classCode}: ${syncRes.scoresToSave.length} ô điểm BTVN (${syncRes.studentMatches.size} HV khớp Teaching${
+          hasUnmatched ? `, ${unmatchedStudentNames.length} HV chưa khớp` : ""
+        }).`
       ),
     });
 
@@ -517,7 +664,7 @@ async function syncSingleBtvnInsideQueue(
       success: true,
       statusCode: 200,
       classCode,
-      status: "VERIFIED",
+      status: finalBtvnSyncStatus,
       matchedCount: syncRes.studentMatches.size,
       unmatchedStudentNames,
       pushedScoresCount: syncRes.scoresToSave.length,

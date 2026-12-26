@@ -25,6 +25,10 @@ package-lock.json.bak
 *.db-wal
 *.db-shm
 /data/*.db*
+/data/backups/
+/data/backups/*.meta.json
+/data/screenshots/google-form/
+/data/ocr_tmp/
 /data/submissions/
 /data/spck/
 /data/spck_youtube/
@@ -37,6 +41,9 @@ package-lock.json.bak
 /data/config/substitute_classes.json
 /data/config/gxgames_auth.json
 /data/config/gxgames_guest_licence.plist
+/data/config/admin_auto_sync_schedule.json
+/data/config/outbound_dispatch_guard.json
+/data/config/*.tmp
 
 # Environment variables & secrets
 .env

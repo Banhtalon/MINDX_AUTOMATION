@@ -17,11 +17,23 @@ import {
 } from "lucide-react";
 import type {
   AdminClassRowDto,
+  AdminDeltaInstructorItem,
+  AdminDeltaReportDto,
+  AdminImmutableSnapshotDto,
   AdminInstructorSummaryDto,
+  AdminTeacherDirectoryStatusDto,
+  AdminTeachingChannelState,
 } from "@/lib/admin-center/admin-types";
 import {
   buildTeachingCheckNhanXetUrl,
+  findAdminInstructorDelta,
   flattenEarlyWarnings,
+  formatAdminShortTimestamp,
+  formatSafeMaskedEmail,
+  getTeacherConfirmBusyKey,
+  resolveAdminBcnbVerified,
+  resolveAdminBtvnSyncSeverity,
+  resolveAdminChannelState,
   resolveSafeTeachingOrigin,
   splitAdminEarlyWarnings,
   type AdminTabKey,
@@ -44,6 +56,14 @@ interface AdminTabsContentProps {
   onProvisionBatchSpckTasks: (classCodes: string[]) => void;
   onCopyText: (label: string, text: string) => void;
   copiedKey: string | null;
+  deltaReport?: AdminDeltaReportDto | null;
+  latestSnapshot?: AdminImmutableSnapshotDto | null;
+  directoryStatus?: AdminTeacherDirectoryStatusDto | null;
+  onConfirmTeacherLink?: (
+    exactNameTones: string,
+    lmsTeacherId: string
+  ) => void | Promise<void>;
+  busyTeacherKey?: string | null;
 }
 
 function renderAttendanceBadge(cls: AdminClassRowDto) {
@@ -77,46 +97,377 @@ function renderAttendanceBadge(cls: AdminClassRowDto) {
   );
 }
 
-function renderBtvnSyncBadge(cls: AdminClassRowDto) {
-  if (cls.btvnSyncStatus === "VERIFIED" && !cls.btvnSummary.isOutOfSyncWithTeaching) {
+function renderChannelStatePill(
+  state: AdminTeachingChannelState,
+  statusDetail?: string,
+  testId?: string
+) {
+  if (state === "OVERDUE") {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40">
-        Đã đồng bộ ({cls.btvnSummary.teachingScoredCellsCount} ô)
+      <span
+        data-testid={testId}
+        title={statusDetail || "Chưa hoàn thành — đã quá hạn"}
+        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-900 border border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+      >
+        Quá hạn
       </span>
     );
   }
+  if (state === "IN_WINDOW") {
+    return (
+      <span
+        data-testid={testId}
+        title={statusDetail || "Chưa hoàn thành — vẫn còn trong hạn"}
+        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 text-sky-900 border border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400"
+      >
+        Còn hạn
+      </span>
+    );
+  }
+  if (state === "DONE") {
+    return (
+      <span
+        data-testid={testId}
+        title={statusDetail || "Đã hoàn thành"}
+        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+      >
+        Đã xong
+      </span>
+    );
+  }
+  return (
+    <span
+      data-testid={testId}
+      title={statusDetail || "Chưa đủ căn cứ xác minh trạng thái kênh này"}
+      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+    >
+      Chưa xác minh
+    </span>
+  );
+}
+
+function renderBtvnSyncBadge(cls: AdminClassRowDto) {
   if (cls.btvnSyncStatus === "SYNCING") {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/40">
+      <span
+        data-testid={`admin-btvn-severity-${cls.classCode}`}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-sky-100 text-sky-900 border border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400"
+      >
         <Loader2 className="w-3.5 h-3.5 animate-spin" /> Đang đẩy...
-      </span>
-    );
-  }
-  if (cls.btvnSummary.isOutOfSyncWithTeaching || cls.btvnSyncStatus === "OUT_OF_SYNC") {
-    return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/40">
-        Cần đẩy sang Teaching
-      </span>
-    );
-  }
-  if (cls.btvnSyncStatus === "NEEDS_ATTENTION") {
-    return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/40">
-        Chưa có điểm để đẩy
       </span>
     );
   }
   if (cls.btvnSyncStatus === "FAILED") {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40">
+      <span
+        data-testid={`admin-btvn-severity-${cls.classCode}`}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-900 border border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+      >
         Lỗi đồng bộ
       </span>
     );
   }
+
+  const b = cls.btvnSummary;
+  const severity = resolveAdminBtvnSyncSeverity(cls);
+  const mismatched = Number(b.mismatchedCells || 0);
+  const missing = Number(b.missingCells || 0);
+  const unmatched = Number(b.unmatchedStudents || 0);
+
+  if (severity === "OUT_OF_SYNC" || cls.btvnSyncStatus === "OUT_OF_SYNC") {
+    const countParts: string[] = [];
+    if (mismatched > 0) countParts.push(`${mismatched} sai`);
+    if (missing > 0) countParts.push(`${missing} thiếu`);
+    const label =
+      countParts.length > 0 ? `Lệch điểm (${countParts.join(", ")})` : "Lệch điểm";
+    const tooltipParts: string[] = [];
+    if (b.syncDetailNote) tooltipParts.push(b.syncDetailNote);
+    if (unmatched > 0) {
+      tooltipParts.push(
+        `Đồng thời có ${unmatched} học viên chưa ghép được giữa LMS và Teaching.`
+      );
+    }
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        <span
+          data-testid={`admin-btvn-severity-${cls.classCode}`}
+          title={tooltipParts.join(" ") || "Điểm BTVN giữa LMS và Teaching đang lệch"}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-900 border border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+        >
+          {label}
+        </span>
+        {unmatched > 0 && (
+          <span
+            data-testid={`admin-btvn-unmatched-${cls.classCode}`}
+            title={`Có ${unmatched} học viên chưa ghép được giữa LMS và Teaching`}
+            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+          >
+            ⚠️ {unmatched} HV chưa ghép
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (severity === "INSUFFICIENT_DATA") {
+    const unmatchedTip =
+      unmatched > 0
+        ? `Có ${unmatched} học viên chưa ghép được giữa LMS và Teaching.${
+            b.syncDetailNote ? ` ${b.syncDetailNote}` : ""
+          }`
+        : b.syncDetailNote ||
+          "Chưa đủ dữ liệu đối chiếu điểm BTVN giữa LMS và Teaching.";
+    return (
+      <span
+        data-testid={`admin-btvn-severity-${cls.classCode}`}
+        title={unmatchedTip}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+      >
+        ⚠️ Chưa đủ dữ liệu
+      </span>
+    );
+  }
+
+  if (severity === "EARLY_MONITOR") {
+    const earlyTip =
+      b.syncDetailNote ||
+      `Lớp giai đoạn < Buổi 7${
+        missing > 0 ? ` (${missing} ô chưa đẩy lên Teaching)` : ""
+      } — chỉ theo dõi, không tính lỗi lệch điểm.`;
+    return (
+      <span
+        data-testid={`admin-btvn-severity-${cls.classCode}`}
+        title={earlyTip}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-900 border border-indigo-700 dark:bg-indigo-950 dark:text-indigo-200 dark:border-indigo-400"
+      >
+        👁️ Theo dõi (&lt;B7)
+      </span>
+    );
+  }
+
+  if (severity === "NONE" && cls.btvnSyncStatus === "VERIFIED") {
+    const matchedCount = b.matchedCells ?? b.teachingScoredCellsCount;
+    return (
+      <span
+        data-testid={`admin-btvn-severity-${cls.classCode}`}
+        title={
+          matchedCount > 0
+            ? `Đã đối chiếu khớp ${matchedCount} ô điểm trên Teaching`
+            : "Đã đối chiếu khớp điểm BTVN với Teaching"
+        }
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+      >
+        Đã khớp{matchedCount > 0 ? ` (${matchedCount} ô)` : ""}
+      </span>
+    );
+  }
+
+  if (cls.btvnSyncStatus === "NEEDS_ATTENTION") {
+    return (
+      <span
+        data-testid={`admin-btvn-severity-${cls.classCode}`}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+      >
+        Chưa có điểm để đẩy
+      </span>
+    );
+  }
+
   return (
-    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-400/30">
+    <span
+      data-testid={`admin-btvn-severity-${cls.classCode}`}
+      className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-800 border border-slate-500 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+    >
       Chưa đẩy
     </span>
+  );
+}
+
+function renderInstructorDeltaBadge(
+  instDelta: AdminDeltaInstructorItem | null,
+  testIdSuffix: string
+) {
+  if (!instDelta) return null;
+
+  const reassignNote =
+    instDelta.reassignedInCount > 0 || instDelta.reassignedOutCount > 0
+      ? ` • Đổi phân công: +${instDelta.reassignedInCount}/-${instDelta.reassignedOutCount}`
+      : "";
+  const rolloverCount = Number(
+    (
+      instDelta as AdminDeltaInstructorItem & {
+        sessionRolloverExcludedCount?: number;
+      }
+    ).sessionRolloverExcludedCount || 0
+  );
+  const rolloverNote =
+    rolloverCount > 0
+      ? ` • Sang buổi mới (không tính đã xong): ${rolloverCount}`
+      : "";
+  const unverifiedNote =
+    instDelta.unverifiedExcludedCount > 0
+      ? ` • Nguồn chưa xác minh: ${instDelta.unverifiedExcludedCount}`
+      : "";
+  const tooltip = instDelta.isNewTeacher
+    ? `GV mới so với mốc trước (${instDelta.currentIssueCount} đầu việc hiện tại)`
+    : `Đã xử lý: ${instDelta.resolvedIssuesCount} • Mới phát sinh: ${instDelta.newIssuesCount}${reassignNote}${rolloverNote}${unverifiedNote}`;
+
+  if (instDelta.isNewTeacher) {
+    return (
+      <span
+        data-testid={`admin-inst-delta-${testIdSuffix}`}
+        title={tooltip}
+        className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-black leading-none bg-sky-100 text-sky-900 border border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400"
+      >
+        Mới
+      </span>
+    );
+  }
+
+  if (instDelta.netIssueDelta < 0) {
+    return (
+      <span
+        data-testid={`admin-inst-delta-${testIdSuffix}`}
+        title={tooltip}
+        className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-black leading-none bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+      >
+        ▼ {instDelta.netIssueDelta}
+      </span>
+    );
+  }
+
+  if (instDelta.netIssueDelta > 0) {
+    return (
+      <span
+        data-testid={`admin-inst-delta-${testIdSuffix}`}
+        title={tooltip}
+        className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-black leading-none bg-rose-100 text-rose-900 border border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+      >
+        ▲ +{instDelta.netIssueDelta}
+      </span>
+    );
+  }
+
+  return (
+    <span
+      data-testid={`admin-inst-delta-${testIdSuffix}`}
+      title={tooltip}
+      className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-black leading-none bg-slate-200 text-slate-800 border border-slate-500 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+    >
+      0
+    </span>
+  );
+}
+
+function renderInstructorIdentityBlock(
+  inst: AdminInstructorSummaryDto,
+  testIdSuffix: string,
+  busyTeacherKey?: string | null,
+  onConfirmTeacherLink?: (
+    exactNameTones: string,
+    lmsTeacherId: string
+  ) => void | Promise<void>
+) {
+  const status = inst.identityStatus;
+  if (!status) return null;
+
+  const safeMaskedEmail = formatSafeMaskedEmail(inst.workEmailMasked);
+
+  if (
+    status === "VERIFIED_ID" ||
+    status === "VERIFIED_USERNAME" ||
+    status === "VERIFIED_LINKED_NAME"
+  ) {
+    const tierNote =
+      status === "VERIFIED_ID"
+        ? "Đã xác minh theo LMS Teacher ID (Tầng 1)"
+        : status === "VERIFIED_USERNAME"
+        ? "Đã xác minh theo tài khoản LMS (Tầng 2)"
+        : "Đã xác minh theo liên kết họ tên có dấu (Tầng 3)";
+    const tip = inst.emailBlockedReason
+      ? `${tierNote} • ${inst.emailBlockedReason}`
+      : tierNote;
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span
+          data-testid={`admin-inst-identity-${testIdSuffix}`}
+          title={tip}
+          className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+        >
+          ✓ Đã xác minh
+        </span>
+        {safeMaskedEmail && (
+          <span
+            data-testid={`admin-inst-email-${testIdSuffix}`}
+            title="Email công việc đã che một phần để bảo mật"
+            className="text-[11px] font-mono text-[var(--text-secondary)]"
+          >
+            {safeMaskedEmail}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (status === "NEEDS_FIRST_CONFIRM") {
+    const confirmName = (inst.exactNameTones || inst.instructorName || "").trim();
+    const confirmId = String(
+      inst.candidateTeacherIds?.[0] || inst.lmsTeacherId || ""
+    ).trim();
+    const confirmBusyKey =
+      confirmName && confirmId
+        ? getTeacherConfirmBusyKey(confirmName, confirmId)
+        : "";
+    const isConfirming = Boolean(
+      confirmBusyKey && busyTeacherKey === confirmBusyKey
+    );
+
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span
+          data-testid={`admin-inst-identity-${testIdSuffix}`}
+          title={
+            inst.identityConflictReason ||
+            "Khớp duy nhất theo họ tên có dấu trong danh bạ LMS (Tầng 3) — cần xác nhận 1 lần."
+          }
+          className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+        >
+          Cần xác nhận GV
+        </span>
+        {onConfirmTeacherLink && confirmName && confirmId && (
+          <button
+            type="button"
+            data-testid={`admin-inst-confirm-link-${testIdSuffix}`}
+            disabled={Boolean(busyTeacherKey)}
+            onClick={() => onConfirmTeacherLink(confirmName, confirmId)}
+            title={`Xác nhận liên kết họ tên "${confirmName}" với hồ sơ GV trên LMS`}
+            className="neo-btn-yellow inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-extrabold disabled:opacity-50 cursor-pointer"
+          >
+            {isConfirming && <Loader2 className="w-3 h-3 animate-spin" />}
+            ✓ Xác nhận liên kết
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const conflictTip =
+    inst.identityConflictReason ||
+    inst.emailBlockedReason ||
+    (status === "CONFLICT_REVIEW"
+      ? "Phát hiện xung đột danh tính giữa các nguồn hoặc trùng họ tên trong danh bạ LMS."
+      : "Chưa khớp được hồ sơ giáo viên trong danh bạ LMS.");
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span
+        data-testid={`admin-inst-identity-${testIdSuffix}`}
+        title={conflictTip}
+        className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-900 border border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+      >
+        ⚠️ Cần đối chiếu
+      </span>
+    </div>
   );
 }
 
@@ -174,6 +525,11 @@ export function AdminTabsContent({
   onProvisionBatchSpckTasks,
   onCopyText,
   copiedKey,
+  deltaReport,
+  latestSnapshot,
+  directoryStatus,
+  onConfirmTeacherLink,
+  busyTeacherKey,
 }: AdminTabsContentProps) {
   const [expandedSpckClasses, setExpandedSpckClasses] = useState<
     Record<string, boolean>
@@ -228,7 +584,7 @@ export function AdminTabsContent({
                   <th className="p-3 font-bold">Buổi &amp; Ca học</th>
                   <th className="p-3 font-bold">Điểm danh</th>
                   <th className="p-3 font-bold">Tổng kết &amp; NX HV</th>
-                  <th className="p-3 font-bold">Check 48h (Zalo / LMS)</th>
+                  <th className="p-3 font-bold">NX Zalo (Teaching) / NX LMS</th>
                   <th className="p-3 font-bold">Mốc &amp; Thao tác</th>
                 </tr>
               </thead>
@@ -236,6 +592,17 @@ export function AdminTabsContent({
                 {classes.map((cls) => {
                   const isBusy = busyClassCode === cls.classCode;
                   const sn = cls.weeklyOps.evaluatedSessionNumber || cls.currentSessionNumber;
+                  const bcnbVerified = resolveAdminBcnbVerified(cls);
+                  const zaloState = resolveAdminChannelState(
+                    cls.weeklyOps.zaloChannelState,
+                    cls.weeklyOps.isZaloLateOrMissing,
+                    bcnbVerified
+                  );
+                  const lmsState = resolveAdminChannelState(
+                    cls.weeklyOps.lmsChannelState,
+                    cls.weeklyOps.isLmsLateOrMissing,
+                    bcnbVerified
+                  );
                   return (
                     <tr
                       key={cls.classCode}
@@ -341,37 +708,60 @@ export function AdminTabsContent({
                         )}
                       </td>
 
-                      <td className="p-3 space-y-1 text-xs">
-                        <div>
-                          Zalo:{" "}
-                          <strong
-                            className={
-                              cls.weeklyOps.isZaloLateOrMissing
-                                ? "text-rose-700 dark:text-rose-300"
-                                : "text-emerald-700 dark:text-emerald-300"
-                            }
-                          >
-                            {cls.weeklyOps.zaloStatus || "Chưa có dòng check"}
-                          </strong>
+                      <td className="p-3 space-y-1.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[var(--text-secondary)]">
+                            NX Zalo (Teaching):
+                          </span>
+                          {renderChannelStatePill(
+                            zaloState,
+                            cls.weeklyOps.zaloStatus,
+                            `admin-weekly-zalo-state-${cls.classCode}`
+                          )}
                           {cls.weeklyOps.zaloDeadline && (
                             <span className="text-[11px] text-[var(--text-secondary)]">
-                              {" "}
                               ({cls.weeklyOps.zaloDeadline})
                             </span>
                           )}
                         </div>
-                        <div>
-                          LMS:{" "}
-                          <strong
-                            className={
-                              cls.weeklyOps.isLmsLateOrMissing
-                                ? "text-rose-700 dark:text-rose-300"
-                                : "text-emerald-700 dark:text-emerald-300"
-                            }
-                          >
-                            {cls.weeklyOps.lmsCheckStatus || "Chưa có dòng check"}
-                          </strong>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[var(--text-secondary)]">
+                            NX LMS:
+                          </span>
+                          {renderChannelStatePill(
+                            lmsState,
+                            cls.weeklyOps.lmsCheckStatus,
+                            `admin-weekly-lms-state-${cls.classCode}`
+                          )}
+                          {cls.weeklyOps.lmsDeadline && (
+                            <span className="text-[11px] text-[var(--text-secondary)]">
+                              ({cls.weeklyOps.lmsDeadline})
+                            </span>
+                          )}
                         </div>
+                        {!bcnbVerified && (
+                          <div>
+                            <span
+                              data-testid={`admin-bcnb-unverified-${cls.classCode}`}
+                              title={
+                                cls.weeklyOps.bcnbVerifiedAt
+                                  ? `BCNB tuần này chưa xác minh${
+                                      cls.weeklyOps.bcnbUnverifiedReason
+                                        ? ` (${cls.weeklyOps.bcnbUnverifiedReason})`
+                                        : ""
+                                    }. Mốc xác minh trước: ${formatAdminShortTimestamp(
+                                      cls.weeklyOps.bcnbVerifiedAt
+                                    )}`
+                                  : cls.weeklyOps.bcnbUnverifiedReason ||
+                                    "Chưa xác minh đúng tuần bảng Kiểm tra nhận xét (BCNB) trên Teaching."
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              BCNB chưa xác minh
+                            </span>
+                          </div>
+                        )}
                         {cls.weeklyOps.checkIssueNote && (
                           <div className="text-[11px] text-amber-700 dark:text-amber-300">
                             {cls.weeklyOps.checkIssueNote}
@@ -1101,8 +1491,45 @@ export function AdminTabsContent({
   return (
     <div className="space-y-4">
       <div className="mindx-card mindx-card-emerald rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="font-bold text-sm">
-          Tin nhắn tổng hợp nhắc việc toàn cơ sở (Zalo Group Giảng viên)
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-bold text-sm">
+            Tin nhắn tổng hợp nhắc việc toàn cơ sở (Zalo Group Giảng viên)
+          </span>
+          {directoryStatus && (
+            <span
+              data-testid="admin-teacher-directory-status"
+              title={
+                directoryStatus.directoryComplete
+                  ? `Danh bạ GV LMS đầy đủ (${directoryStatus.activeTeachers}/${directoryStatus.totalTeachers} hoạt động)${
+                      directoryStatus.syncedAt
+                        ? ` • Đồng bộ lúc ${formatAdminShortTimestamp(
+                            directoryStatus.syncedAt
+                          )}`
+                        : ""
+                    }`
+                  : directoryStatus.error ||
+                    "Danh bạ GV LMS chưa đầy đủ — chạy Quét toàn cơ sở để cập nhật."
+              }
+              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                directoryStatus.directoryComplete
+                  ? "bg-emerald-100 text-emerald-900 border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+                  : "bg-amber-100 text-amber-900 border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+              }`}
+            >
+              {directoryStatus.directoryComplete
+                ? `Danh bạ GV: ${directoryStatus.activeTeachers} hoạt động`
+                : "Danh bạ GV chưa đủ"}
+            </span>
+          )}
+          {latestSnapshot?.createdAt && (
+            <span
+              data-testid="admin-tab5-snapshot-badge"
+              title={`Bản chụp bất biến #${latestSnapshot.snapshotId}`}
+              className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800 border border-slate-500 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+            >
+              Mốc chụp: {formatAdminShortTimestamp(latestSnapshot.createdAt)}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -1145,16 +1572,27 @@ export function AdminTabsContent({
                 </td>
               </tr>
             ) : (
-              instructors.map((inst) => {
-                const key = `INST_${inst.instructorName}`;
-                const isCopied = copiedKey === key;
+              instructors.map((inst, idx) => {
+                const rowKey = inst.teacherKey || `${inst.instructorName}_${idx}`;
+                const copyKey = `INST_${inst.teacherKey || inst.instructorName}`;
+                const isCopied = copiedKey === copyKey;
+                const instDelta = findAdminInstructorDelta(deltaReport, inst);
                 return (
                   <tr
-                    key={inst.instructorName}
+                    key={rowKey}
                     className="hover:bg-[var(--surface-subtle)]/60 align-top"
                   >
-                    <td className="p-3">
-                      <div className="font-bold">{inst.instructorName}</div>
+                    <td className="p-3 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold">{inst.instructorName}</span>
+                        {renderInstructorDeltaBadge(instDelta, rowKey)}
+                      </div>
+                      {renderInstructorIdentityBlock(
+                        inst,
+                        rowKey,
+                        busyTeacherKey,
+                        onConfirmTeacherLink
+                      )}
                       <div className="text-[11px] text-[var(--text-secondary)]">
                         {inst.classCodes.join(", ")}
                       </div>
@@ -1207,7 +1645,7 @@ export function AdminTabsContent({
                     <td className="p-3 space-y-2">
                       <button
                         type="button"
-                        onClick={() => onCopyText(key, inst.zaloReminderText)}
+                        onClick={() => onCopyText(copyKey, inst.zaloReminderText)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
                       >
                         {isCopied ? (

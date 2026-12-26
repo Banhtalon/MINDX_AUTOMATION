@@ -526,6 +526,7 @@ async function runStage2Tests() {
   // =========================================================================
   console.log("\n[TB5-S2-01] Testing Bootstrap 5.3.3 13-col + tr[data-*] + modal noise...");
   const bootstrap5Week49Html = `
+    <header class="cs-topbar"><div class="cs-brand-sub">Tuần 49 (30/11/2026 - 06/12/2026)</div></header>
     <div class="modal" id="missAttModal">
       <table>
         <thead><tr><th>STT</th><th>Lớp thiếu ĐD</th><th>Buổi</th></tr></thead>
@@ -538,6 +539,7 @@ async function runStage2Tests() {
       <input id="year-input" type="number" name="year" value="2026">
       <a href="?week=50&amp;year=2026" class="btn-clean" title="Tuần sau (Tuần 50/2026)">Next</a>
     </form>
+    <script>const selectedWeek = 49; const selectedYear = 2026;</script>
     <table class="table">
       <thead>
         <tr>
@@ -829,8 +831,10 @@ async function runStage2Tests() {
   // =========================================================================
   console.log("[TB5-S2-04] Testing fetchAdminTeachingOverviewPages 2-week merge & legacy 0-extra-fetch...");
   const w50Html = `
+    <header class="cs-topbar"><div class="cs-brand-sub">Tuần 50 (07/12/2026 - 13/12/2026)</div></header>
     <a href="?week=49&amp;year=2026" title="Tuần trước (Tuần 49/2026)"></a>
     <input id="week-input" value="50"><input id="year-input" value="2026">
+    <script>const selectedWeek = 50; const selectedYear = 2026;</script>
     <table>
       <thead><tr><th>#</th><th>Mã lớp / Khối</th><th>Buổi</th><th>Giảng viên &amp; Trợ giảng</th><th>ĐD LMS</th><th>Deadline Zalo</th><th>NX Zalo</th><th>Deadline LMS</th><th>NX LMS</th><th>Mô tả vấn đề (QC)</th><th>Ghi chú Giảng viên</th><th>Tình trạng</th><th>Thao tác</th></tr></thead>
       <tbody>
@@ -841,8 +845,10 @@ async function runStage2Tests() {
       </tbody>
     </table>
   `;
+  const w50NowMs = Date.parse("2026-12-10T10:00:00+07:00");
   const requestedPaths: string[] = [];
   const multiWeekResult = await fetchAdminTeachingOverviewPages({
+    nowMs: w50NowMs,
     httpClient: {
       getHtmlPage: async (rel: string) => {
         requestedPaths.push(rel);
@@ -862,6 +868,7 @@ async function runStage2Tests() {
 
   // Soft error on prev week must preserve current week rows and emit warning
   const prevErrResult = await fetchAdminTeachingOverviewPages({
+    nowMs: w50NowMs,
     httpClient: {
       getHtmlPage: async (rel: string) => {
         if (rel === "/index.php") return "";

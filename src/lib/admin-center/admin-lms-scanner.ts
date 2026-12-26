@@ -24,6 +24,7 @@ import {
   isQueueStoppedError,
   lmsHttpClient,
   paceLmsBatchRequest,
+  type LmsTeachersDirectoryResult,
 } from "../lms/lms-http-client";
 import {
   AuthService,
@@ -50,6 +51,7 @@ import { ensureQueueNotStopped } from "../teaching/teaching-http-client";
 import {
   isRemoteStudentInactive,
   normalizeVietnameseName,
+  normalizeVietnameseNamePreserveTones,
 } from "../utils/vietnamese-match";
 import {
   cleanTeacherPlaceholder,
@@ -60,23 +62,43 @@ import {
   isMakeupCompletedStatus,
   isTeachingCheckLateOrMissing,
   type AdminTeachingHttpFetcherDeps,
+  type TeachingBcnbWeekVerificationSummary,
+  type TeachingChannelComplianceState,
   type TeachingCheckNhanXetEntry,
   type TeachingHocBuEntry,
   type TeachingPerClassDetail,
   type TeachingScheduleClassEntry,
 } from "./admin-teaching-scraper";
+import {
+  ADMIN_REPORT_RULE_VERSION,
+  buildImmutableSnapshotPayload,
+  computeAdminDeltaReport,
+  parseSnapshotRecordToDto,
+} from "./admin-report-builder";
+import {
+  isTaRoleNameStrict,
+  isTeacherPlaceholderName,
+  resolveTeacherIdentity3Tier,
+} from "./admin-teacher-identity";
 import { buildInstructorSummariesAndCampusText } from "./admin-zalo-reminder";
 import type {
   AdminBlockType,
   AdminBtvnCodingSummary,
+  AdminBtvnSyncSeverity,
   AdminCenterOverviewResponse,
   AdminClassRowDto,
   AdminEarlyWarningItem,
   AdminOverviewKpis,
   AdminScanProgressState,
+  AdminSnapshotSourceCompleteness,
   AdminSpckAuditSummary,
   AdminSpckSlotAuditItem,
   AdminSpckTeachingTasksSummary,
+  AdminTeacherDirectoryStatusDto,
+  AdminTeacherIdentityLinkDto,
+  AdminTeacherPresenceState,
+  AdminTeacherResponsibleRole,
+  AdminTeachingChannelState,
   AdminWeeklyCheckpointAlert,
   AdminWeeklyOpsSummary,
 } from "./admin-types";
@@ -724,23 +746,119 @@ function findMatchingCheckNhanXetRow(
     : null;
 }
 
-function isBtvnScoreCellOutOfSync(
+interface PersistedWeeklyTeacherMeta {
+  mainTeacherId?: string | null;
+  mainTeacherUsername?: string;
+  assistantTeacherId?: string | null;
+  assistantTeacherUsername?: string;
+  teachingInstructorUsername?: string;
+  teacherSourceConflicts?: string[];
+}
+
+function normalizeTeacherAttendanceEntryStatus(
+  rawStatus: unknown
+): "PRESENT" | "ABSENT" | "MISSING_STATUS" {
+  const s = String(rawStatus ?? "").normalize("NFC").trim().toUpperCase();
+  if (!s) return "MISSING_STATUS";
+  if (
+    s === "PRESENT" ||
+    s === "ATTENDED" ||
+    s === "CHECKED_IN" ||
+    s === "LATE" ||
+    s === "ON_TIME" ||
+    s === "TEACHED" ||
+    s === "TAUGHT" ||
+    s === "COMPLETED" ||
+    s === "DONE" ||
+    s === "CO_MAT" ||
+    s === "CÓ MẶT"
+  ) {
+    return "PRESENT";
+  }
+  if (
+    s === "ABSENT" ||
+    s === "OFF" ||
+    s === "LEAVE" ||
+    s === "CANCELLED" ||
+    s === "CANCELED" ||
+    s === "EXCUSED" ||
+    s === "NO_SHOW" ||
+    s === "VANG" ||
+    s === "VẮNG" ||
+    s === "NGHI" ||
+    s === "NGHỈ"
+  ) {
+    return "ABSENT";
+  }
+  return "MISSING_STATUS";
+}
+
+function deriveTeachingChannelState(
+  explicitState: TeachingChannelComplianceState | undefined,
+  statusText: string,
+  bcnbVerified: boolean
+): AdminTeachingChannelState {
+  if (!bcnbVerified) return "UNVERIFIED";
+  if (
+    explicitState === "DONE" ||
+    explicitState === "IN_WINDOW" ||
+    explicitState === "OVERDUE" ||
+    explicitState === "UNVERIFIED"
+  ) {
+    return explicitState;
+  }
+  const s = String(statusText || "").trim();
+  if (!s || /chưa xác minh|không rõ|unverified/i.test(s)) return "UNVERIFIED";
+  if (isTeachingCheckLateOrMissing(s)) return "OVERDUE";
+  if (/đã hoàn thành|đúng hạn|hoàn thành/i.test(s)) return "DONE";
+  if (/chưa/i.test(s)) return "IN_WINDOW";
+  return "UNVERIFIED";
+}
+
+function isTimestampStrictlyNewer(
+  latestTs: string | null | undefined,
+  baselineTs: string | null | undefined
+): boolean {
+  const a = String(latestTs || "").trim();
+  const b = String(baselineTs || "").trim();
+  if (!a || !b) return false;
+  const sqliteLocalRegex = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+  if (sqliteLocalRegex.test(a) && sqliteLocalRegex.test(b)) {
+    return a > b;
+  }
+  const toMs = (raw: string): number => {
+    if (sqliteLocalRegex.test(raw)) {
+      return Date.parse(raw.replace(" ", "T"));
+    }
+    return Date.parse(raw);
+  };
+  const msA = toMs(a);
+  const msB = toMs(b);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msA > msB;
+  }
+  return a > b;
+}
+
+type BtvnCellCompareResult = "MATCHED" | "MISSING" | "MISMATCHED";
+
+function compareBtvnScoreCell(
   localRaw: number,
   localMax: number,
   localNorm5: number | null | undefined,
   remoteRow: RemoteTeachingScoreRow | undefined,
   declaredExerciseMax: number | undefined
-): boolean {
+): BtvnCellCompareResult {
   if (
     !remoteRow ||
     remoteRow.raw_score === null ||
     remoteRow.raw_score === undefined ||
     String(remoteRow.raw_score).trim() === ""
   ) {
-    return true;
+    return "MISSING";
   }
   const remoteRaw = Number(remoteRow.raw_score);
-  if (!Number.isFinite(remoteRaw)) return true;
+  if (!Number.isFinite(remoteRaw)) return "MISMATCHED";
 
   const effLocalMax = Number.isFinite(localMax) && localMax > 0 ? localMax : 100;
   const effLocalNorm5 =
@@ -758,7 +876,7 @@ function isBtvnScoreCellOutOfSync(
 
   if (effRemoteMax > 0) {
     const remoteNorm5 = (remoteRaw / effRemoteMax) * 5;
-    return Math.abs(remoteNorm5 - effLocalNorm5) > 0.06;
+    return Math.abs(remoteNorm5 - effLocalNorm5) > 0.06 ? "MISMATCHED" : "MATCHED";
   }
 
   const remoteExplicitNorm = Number(remoteRow.normalized_score);
@@ -767,11 +885,11 @@ function isBtvnScoreCellOutOfSync(
     remoteRow.normalized_score !== undefined &&
     Number.isFinite(remoteExplicitNorm)
   ) {
-    return Math.abs(remoteExplicitNorm - effLocalNorm5) > 0.06;
+    return Math.abs(remoteExplicitNorm - effLocalNorm5) > 0.06 ? "MISMATCHED" : "MATCHED";
   }
 
   const fallbackNorm5 = (remoteRaw / effLocalMax) * 5;
-  return Math.abs(fallbackNorm5 - effLocalNorm5) > 0.06;
+  return Math.abs(fallbackNorm5 - effLocalNorm5) > 0.06 ? "MISMATCHED" : "MATCHED";
 }
 
 function buildSubmissionStudentIdResolver(
@@ -1044,6 +1162,7 @@ export interface ComputeAdminClassAuditsInput {
   spckRosterCoverageWarning?: string;
   teachingScheduleEntry?: TeachingScheduleClassEntry | null;
   teachingCheckRows?: TeachingCheckNhanXetEntry[];
+  teachingBcnbVerification?: TeachingBcnbWeekVerificationSummary | null;
   teachingDetail?: TeachingPerClassDetail | null;
   teachingMakeupRows?: TeachingHocBuEntry[];
   teachingAllMakeupRows?: TeachingHocBuEntry[];
@@ -1179,30 +1298,34 @@ export function computeAdminClassAudits(
     evaluatedSessionDate
   );
 
-  // Resolve mainTeacher, assistantTeacher, and evaluatedSessionTeacher with rotation awareness:
+  // Resolve mainTeacher, assistantTeacher, and evaluatedSessionTeacher with rotation awareness (B3 + B4):
   // (1) Active non-TA teacher in current/upcoming slots (from last slot backwards)
   // (2) Teaching schedule / check_nhanxet when LMS class.teachers is empty or stale
   // (3) Active non-TA teacher in clsData.teachers (preserves F07)
   // (4) Slot teachers/attendance backwards across all slots (preserves FINISHED classes like armb19)
   // (5) Fallback rawClassMeta.mainTeacher
-  const isTaRoleName = (rawRole: unknown): boolean => {
-    const roleName = String(rawRole || "").toLowerCase();
-    return (
-      roleName === "ta" ||
-      /\bta\b/.test(roleName) ||
-      roleName.includes("assistant") ||
-      roleName.includes("trợ") ||
-      roleName.includes("mentor") ||
-      roleName.includes("tutor")
-    );
-  };
+  const isTaRoleName = (rawRole: unknown): boolean =>
+    isTaRoleNameStrict(String(rawRole || ""));
 
   interface ParsedTeacherInfo {
+    id: string;
     name: string;
     username: string;
     isTa: boolean;
     isActive: boolean;
   }
+
+  const extractRoleText = (t: any): string =>
+    [
+      t?.role?.name,
+      t?.role?.shortName,
+      typeof t?.role === "string" ? t.role : "",
+      t?.teacher?.role?.name,
+      t?.teacher?.role?.shortName,
+    ]
+      .map((v) => String(v || "").trim())
+      .filter(Boolean)
+      .join(" ");
 
   const parseTeacherList = (list: any[]): ParsedTeacherInfo[] => {
     if (!Array.isArray(list)) return [];
@@ -1213,17 +1336,27 @@ export function computeAdminClassAudits(
     });
     const out: ParsedTeacherInfo[] = [];
     for (const t of ordered) {
+      const id = String(
+        t?.teacher?.id ||
+          t?.teacher?._id ||
+          t?.teacherId ||
+          (!t?.teacher ? t?.id : "") ||
+          ""
+      ).trim();
       const name = String(
-        t?.teacher?.fullName || t?.fullName || t?.teacher?.username || ""
+        t?.teacher?.fullName ||
+          t?.fullName ||
+          t?.teacher?.username ||
+          t?.username ||
+          ""
       ).trim();
       const username = String(t?.teacher?.username || t?.username || "")
         .trim()
         .toLowerCase();
-      if (!name && !username) continue;
-      const roleName = String(
-        t?.role?.name || t?.role?.shortName || t?.role || ""
-      );
+      if (!name && !username && !id) continue;
+      const roleName = extractRoleText(t);
       out.push({
+        id,
         name: name || username,
         username,
         isTa: isTaRoleName(roleName),
@@ -1236,37 +1369,116 @@ export function computeAdminClassAudits(
   let assistantTeacher = cleanTeacherPlaceholder(
     String(input.rawClassMeta.assistantTeacher || "")
   );
+  let assistantTeacherId = "";
+  let assistantTeacherUsername = "";
+
   const displayNameByUsername = new Map<string, string>();
-  const registerTeacherDisplay = (username: string, name: string) => {
-    const u = username.trim().toLowerCase();
-    const n = name.trim();
+  const knownTeacherById = new Map<string, { id: string; name: string; username: string }>();
+  const knownTeacherByUsername = new Map<
+    string,
+    { id: string; name: string; username: string }
+  >();
+  const knownTeachersByToneName = new Map<
+    string,
+    Array<{ id: string; name: string; username: string }>
+  >();
+
+  const taTeacherIds = new Set<string>();
+  const taTeacherUsernames = new Set<string>();
+  const taTeacherNamesTones = new Set<string>();
+  const nonTaTeacherIds = new Set<string>();
+  const nonTaTeacherUsernames = new Set<string>();
+
+  const registerTeacherRecord = (rec: {
+    id: string;
+    username: string;
+    name: string;
+    isTa?: boolean;
+  }) => {
+    const id = rec.id.trim();
+    const u = rec.username.trim().toLowerCase();
+    const n = rec.name.trim();
     if (u && n && n.toLowerCase() !== u) {
       if (!displayNameByUsername.has(u)) {
         displayNameByUsername.set(u, n);
+      }
+    }
+    if (rec.isTa) {
+      if (id) taTeacherIds.add(id);
+      if (u) taTeacherUsernames.add(u);
+      const nt = normalizeVietnameseNamePreserveTones(n);
+      if (nt) taTeacherNamesTones.add(nt);
+    } else if (rec.isTa === false) {
+      if (id) nonTaTeacherIds.add(id);
+      if (u) nonTaTeacherUsernames.add(u);
+    }
+
+    const entry = { id, name: n || u, username: u };
+    if (id) {
+      const prev = knownTeacherById.get(id);
+      knownTeacherById.set(id, {
+        id,
+        name: prev?.name && prev.name.toLowerCase() !== prev.username ? prev.name : entry.name,
+        username: prev?.username || u,
+      });
+    }
+    if (u) {
+      const prev = knownTeacherByUsername.get(u);
+      knownTeacherByUsername.set(u, {
+        id: prev?.id || id,
+        name: prev?.name && prev.name.toLowerCase() !== u ? prev.name : entry.name,
+        username: u,
+      });
+    }
+    const nt = normalizeVietnameseNamePreserveTones(entry.name);
+    if (nt) {
+      const list = knownTeachersByToneName.get(nt) || [];
+      const existing = list.find(
+        (x) => (id && x.id === id) || (!id && !x.id && x.username === u)
+      );
+      if (!existing) {
+        list.push(entry);
+        knownTeachersByToneName.set(nt, list);
+      } else {
+        if (!existing.id && id) existing.id = id;
+        if (!existing.username && u) existing.username = u;
       }
     }
   };
 
   const classTeachersParsed = parseTeacherList(clsData?.teachers || []);
   for (const t of classTeachersParsed) {
-    registerTeacherDisplay(t.username, t.name);
+    registerTeacherRecord(t);
     if (t.isTa && !assistantTeacher) {
       assistantTeacher = t.name;
+      assistantTeacherId = t.id;
+      assistantTeacherUsername = t.username;
     }
   }
   for (let si = slots.length - 1; si >= 0; si--) {
     const s = slots[si];
     for (const t of parseTeacherList(s?.teachers || [])) {
-      registerTeacherDisplay(t.username, t.name);
+      registerTeacherRecord(t);
       if (t.isTa && !assistantTeacher) {
         assistantTeacher = t.name;
+        assistantTeacherId = t.id;
+        assistantTeacherUsername = t.username;
       }
     }
     if (Array.isArray(s?.teacherAttendance)) {
       for (const ta of s.teacherAttendance) {
-        const u = String(ta?.teacher?.username || "").trim().toLowerCase();
-        const n = String(ta?.teacher?.fullName || "").trim();
-        registerTeacherDisplay(u, n);
+        const id = String(ta?.teacher?.id || ta?.teacher?._id || ta?.teacherId || "").trim();
+        const u = String(ta?.teacher?.username || ta?.username || "")
+          .trim()
+          .toLowerCase();
+        const n = String(ta?.teacher?.fullName || ta?.fullName || "").trim();
+        const roleStr = extractRoleText(ta);
+        registerTeacherRecord({
+          id,
+          username: u,
+          name: n || u,
+          isTa: roleStr ? isTaRoleName(roleStr) : undefined,
+        });
       }
     }
   }
@@ -1279,9 +1491,31 @@ export function computeAdminClassAudits(
     assistantTeacher = cleanTeacherPlaceholder(matchedCheckRow.assistantTeacher);
   }
 
+  // Tone-preserving TA filter (B4: "Trần Hà" !== "Trần Hạ")
   const assistantNormForFilter = assistantTeacher
-    ? normalizeVietnameseName(assistantTeacher)
+    ? normalizeVietnameseNamePreserveTones(assistantTeacher)
     : "";
+  if (assistantNormForFilter) {
+    taTeacherNamesTones.add(assistantNormForFilter);
+  }
+
+  const isKnownTaEntry = (entry: {
+    id?: string;
+    username?: string;
+    name?: string;
+    roleText?: string;
+  }): boolean => {
+    if (entry.roleText && isTaRoleName(entry.roleText)) return true;
+    const id = String(entry.id || "").trim();
+    const u = String(entry.username || "").trim().toLowerCase();
+    const nt = normalizeVietnameseNamePreserveTones(String(entry.name || ""));
+    if (id && nonTaTeacherIds.has(id) && !taTeacherIds.has(id)) return false;
+    if (u && nonTaTeacherUsernames.has(u) && !taTeacherUsernames.has(u)) return false;
+    if (id && taTeacherIds.has(id)) return true;
+    if (u && taTeacherUsernames.has(u)) return true;
+    if (nt && taTeacherNamesTones.has(nt)) return true;
+    return false;
+  };
 
   const isSameTeacherRef = (
     refA: string,
@@ -1289,9 +1523,10 @@ export function computeAdminClassAudits(
   ): boolean => {
     if (!refA || !entry) return false;
     const cleanA = refA.trim().toLowerCase();
+    if (entry.id && refA.trim() === entry.id) return true;
     if (entry.username && cleanA === entry.username) return true;
-    const normA = normalizeVietnameseName(refA);
-    const normB = normalizeVietnameseName(entry.name);
+    const normA = normalizeVietnameseNamePreserveTones(refA);
+    const normB = normalizeVietnameseNamePreserveTones(entry.name);
     return Boolean(normA && normB && normA === normB);
   };
 
@@ -1306,7 +1541,8 @@ export function computeAdminClassAudits(
           (r) =>
             Number(r.sessionNumber) === teachingSessNum &&
             String(r.mainTeacher || "").trim() &&
-            normalizeVietnameseName(r.mainTeacher) !== assistantNormForFilter
+            normalizeVietnameseNamePreserveTones(r.mainTeacher) !==
+              assistantNormForFilter
         );
         if (checkForSched?.mainTeacher) {
           return checkForSched.mainTeacher.trim();
@@ -1315,7 +1551,7 @@ export function computeAdminClassAudits(
       if (
         matchedCheckRow?.mainTeacher &&
         String(matchedCheckRow.mainTeacher).trim() &&
-        normalizeVietnameseName(matchedCheckRow.mainTeacher) !==
+        normalizeVietnameseNamePreserveTones(matchedCheckRow.mainTeacher) !==
           assistantNormForFilter
       ) {
         return matchedCheckRow.mainTeacher.trim();
@@ -1324,7 +1560,226 @@ export function computeAdminClassAudits(
     return clean;
   };
 
+  interface SlotTeacherResolution {
+    id: string | null;
+    name: string;
+    username: string;
+    presence?: AdminTeacherPresenceState;
+    candidates?: string[];
+    fromAttendance: boolean;
+  }
+
+  /**
+   * Resolves the responsible non-TA teacher for any single LMS slot (used for both
+   * `evalSlot` in B4 and Checkpoint `milestoneSlot` in B5) with strict 4-state
+   * `teacherAttendance` precedence:
+   *  - 1 distinct PRESENT -> PRESENT (ignores ABSENT and unstatused entries)
+   *  - >=2 distinct PRESENT -> MULTI_TEACHER
+   *  - 0 PRESENT & 1 MISSING_STATUS -> MISSING_STATUS (blocks automated email)
+   *  - 0 PRESENT & >=2 MISSING_STATUS -> MULTI_TEACHER
+   *  - 0 PRESENT & 0 MISSING_STATUS & >=1 ABSENT -> ABSENT (blocks automated email)
+   */
+  const resolveSlotTeacherInfo = (
+    targetSlot: any | null,
+    targetSessionNum: number
+  ): SlotTeacherResolution | null => {
+    if (targetSlot) {
+      const slotTeachersParsed = parseTeacherList(targetSlot?.teachers || []);
+      const slotTaIds = new Set<string>();
+      const slotTaUsers = new Set<string>();
+      const slotTaNames = new Set<string>();
+      const slotNonTaIds = new Set<string>();
+      const slotNonTaUsers = new Set<string>();
+      for (const st of slotTeachersParsed) {
+        if (st.isTa) {
+          if (st.id) slotTaIds.add(st.id);
+          if (st.username) slotTaUsers.add(st.username);
+          const nt = normalizeVietnameseNamePreserveTones(st.name);
+          if (nt) slotTaNames.add(nt);
+        } else {
+          if (st.id) slotNonTaIds.add(st.id);
+          if (st.username) slotNonTaUsers.add(st.username);
+        }
+      }
+
+      if (
+        Array.isArray(targetSlot.teacherAttendance) &&
+        targetSlot.teacherAttendance.length > 0
+      ) {
+        type AttCandidate = { id: string; name: string; username: string };
+        const presentMap = new Map<string, AttCandidate>();
+        const missingStatusMap = new Map<string, AttCandidate>();
+        const absentMap = new Map<string, AttCandidate>();
+
+        for (const ta of targetSlot.teacherAttendance) {
+          const rawId = String(
+            ta?.teacher?.id || ta?.teacher?._id || ta?.teacherId || ""
+          ).trim();
+          const rawUsername = String(ta?.teacher?.username || ta?.username || "")
+            .trim()
+            .toLowerCase();
+          const rawName = String(
+            ta?.teacher?.fullName ||
+              ta?.fullName ||
+              ta?.teacher?.username ||
+              ta?.username ||
+              ""
+          ).trim();
+          if (!rawName && !rawUsername && !rawId) continue;
+
+          // Cross-resolve id <-> username via known class/slot teacher maps so the same
+          // teacher appearing once by id and once by username deduplicates cleanly.
+          const resolvedByUser = rawUsername
+            ? knownTeacherByUsername.get(rawUsername)
+            : undefined;
+          const id = rawId || resolvedByUser?.id || "";
+          const resolvedById = id ? knownTeacherById.get(id) : undefined;
+          const username = rawUsername || resolvedById?.username || "";
+          const name =
+            rawName && rawName.toLowerCase() !== username
+              ? rawName
+              : resolvedById?.name || resolvedByUser?.name || rawName || username;
+
+          const roleText = extractRoleText(ta);
+          const normTones = normalizeVietnameseNamePreserveTones(name);
+          const explicitlyNonTaOnSlot =
+            (Boolean(id) && slotNonTaIds.has(id)) ||
+            (Boolean(username) && slotNonTaUsers.has(username));
+          const isTa =
+            (Boolean(roleText) && isTaRoleName(roleText)) ||
+            (!explicitlyNonTaOnSlot &&
+              ((Boolean(id) && slotTaIds.has(id)) ||
+                (Boolean(username) && slotTaUsers.has(username)) ||
+                (Boolean(normTones) && slotTaNames.has(normTones)) ||
+                isKnownTaEntry({ id, username, name, roleText })));
+          if (isTa) continue;
+
+          const dedupKey = id
+            ? `id:${id}`
+            : username
+            ? `u:${username}`
+            : `n:${normTones || name.toLowerCase()}`;
+          const candidate: AttCandidate = {
+            id,
+            name: name || username,
+            username,
+          };
+
+          const st = normalizeTeacherAttendanceEntryStatus(ta?.status);
+          if (st === "PRESENT") {
+            presentMap.set(dedupKey, candidate);
+          } else if (st === "ABSENT") {
+            absentMap.set(dedupKey, candidate);
+          } else {
+            missingStatusMap.set(dedupKey, candidate);
+          }
+        }
+
+        const presentList = Array.from(presentMap.values());
+        const missingList = Array.from(missingStatusMap.values());
+        const absentList = Array.from(absentMap.values());
+
+        if (presentList.length === 1) {
+          return {
+            id: presentList[0].id || null,
+            name: presentList[0].name,
+            username: presentList[0].username,
+            presence: "PRESENT",
+            fromAttendance: true,
+          };
+        }
+        if (presentList.length >= 2) {
+          return {
+            id: null,
+            name: presentList[0].name,
+            username: "",
+            presence: "MULTI_TEACHER",
+            candidates: presentList.map((t) => t.name),
+            fromAttendance: true,
+          };
+        }
+        if (missingList.length === 1) {
+          return {
+            id: missingList[0].id || null,
+            name: missingList[0].name,
+            username: missingList[0].username,
+            presence: "MISSING_STATUS",
+            fromAttendance: true,
+          };
+        }
+        if (missingList.length >= 2) {
+          return {
+            id: null,
+            name: missingList[0].name,
+            username: "",
+            presence: "MULTI_TEACHER",
+            candidates: missingList.map((t) => t.name),
+            fromAttendance: true,
+          };
+        }
+        if (absentList.length >= 1) {
+          return {
+            id: absentList.length === 1 ? absentList[0].id || null : null,
+            name: absentList[0].name,
+            username: absentList.length === 1 ? absentList[0].username : "",
+            presence: "ABSENT",
+            ...(absentList.length >= 2
+              ? { candidates: absentList.map((t) => t.name) }
+              : {}),
+            fromAttendance: true,
+          };
+        }
+      }
+
+      // No non-TA attendance entries -> check slot.teachers (active non-TA first, then any non-TA)
+      const activeSlotMains = slotTeachersParsed.filter((t) => t.isActive && !t.isTa);
+      const anySlotMain = activeSlotMains[0] || slotTeachersParsed.find((t) => !t.isTa);
+      if (anySlotMain) {
+        return {
+          id: anySlotMain.id || null,
+          name: anySlotMain.name,
+          username: anySlotMain.username,
+          fromAttendance: false,
+        };
+      }
+    }
+
+    if (targetSessionNum > 0) {
+      const matchingCheck = checkRows.find(
+        (r) =>
+          Number(r.sessionNumber) === targetSessionNum &&
+          String(r.mainTeacher || "").trim() &&
+          normalizeVietnameseNamePreserveTones(r.mainTeacher) !== assistantNormForFilter
+      );
+      if (matchingCheck?.mainTeacher) {
+        return {
+          id: null,
+          name: matchingCheck.mainTeacher.trim(),
+          username: "",
+          fromAttendance: false,
+        };
+      }
+    }
+
+    return null;
+  };
+
   let mainTeacher = "";
+  let mainTeacherId = "";
+  let mainTeacherUsername = "";
+  let mainTeacherResolvedFromFutureSlot = false;
+  const setMainTeacherInfo = (info: {
+    name: string;
+    id?: string;
+    username?: string;
+  }) => {
+    mainTeacher = info.name.trim();
+    mainTeacherId = String(info.id || "").trim();
+    mainTeacherUsername = String(info.username || "")
+      .trim()
+      .toLowerCase();
+  };
+
   const futureStartIdx = evalSlotIdx >= 0 ? evalSlotIdx + 1 : 0;
 
   // (1) Current/upcoming slots from end backwards: active non-TA teacher in slot.teachers or future slot.teacherAttendance
@@ -1333,22 +1788,25 @@ export function computeAdminClassAudits(
     const sTeachers = parseTeacherList(s?.teachers || []);
     const activeSlotMain = sTeachers.find((t) => t.isActive && !t.isTa);
     if (activeSlotMain) {
-      mainTeacher = activeSlotMain.name;
+      setMainTeacherInfo(activeSlotMain);
+      mainTeacherResolvedFromFutureSlot = true;
       break;
     }
     if (si > evalSlotIdx && Array.isArray(s?.teacherAttendance)) {
-      for (const ta of s.teacherAttendance) {
-        const taName = String(
-          ta?.teacher?.fullName || ta?.teacher?.username || ""
-        ).trim();
-        if (
-          taName &&
-          (!assistantNormForFilter ||
-            normalizeVietnameseName(taName) !== assistantNormForFilter)
-        ) {
-          mainTeacher = taName;
-          break;
-        }
+      const slotRes = resolveSlotTeacherInfo(s, -1);
+      if (
+        slotRes &&
+        slotRes.name &&
+        slotRes.presence !== "ABSENT" &&
+        slotRes.presence !== "MULTI_TEACHER"
+      ) {
+        setMainTeacherInfo({
+          name: slotRes.name,
+          id: slotRes.id || "",
+          username: slotRes.username,
+        });
+        mainTeacherResolvedFromFutureSlot = true;
+        break;
       }
     }
   }
@@ -1361,6 +1819,12 @@ export function computeAdminClassAudits(
   const teachingSchedRef = String(
     input.teachingScheduleEntry?.instructor || ""
   ).trim();
+  const teachingInstructorUsername =
+    teachingSchedRef &&
+    !/\s/.test(teachingSchedRef) &&
+    /^[a-z0-9_.-]+$/i.test(teachingSchedRef)
+      ? teachingSchedRef.toLowerCase()
+      : "";
   const checkRowTeacherRef = String(matchedCheckRow?.mainTeacher || "").trim();
   if (!mainTeacher) {
     if (teachingSchedRef) {
@@ -1371,18 +1835,28 @@ export function computeAdminClassAudits(
         const matchedActive = activeClassMains.find((t) =>
           isSameTeacherRef(teachingSchedRef, t)
         );
-        mainTeacher = matchedActive
-          ? matchedActive.name
-          : resolveScheduleTeacherDisplayName(teachingSchedRef);
+        if (matchedActive) {
+          setMainTeacherInfo(matchedActive);
+        } else {
+          const resolvedName = resolveScheduleTeacherDisplayName(teachingSchedRef);
+          const knownByUser = teachingInstructorUsername
+            ? knownTeacherByUsername.get(teachingInstructorUsername)
+            : undefined;
+          setMainTeacherInfo({
+            name: resolvedName,
+            id: knownByUser?.id || "",
+            username: knownByUser?.username || teachingInstructorUsername,
+          });
+        }
       }
     } else if (checkRowTeacherRef && activeClassMains.length === 0) {
-      mainTeacher = checkRowTeacherRef;
+      setMainTeacherInfo({ name: checkRowTeacherRef });
     }
   }
 
   // (3) Active non-TA teacher from clsData.teachers (preserves F07)
   if (!mainTeacher && activeClassMains.length > 0) {
-    mainTeacher = activeClassMains[0].name;
+    setMainTeacherInfo(activeClassMains[0]);
   }
 
   // (4) Fallback scanning all slots backwards (preserves FINISHED classes like armb19)
@@ -1394,22 +1868,23 @@ export function computeAdminClassAudits(
         sTeachers.find((t) => t.isActive && !t.isTa) ||
         sTeachers.find((t) => !t.isTa);
       if (slotMain) {
-        mainTeacher = slotMain.name;
+        setMainTeacherInfo(slotMain);
         break;
       }
       if (Array.isArray(s?.teacherAttendance) && s.teacherAttendance.length > 0) {
-        for (const ta of s.teacherAttendance) {
-          const taName = String(
-            ta?.teacher?.fullName || ta?.teacher?.username || ""
-          ).trim();
-          if (
-            taName &&
-            (!assistantNormForFilter ||
-              normalizeVietnameseName(taName) !== assistantNormForFilter)
-          ) {
-            mainTeacher = taName;
-            break;
-          }
+        const slotRes = resolveSlotTeacherInfo(s, -1);
+        if (
+          slotRes &&
+          slotRes.name &&
+          slotRes.presence !== "ABSENT" &&
+          slotRes.presence !== "MULTI_TEACHER"
+        ) {
+          setMainTeacherInfo({
+            name: slotRes.name,
+            id: slotRes.id || "",
+            username: slotRes.username,
+          });
+          break;
         }
       }
     }
@@ -1417,59 +1892,155 @@ export function computeAdminClassAudits(
 
   // (5) Fallback rawClassMeta.mainTeacher / teachingScheduleEntry
   if (!mainTeacher) {
-    mainTeacher =
+    const fallbackName =
       String(input.rawClassMeta.mainTeacher || "").trim() ||
       resolveScheduleTeacherDisplayName(teachingSchedRef);
+    setMainTeacherInfo({
+      name: fallbackName,
+      username:
+        !input.rawClassMeta.mainTeacher && teachingInstructorUsername
+          ? teachingInstructorUsername
+          : "",
+    });
   }
 
-  // Resolve teacher who actually stood in `evaluatedSessionNumber`
-  let evaluatedSessionTeacher = "";
-  if (evalSlot) {
-    if (
-      Array.isArray(evalSlot.teacherAttendance) &&
-      evalSlot.teacherAttendance.length > 0
-    ) {
-      for (const ta of evalSlot.teacherAttendance) {
-        const taName = String(
-          ta?.teacher?.fullName || ta?.teacher?.username || ""
-        ).trim();
-        if (
-          taName &&
-          (!assistantNormForFilter ||
-            normalizeVietnameseName(taName) !== assistantNormForFilter)
-        ) {
-          evaluatedSessionTeacher = taName;
-          break;
+  // Backfill mainTeacherId / mainTeacherUsername from unambiguous known class/slot teacher records
+  if (mainTeacher && (!mainTeacherId || !mainTeacherUsername)) {
+    const byUser = mainTeacherUsername
+      ? knownTeacherByUsername.get(mainTeacherUsername)
+      : undefined;
+    if (byUser) {
+      if (!mainTeacherId && byUser.id) mainTeacherId = byUser.id;
+      if (!mainTeacherUsername && byUser.username) mainTeacherUsername = byUser.username;
+    } else {
+      const normMainTones = normalizeVietnameseNamePreserveTones(mainTeacher);
+      const exactMatches = normMainTones
+        ? knownTeachersByToneName.get(normMainTones) || []
+        : [];
+      if (exactMatches.length === 1) {
+        if (!mainTeacherId && exactMatches[0].id) mainTeacherId = exactMatches[0].id;
+        if (!mainTeacherUsername && exactMatches[0].username) {
+          mainTeacherUsername = exactMatches[0].username;
         }
       }
     }
-    if (!evaluatedSessionTeacher) {
-      const evalSlotTeachers = parseTeacherList(evalSlot?.teachers || []);
-      const evalSlotMain = evalSlotTeachers.find((t) => t.isActive && !t.isTa);
-      if (evalSlotMain) {
-        evaluatedSessionTeacher = evalSlotMain.name;
+  }
+
+  // Detect genuine LMS vs Teaching source conflicts (strictly avoiding valid rotations)
+  const teacherSourceConflicts: string[] = [];
+  if (mainTeacherResolvedFromFutureSlot && teachingSchedRef) {
+    const schedMatchesMain =
+      (Boolean(teachingInstructorUsername) &&
+        Boolean(mainTeacherUsername) &&
+        teachingInstructorUsername === mainTeacherUsername) ||
+      normalizeVietnameseNamePreserveTones(
+        resolveScheduleTeacherDisplayName(teachingSchedRef)
+      ) === normalizeVietnameseNamePreserveTones(mainTeacher);
+    if (!schedMatchesMain) {
+      const schedMatchesKnownClassTeacher = activeClassMains.some((t) =>
+        isSameTeacherRef(teachingSchedRef, t)
+      );
+      if (!schedMatchesKnownClassTeacher) {
+        teacherSourceConflicts.push("SOURCE_CONFLICT_LMS_SLOT_VS_TEACHING_SCHEDULE");
       }
     }
   }
+
+  // Resolve teacher who actually stood in `evaluatedSessionNumber` (B4 4-state + tone-preserving)
+  const evalSlotResolved = resolveSlotTeacherInfo(evalSlot, evaluatedSessionNumber);
+  let evaluatedSessionTeacher = evalSlotResolved?.name || "";
+  let evaluatedSessionTeacherId: string | null = evalSlotResolved?.id ?? null;
+  let evaluatedSessionTeacherUsername = evalSlotResolved?.username || "";
+  let evaluatedSessionTeacherPresence: AdminTeacherPresenceState | undefined =
+    evalSlotResolved?.presence;
+  let evaluatedSessionTeacherCandidates: string[] | undefined =
+    evalSlotResolved?.candidates;
+
   if (!evaluatedSessionTeacher && checkRowTeacherRef) {
-    evaluatedSessionTeacher = checkRowTeacherRef;
+    if (
+      !assistantNormForFilter ||
+      normalizeVietnameseNamePreserveTones(checkRowTeacherRef) !==
+        assistantNormForFilter
+    ) {
+      evaluatedSessionTeacher = checkRowTeacherRef;
+    }
   }
   if (!evaluatedSessionTeacher) {
     evaluatedSessionTeacher = mainTeacher;
+    evaluatedSessionTeacherId = mainTeacherId || null;
+    evaluatedSessionTeacherUsername = mainTeacherUsername;
   }
-  const normMainTeacher = mainTeacher ? normalizeVietnameseName(mainTeacher) : "";
+
+  // Backfill eval teacher ID/username when unambiguous and NOT MULTI_TEACHER
+  if (
+    evaluatedSessionTeacher &&
+    evaluatedSessionTeacherPresence !== "MULTI_TEACHER" &&
+    (!evaluatedSessionTeacherId || !evaluatedSessionTeacherUsername)
+  ) {
+    const byUser = evaluatedSessionTeacherUsername
+      ? knownTeacherByUsername.get(evaluatedSessionTeacherUsername)
+      : undefined;
+    if (byUser) {
+      if (!evaluatedSessionTeacherId && byUser.id) {
+        evaluatedSessionTeacherId = byUser.id;
+      }
+      if (!evaluatedSessionTeacherUsername && byUser.username) {
+        evaluatedSessionTeacherUsername = byUser.username;
+      }
+    } else {
+      const normEvalTones = normalizeVietnameseNamePreserveTones(evaluatedSessionTeacher);
+      const exactMatches = normEvalTones
+        ? knownTeachersByToneName.get(normEvalTones) || []
+        : [];
+      if (exactMatches.length === 1) {
+        if (!evaluatedSessionTeacherId && exactMatches[0].id) {
+          evaluatedSessionTeacherId = exactMatches[0].id;
+        }
+        if (!evaluatedSessionTeacherUsername && exactMatches[0].username) {
+          evaluatedSessionTeacherUsername = exactMatches[0].username;
+        }
+      }
+    }
+  }
+
+  const normMainTeacher = mainTeacher
+    ? normalizeVietnameseNamePreserveTones(mainTeacher)
+    : "";
   const normEvalTeacher = evaluatedSessionTeacher
-    ? normalizeVietnameseName(evaluatedSessionTeacher)
+    ? normalizeVietnameseNamePreserveTones(evaluatedSessionTeacher)
     : "";
   const mainTeacherEntry = activeClassMains.find(
-    (t) => normalizeVietnameseName(t.name) === normMainTeacher
+    (t) =>
+      (mainTeacherId && t.id === mainTeacherId) ||
+      normalizeVietnameseNamePreserveTones(t.name) === normMainTeacher
   );
-  const isSessionTeacherDifferent = Boolean(
-    normMainTeacher &&
-      normEvalTeacher &&
-      normMainTeacher !== normEvalTeacher &&
-      !isSameTeacherRef(evaluatedSessionTeacher, mainTeacherEntry)
-  );
+
+  const isSessionTeacherDifferent = (() => {
+    if (evaluatedSessionTeacherPresence === "MULTI_TEACHER") return true;
+    if (mainTeacherId && evaluatedSessionTeacherId) {
+      return mainTeacherId !== evaluatedSessionTeacherId;
+    }
+    if (mainTeacherUsername && evaluatedSessionTeacherUsername) {
+      return mainTeacherUsername !== evaluatedSessionTeacherUsername;
+    }
+    return Boolean(
+      normMainTeacher &&
+        normEvalTeacher &&
+        normMainTeacher !== normEvalTeacher &&
+        !isSameTeacherRef(evaluatedSessionTeacher, mainTeacherEntry)
+    );
+  })();
+
+  const evaluatedSessionTeacherRole: AdminTeacherResponsibleRole =
+    evaluatedSessionTeacherPresence === "MULTI_TEACHER"
+      ? "MULTI_TEACHER"
+      : isTeacherPlaceholderName(evaluatedSessionTeacher) &&
+        !evaluatedSessionTeacherId &&
+        !evaluatedSessionTeacherUsername
+      ? "UNASSIGNED"
+      : isSessionTeacherDifferent
+      ? "SUBSTITUTE"
+      : "MAIN";
 
   // Build StudentRecords for ReportCard snapshot extractor
   const existingStudentRecords: StudentRecord[] = activeLmsStudents.map((s) => ({
@@ -1672,16 +2243,56 @@ export function computeAdminClassAudits(
   // Cách 1B: Ô BTVN trên LMS là optional cho cả Coding lẫn Robotics — chỉ cần có Tổng kết buổi học là đạt
   const hasSummaryAndHomework = Boolean(evalSlot) && hasSummaryText;
 
+  const bcnbWeekVerified = (() => {
+    if (input.teachingBcnbVerification) {
+      return Boolean(input.teachingBcnbVerification.currentWeekVerified);
+    }
+    if (matchedCheckRow?.bcnbWeekVerified !== undefined) {
+      return Boolean(matchedCheckRow.bcnbWeekVerified);
+    }
+    return true;
+  })();
+  const bcnbVerifiedAt = bcnbWeekVerified
+    ? input.teachingBcnbVerification?.verifiedAt || new Date(nowMs).toISOString()
+    : null;
+  const bcnbUnverifiedReason = !bcnbWeekVerified
+    ? redactSecrets(
+        (input.teachingBcnbVerification?.unverifiedReasons || []).join("; ") ||
+          "BCNB chưa xác minh tuần"
+      )
+    : null;
+
   const zaloStatus =
     matchedCheckRow?.zaloStatus ||
     (evaluatedSessionNumber > 0 ? "Chưa xác minh" : "");
   const zaloDeadline = matchedCheckRow?.zaloDeadline || "";
-  const isZaloLateOrMissing = isTeachingCheckLateOrMissing(zaloStatus);
+  const zaloChannelState: AdminTeachingChannelState =
+    evaluatedSessionNumber <= 0 && !matchedCheckRow
+      ? "DONE"
+      : deriveTeachingChannelState(
+          matchedCheckRow?.zaloChannelState,
+          zaloStatus,
+          bcnbWeekVerified
+        );
+  const isZaloLateOrMissing = bcnbWeekVerified
+    ? isTeachingCheckLateOrMissing(zaloStatus, zaloChannelState)
+    : false;
+
   const lmsCheckStatus =
     matchedCheckRow?.lmsStatus ||
     (evaluatedSessionNumber > 0 ? "Chưa xác minh" : "");
   const lmsDeadline = matchedCheckRow?.lmsDeadline || "";
-  const isLmsLateOrMissing = isTeachingCheckLateOrMissing(lmsCheckStatus);
+  const lmsChannelState: AdminTeachingChannelState =
+    evaluatedSessionNumber <= 0 && !matchedCheckRow
+      ? "DONE"
+      : deriveTeachingChannelState(
+          matchedCheckRow?.lmsChannelState,
+          lmsCheckStatus,
+          bcnbWeekVerified
+        );
+  const isLmsLateOrMissing = bcnbWeekVerified
+    ? isTeachingCheckLateOrMissing(lmsCheckStatus, lmsChannelState)
+    : false;
   const checkIssueNote = matchedCheckRow?.issueDescription || "";
   const checkTeacherNote = matchedCheckRow?.teacherNote || "";
 
@@ -1859,6 +2470,71 @@ export function computeAdminClassAudits(
       return null;
     }
 
+    // B5: Resolve the teacher who ACTUALLY taught this Checkpoint's OWN origin session (`targetSession`),
+    // NEVER attributing Session 5 Checkpoint to Session 6's substitute teacher!
+    const cpSlotResolved = resolveSlotTeacherInfo(milestoneSlot, targetSession);
+    let cpTeacherName = cpSlotResolved?.name || "";
+    let cpTeacherId: string | null = cpSlotResolved?.id ?? null;
+    let cpTeacherUsername = cpSlotResolved?.username || "";
+    const cpTeacherPresence = cpSlotResolved?.presence;
+    const cpTeacherCandidates = cpSlotResolved?.candidates;
+
+    if (!cpTeacherName && cpTeacherPresence !== "MULTI_TEACHER") {
+      cpTeacherName = mainTeacher;
+      cpTeacherId = mainTeacherId || null;
+      cpTeacherUsername = mainTeacherUsername;
+    }
+
+    if (
+      cpTeacherName &&
+      cpTeacherPresence !== "MULTI_TEACHER" &&
+      (!cpTeacherId || !cpTeacherUsername)
+    ) {
+      const byUser = cpTeacherUsername
+        ? knownTeacherByUsername.get(cpTeacherUsername)
+        : undefined;
+      if (byUser) {
+        if (!cpTeacherId && byUser.id) cpTeacherId = byUser.id;
+        if (!cpTeacherUsername && byUser.username) cpTeacherUsername = byUser.username;
+      } else {
+        const normCpTones = normalizeVietnameseNamePreserveTones(cpTeacherName);
+        const exactMatches = normCpTones
+          ? knownTeachersByToneName.get(normCpTones) || []
+          : [];
+        if (exactMatches.length === 1) {
+          if (!cpTeacherId && exactMatches[0].id) cpTeacherId = exactMatches[0].id;
+          if (!cpTeacherUsername && exactMatches[0].username) {
+            cpTeacherUsername = exactMatches[0].username;
+          }
+        }
+      }
+    }
+
+    const normCpTeacher = cpTeacherName
+      ? normalizeVietnameseNamePreserveTones(cpTeacherName)
+      : "";
+    const cpIsDiffFromMain = (() => {
+      if (cpTeacherPresence === "MULTI_TEACHER") return true;
+      if (mainTeacherId && cpTeacherId) return mainTeacherId !== cpTeacherId;
+      if (mainTeacherUsername && cpTeacherUsername) {
+        return mainTeacherUsername !== cpTeacherUsername;
+      }
+      return Boolean(
+        normMainTeacher &&
+          normCpTeacher &&
+          normMainTeacher !== normCpTeacher &&
+          !isSameTeacherRef(cpTeacherName, mainTeacherEntry)
+      );
+    })();
+    const cpResponsibleRole: AdminTeacherResponsibleRole =
+      cpTeacherPresence === "MULTI_TEACHER"
+        ? "MULTI_TEACHER"
+        : isTeacherPlaceholderName(cpTeacherName) && !cpTeacherId && !cpTeacherUsername
+        ? "UNASSIGNED"
+        : cpIsDiffFromMain
+        ? "SUBSTITUTE"
+        : "MAIN";
+
     const prefix = `Buổi ${targetSession} (${milestone})`;
     const missingLabel =
       isLegoClass && milestone === "CP1"
@@ -1889,6 +2565,20 @@ export function computeAdminClassAudits(
         ? `${prefix}: ${missingPhrase} • ${makeupPhrase}`
         : `${prefix}: ${missingPhrase || makeupPhrase}`;
 
+    // 0-PII public/Zalo summary without student names
+    const sanitizedMissing =
+      missingStudentNames.length > 0
+        ? `còn ${missingStudentNames.length} HV ${missingLabel}`
+        : "";
+    const sanitizedMakeup =
+      absentMakeupStudentNames.length > 0
+        ? `${absentMakeupStudentNames.length} HV nghỉ chờ học bù`
+        : "";
+    const sanitizedMessage =
+      sanitizedMissing && sanitizedMakeup
+        ? `${prefix}: ${sanitizedMissing} • ${sanitizedMakeup}`
+        : `${prefix}: ${sanitizedMissing || sanitizedMakeup}`;
+
     return {
       milestone,
       sessionNumber: targetSession,
@@ -1898,6 +2588,16 @@ export function computeAdminClassAudits(
       absentMakeupStudentNames,
       isMakeupPendingOnly,
       message,
+      sanitizedMessage,
+      ...(cpTeacherName ? { responsibleTeacherName: cpTeacherName } : {}),
+      responsibleTeacherId: cpTeacherId,
+      ...(cpTeacherUsername ? { responsibleTeacherUsername: cpTeacherUsername } : {}),
+      responsibleTeacherRole: cpResponsibleRole,
+      ...(cpTeacherPresence ? { responsibleTeacherPresence: cpTeacherPresence } : {}),
+      ...(cpTeacherCandidates && cpTeacherCandidates.length > 0
+        ? { responsibleTeacherCandidates: cpTeacherCandidates }
+        : {}),
+      ...(cpIsDiffFromMain ? { isSessionTeacherDifferent: true } : {}),
     };
   };
 
@@ -1909,7 +2609,16 @@ export function computeAdminClassAudits(
     checkpointAlert = buildCheckpointAlertForMilestone("CP1", cp1Session);
   }
 
-  const weeklyOps: AdminWeeklyOpsSummary = {
+  const persistedTeacherMeta: PersistedWeeklyTeacherMeta = {
+    mainTeacherId: mainTeacherId || null,
+    ...(mainTeacherUsername ? { mainTeacherUsername } : {}),
+    assistantTeacherId: assistantTeacherId || null,
+    ...(assistantTeacherUsername ? { assistantTeacherUsername } : {}),
+    ...(teachingInstructorUsername ? { teachingInstructorUsername } : {}),
+    ...(teacherSourceConflicts.length > 0 ? { teacherSourceConflicts } : {}),
+  };
+
+  const weeklyOps: AdminWeeklyOpsSummary & { _teacherMeta?: PersistedWeeklyTeacherMeta } = {
     evaluatedSessionNumber,
     evaluatedSessionDate,
     attendanceStatus,
@@ -1930,6 +2639,24 @@ export function computeAdminClassAudits(
     checkpointAlert,
     ...(evaluatedSessionTeacher ? { evaluatedSessionTeacher } : {}),
     ...(isSessionTeacherDifferent ? { isSessionTeacherDifferent: true } : {}),
+    zaloChannelState,
+    lmsChannelState,
+    bcnbWeekVerified,
+    bcnbVerifiedAt,
+    ...(bcnbUnverifiedReason ? { bcnbUnverifiedReason } : {}),
+    evaluatedSessionTeacherId,
+    ...(evaluatedSessionTeacherUsername
+      ? { evaluatedSessionTeacherUsername }
+      : {}),
+    evaluatedSessionTeacherRole,
+    ...(evaluatedSessionTeacherPresence
+      ? { evaluatedSessionTeacherPresence }
+      : {}),
+    ...(evaluatedSessionTeacherCandidates &&
+    evaluatedSessionTeacherCandidates.length > 0
+      ? { evaluatedSessionTeacherCandidates }
+      : {}),
+    _teacherMeta: persistedTeacherMeta,
   };
 
   // ========================================================
@@ -2080,13 +2807,47 @@ export function computeAdminClassAudits(
     const submissionRatePercent =
       expectedCount > 0 ? Math.round((latestSubmittedCount / expectedCount) * 100) : 0;
 
-    // Compare LMS ReportCard graded BTVN scores vs Teaching get_scores (scale-normalized)
+    // Compare LMS ReportCard graded BTVN scores vs Teaching get_scores (B6: scale-normalized, tone-preserving, full-pass)
     let isOutOfSyncWithTeaching = false;
+    let expectedCells = 0;
+    let comparedCells = 0;
+    let matchedCells = 0;
+    let missingCells = 0;
+    let mismatchedCells = 0;
+    let unmatchedStudentsCount = 0;
+    const mismatchedSessionSet = new Set<number>();
+    const missingSessionSet = new Set<number>();
+
+    const teachingDataAvailable =
+      Boolean(teachingDetail) &&
+      !teachingDetail?.failedEndpoints?.includes("students") &&
+      !teachingDetail?.failedEndpoints?.includes("scores") &&
+      !teachingDetail?.failedEndpoints?.includes("exercises");
+
     if (computedReportCard) {
-      const teachingIdByNorm = new Map<string, number>();
-      for (const ts of activeTeachingStudents) {
-        teachingIdByNorm.set(normalizeVietnameseName(ts.student_name), ts.id);
+      const activeLocalStudents = computedReportCard.students.filter((s) => s.isActive);
+      const localToneCounts = new Map<string, number>();
+      const localNoToneCounts = new Map<string, number>();
+      for (const stu of activeLocalStudents) {
+        const lTone = normalizeVietnameseNamePreserveTones(stu.fullName);
+        const lNoTone = normalizeVietnameseName(stu.fullName);
+        if (lTone) localToneCounts.set(lTone, (localToneCounts.get(lTone) || 0) + 1);
+        if (lNoTone) localNoToneCounts.set(lNoTone, (localNoToneCounts.get(lNoTone) || 0) + 1);
       }
+
+      const remoteEntries = activeTeachingStudents.map((ts) => {
+        const normTone = normalizeVietnameseNamePreserveTones(ts.student_name);
+        const normNoTone = normalizeVietnameseName(ts.student_name);
+        return {
+          id: ts.id,
+          name: ts.student_name,
+          normTone,
+          normNoTone,
+          hasDiacritics: Boolean(normTone && normNoTone && normTone !== normNoTone),
+        };
+      });
+      const claimedRemoteIds = new Set<number>();
+
       const teachingExerciseMaxMap = new Map<string, number>();
       for (const ex of teachingExercises) {
         if (String(ex.exercise_type || "").toLowerCase() !== "btvn") continue;
@@ -2109,48 +2870,160 @@ export function computeAdminClassAudits(
         }
       }
 
-      for (const stu of computedReportCard.students) {
-        if (!stu.isActive) continue;
-        const tid = teachingIdByNorm.get(normalizeVietnameseName(stu.fullName));
-        if (!tid) continue;
+      for (const stu of activeLocalStudents) {
+        const stuCells: Array<{
+          sn: number;
+          form: "theory" | "practice";
+          raw: number;
+          max: number;
+          norm5: number | null | undefined;
+        }> = [];
         for (const [snStr, cell] of Object.entries(stu.btvnCells || {})) {
           const sn = Number(snStr);
+          if (!Number.isFinite(sn) || sn <= 0) continue;
           if (cell?.theoryRaw !== null && cell?.theoryRaw !== undefined) {
-            const remoteRow = teachingScoreRowMap.get(`${tid}-${sn}-theory`);
-            const declaredMax = teachingExerciseMaxMap.get(`${sn}-theory`);
-            if (
-              isBtvnScoreCellOutOfSync(
-                cell.theoryRaw,
-                cell.theoryMax || 100,
-                cell.theoryNorm,
-                remoteRow,
-                declaredMax
-              )
-            ) {
-              isOutOfSyncWithTeaching = true;
-              break;
-            }
+            stuCells.push({
+              sn,
+              form: "theory",
+              raw: cell.theoryRaw,
+              max: cell.theoryMax || 100,
+              norm5: cell.theoryNorm,
+            });
           }
           if (cell?.practiceRaw !== null && cell?.practiceRaw !== undefined) {
-            const remoteRow = teachingScoreRowMap.get(`${tid}-${sn}-practice`);
-            const declaredMax = teachingExerciseMaxMap.get(`${sn}-practice`);
-            if (
-              isBtvnScoreCellOutOfSync(
-                cell.practiceRaw,
-                cell.practiceMax || 100,
-                cell.practiceNorm,
-                remoteRow,
-                declaredMax
-              )
+            stuCells.push({
+              sn,
+              form: "practice",
+              raw: cell.practiceRaw,
+              max: cell.practiceMax || 100,
+              norm5: cell.practiceNorm,
+            });
+          }
+        }
+        expectedCells += stuCells.length;
+
+        let matchedRemoteId: number | null = null;
+        if (teachingDataAvailable && remoteEntries.length > 0) {
+          const lTone = normalizeVietnameseNamePreserveTones(stu.fullName);
+          const lNoTone = normalizeVietnameseName(stu.fullName);
+          const localHasDiacritics = Boolean(lTone && lNoTone && lTone !== lNoTone);
+
+          if (lTone && (localToneCounts.get(lTone) || 0) === 1) {
+            const toneMatches = remoteEntries.filter(
+              (r) => !claimedRemoteIds.has(r.id) && r.normTone === lTone
+            );
+            if (toneMatches.length === 1) {
+              matchedRemoteId = toneMatches[0].id;
+            } else if (
+              toneMatches.length === 0 &&
+              lNoTone &&
+              (localNoToneCounts.get(lNoTone) || 0) === 1
             ) {
-              isOutOfSyncWithTeaching = true;
-              break;
+              // Tone-insensitive fallback ONLY when at least one side lacks diacritics (never match Trần Hà <-> Trần Hạ!)
+              const noToneMatches = remoteEntries.filter(
+                (r) =>
+                  !claimedRemoteIds.has(r.id) &&
+                  r.normNoTone === lNoTone &&
+                  (localToneCounts.get(r.normTone) || 0) === 0 &&
+                  !(localHasDiacritics && r.hasDiacritics && r.normTone !== lTone)
+              );
+              if (noToneMatches.length === 1) {
+                matchedRemoteId = noToneMatches[0].id;
+              }
             }
           }
         }
-        if (isOutOfSyncWithTeaching) break;
+
+        if (matchedRemoteId === null) {
+          if (teachingDataAvailable || stuCells.length > 0) {
+            unmatchedStudentsCount++;
+          }
+          continue;
+        }
+
+        claimedRemoteIds.add(matchedRemoteId);
+        for (const cItem of stuCells) {
+          const remoteRow = teachingScoreRowMap.get(
+            `${matchedRemoteId}-${cItem.sn}-${cItem.form}`
+          );
+          const declaredMax = teachingExerciseMaxMap.get(`${cItem.sn}-${cItem.form}`);
+          const cmp = compareBtvnScoreCell(
+            cItem.raw,
+            cItem.max,
+            cItem.norm5,
+            remoteRow,
+            declaredMax
+          );
+          comparedCells++;
+          if (cmp === "MATCHED") {
+            matchedCells++;
+          } else if (cmp === "MISSING") {
+            missingCells++;
+            missingSessionSet.add(cItem.sn);
+          } else {
+            mismatchedCells++;
+            mismatchedSessionSet.add(cItem.sn);
+          }
+        }
       }
     }
+
+    const mismatchedSessions = Array.from(mismatchedSessionSet).sort((a, b) => a - b);
+    const missingSessions = Array.from(missingSessionSet).sort((a, b) => a - b);
+    const hasInsufficientData =
+      expectedCells > 0 &&
+      (!teachingDataAvailable ||
+        unmatchedStudentsCount > 0 ||
+        currentSessionNumber === 0);
+
+    let syncSeverity: AdminBtvnSyncSeverity = "NONE";
+    if (expectedCells === 0) {
+      syncSeverity = "NONE";
+      isOutOfSyncWithTeaching = false;
+    } else if (mismatchedCells > 0) {
+      syncSeverity = "OUT_OF_SYNC";
+      isOutOfSyncWithTeaching = true;
+    } else if (missingCells > 0 && currentSessionNumber >= 7) {
+      syncSeverity = "OUT_OF_SYNC";
+      isOutOfSyncWithTeaching = true;
+    } else if (
+      !teachingDataAvailable ||
+      unmatchedStudentsCount > 0 ||
+      currentSessionNumber === 0
+    ) {
+      syncSeverity = "INSUFFICIENT_DATA";
+      isOutOfSyncWithTeaching = false;
+    } else if (missingCells > 0) {
+      // Coding B1..B6 missing-only with 0 mismatches & 0 unmatched -> calm EARLY_MONITOR (never VERIFIED, never urgent)
+      syncSeverity = "EARLY_MONITOR";
+      isOutOfSyncWithTeaching = false;
+    } else {
+      syncSeverity = "NONE";
+      isOutOfSyncWithTeaching = false;
+    }
+
+    const detailParts: string[] = [];
+    if (mismatchedCells > 0) {
+      detailParts.push(
+        `${mismatchedCells} ô lệch điểm${
+          mismatchedSessions.length > 0 ? ` (B${mismatchedSessions.join(", B")})` : ""
+        }`
+      );
+    }
+    if (missingCells > 0) {
+      detailParts.push(
+        `${missingCells} ô chưa có điểm trên Teaching${
+          missingSessions.length > 0 ? ` (B${missingSessions.join(", B")})` : ""
+        }`
+      );
+    }
+    if (unmatchedStudentsCount > 0) {
+      detailParts.push(`${unmatchedStudentsCount} HV chưa khớp trên Teaching`);
+    }
+    if (expectedCells > 0 && !teachingDataAvailable) {
+      detailParts.push("Chưa đọc đủ dữ liệu điểm từ Teaching");
+    }
+    const syncDetailNote = detailParts.length > 0 ? detailParts.join(" · ") : undefined;
 
     btvnSummary = {
       applicable: true,
@@ -2167,6 +3040,17 @@ export function computeAdminClassAudits(
       teachingDeclaredBtvnSessions,
       teachingScoredCellsCount: teachingBtvnScoreRows.length,
       isOutOfSyncWithTeaching,
+      syncSeverity,
+      expectedCells,
+      comparedCells,
+      matchedCells,
+      missingCells,
+      mismatchedCells,
+      unmatchedStudents: unmatchedStudentsCount,
+      mismatchedSessions,
+      missingSessions,
+      hasInsufficientData,
+      ...(syncDetailNote ? { syncDetailNote } : {}),
     };
   }
 
@@ -2783,7 +3667,7 @@ export function computeAdminClassAudits(
     }
   }
 
-  // 5d. Roster Mismatch (LMS vs Teaching)
+  // 5d. Roster Mismatch (LMS vs Teaching — tone-preserving so Trần Hà !== Trần Hạ)
   const studentsEndpointOk =
     Boolean(teachingDetail) &&
     !teachingDetail?.failedEndpoints?.includes("students");
@@ -2791,11 +3675,15 @@ export function computeAdminClassAudits(
     studentsEndpointOk &&
     (activeLmsStudents.length > 0 || activeTeachingStudents.length > 0)
   ) {
-    const teachingNormSet = new Set(
-      activeTeachingStudents.map((s) => normalizeVietnameseName(s.student_name))
+    const teachingToneSet = new Set(
+      activeTeachingStudents.map((s) =>
+        normalizeVietnameseNamePreserveTones(s.student_name)
+      )
     );
     const missingOnTeaching = activeLmsStudents
-      .filter((s) => !teachingNormSet.has(normalizeVietnameseName(s.fullName)))
+      .filter(
+        (s) => !teachingToneSet.has(normalizeVietnameseNamePreserveTones(s.fullName))
+      )
       .map((s) => s.fullName);
 
     if (
@@ -2827,14 +3715,26 @@ export function computeAdminClassAudits(
     });
   }
 
+  // B6 strict VERIFIED gate: ONLY VERIFIED when expectedCells > 0, compared === expected,
+  // matched === expected, missing === 0, mismatched === 0, unmatched === 0, and sufficient data!
   const btvnSyncStatus: AdminCenterClassRecord["btvnSyncStatus"] =
     blockType !== "CODING"
       ? "IDLE"
+      : btvnSummary.syncSeverity === "OUT_OF_SYNC" || btvnSummary.isOutOfSyncWithTeaching
+      ? "OUT_OF_SYNC"
+      : btvnSummary.syncSeverity === "INSUFFICIENT_DATA"
+      ? "NEEDS_ATTENTION"
+      : btvnSummary.syncSeverity === "EARLY_MONITOR"
+      ? "IDLE"
       : btvnSummary.ungradedCellsCount > 0 && btvnSummary.gradedCellsCount === 0
       ? "NEEDS_ATTENTION"
-      : btvnSummary.isOutOfSyncWithTeaching
-      ? "OUT_OF_SYNC"
-      : btvnSummary.teachingScoredCellsCount > 0 && btvnSummary.gradedCellsCount > 0
+      : Number(btvnSummary.expectedCells || 0) > 0 &&
+        Number(btvnSummary.comparedCells || 0) === Number(btvnSummary.expectedCells || 0) &&
+        Number(btvnSummary.matchedCells || 0) === Number(btvnSummary.expectedCells || 0) &&
+        Number(btvnSummary.missingCells || 0) === 0 &&
+        Number(btvnSummary.mismatchedCells || 0) === 0 &&
+        Number(btvnSummary.unmatchedStudents || 0) === 0 &&
+        !btvnSummary.hasInsufficientData
       ? "VERIFIED"
       : "IDLE";
 
@@ -2897,6 +3797,16 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function extractTeacherMetaFromWeeklyJson(
+  rawWeeklyJson: string | null | undefined
+): PersistedWeeklyTeacherMeta | null {
+  const parsed = safeJsonParse<Record<string, any>>(rawWeeklyJson, {});
+  if (parsed && typeof parsed._teacherMeta === "object" && parsed._teacherMeta !== null) {
+    return parsed._teacherMeta as PersistedWeeklyTeacherMeta;
+  }
+  return null;
 }
 
 export function mapAdminClassRecordToDto(
@@ -2990,6 +3900,15 @@ export function mapAdminClassRecordToDto(
         : "NOT_ELIGIBLE",
   };
 
+  const parsedWeeklyRaw = safeJsonParse<
+    Partial<AdminWeeklyOpsSummary> & { _teacherMeta?: PersistedWeeklyTeacherMeta }
+  >(row.weeklyOpsJson, {});
+  const { _teacherMeta: teacherMeta, ...parsedWeeklyClean } = parsedWeeklyRaw || {};
+  const mergedWeeklyOps: AdminWeeklyOpsSummary = {
+    ...defaultWeeklyOps,
+    ...parsedWeeklyClean,
+  };
+
   return {
     classCode: row.classCode,
     centerCode: row.centerCode,
@@ -3008,10 +3927,7 @@ export function mapAdminClassRecordToDto(
     specialEvent: row.specialEvent,
     activeStudentCount: row.activeStudentCount,
     teachingStudentCount: row.teachingStudentCount,
-    weeklyOps: {
-      ...defaultWeeklyOps,
-      ...safeJsonParse<Partial<AdminWeeklyOpsSummary>>(row.weeklyOpsJson, {}),
-    },
+    weeklyOps: mergedWeeklyOps,
     btvnSummary: {
       ...defaultBtvn,
       ...safeJsonParse<Partial<AdminBtvnCodingSummary>>(row.btvnSummaryJson, {}),
@@ -3060,6 +3976,24 @@ export function mapAdminClassRecordToDto(
     teachingScoreBoardUrl: `${origin}/diem-tong-ket.php?class_code=${encodeURIComponent(row.classCode)}`,
     teachingStudentsUrl: `${origin}/hocsinh.php?class_code=${encodeURIComponent(row.classCode)}`,
     teachingProgressUrl: `${origin}/duan_tiendo_hocsinh.php?class_code=${encodeURIComponent(row.classCode)}`,
+    ...(teacherMeta?.mainTeacherId !== undefined
+      ? { mainTeacherId: teacherMeta.mainTeacherId }
+      : {}),
+    ...(teacherMeta?.mainTeacherUsername
+      ? { mainTeacherUsername: teacherMeta.mainTeacherUsername }
+      : {}),
+    ...(teacherMeta?.assistantTeacherId !== undefined
+      ? { assistantTeacherId: teacherMeta.assistantTeacherId }
+      : {}),
+    ...(teacherMeta?.assistantTeacherUsername
+      ? { assistantTeacherUsername: teacherMeta.assistantTeacherUsername }
+      : {}),
+    ...(teacherMeta?.teachingInstructorUsername
+      ? { teachingInstructorUsername: teacherMeta.teachingInstructorUsername }
+      : {}),
+    ...(mergedWeeklyOps.bcnbWeekVerified !== undefined
+      ? { bcnbWeekVerified: mergedWeeklyOps.bcnbWeekVerified }
+      : {}),
   };
 }
 
@@ -3084,10 +4018,156 @@ export function buildAdminOverviewResponse(options?: {
           hasSlots: true,
         })
     );
+
+  const classSourceConflictsByCode = new Map<string, string[]>();
+  for (const r of rawRows) {
+    const meta = extractTeacherMetaFromWeeklyJson(r.weeklyOpsJson);
+    if (meta?.teacherSourceConflicts && meta.teacherSourceConflicts.length > 0) {
+      classSourceConflictsByCode.set(r.classCode, meta.teacherSourceConflicts);
+    }
+  }
+
   const classes = rawRows.map((r) => mapAdminClassRecordToDto(r, "https://teachingmindx.top"));
+
+  // Load immutable snapshots, Delta report, teacher directory, and Tier-3 identity links
+  const latestRunRaw = adminCenterRepo.getLatestScanRun(centerCode);
+  const latestRunSummary = safeJsonParse<Record<string, any>>(
+    latestRunRaw?.summaryJson,
+    {}
+  );
+
+  const latestSnapRecord =
+    adminCenterRepo.getLatestScanSnapshot(centerCode, {
+      ruleVersion: ADMIN_REPORT_RULE_VERSION,
+    }) || adminCenterRepo.getLatestScanSnapshot(centerCode);
+  const latestSnapshot = parseSnapshotRecordToDto(latestSnapRecord);
+
+  const previousSnapRecord = latestSnapshot
+    ? adminCenterRepo.getPreviousScanSnapshot(
+        centerCode,
+        latestSnapshot.snapshotId,
+        {
+          scanIncludeMakeup: latestSnapshot.scanIncludeMakeup,
+          ruleVersion: latestSnapshot.ruleVersion,
+        }
+      )
+    : undefined;
+  const previousSnapshot = parseSnapshotRecordToDto(previousSnapRecord);
+  const deltaReport =
+    latestSnapshot && previousSnapshot
+      ? computeAdminDeltaReport(latestSnapshot, previousSnapshot)
+      : null;
+
+  const latestClassUpdatedAt = adminCenterRepo.getLatestClassUpdatedAt(centerCode);
+  const snapshotStaleAfterMutation = Boolean(
+    latestSnapshot &&
+      latestClassUpdatedAt &&
+      isTimestampStrictlyNewer(latestClassUpdatedAt, latestSnapshot.createdAt)
+  );
+
+  const directory = adminCenterRepo.listTeacherDirectory(centerCode);
+  const directoryById = new Map(
+    directory.map((d) => [String(d.lmsTeacherId || "").trim(), d])
+  );
+  const activeTeachers = directory.filter((t) => t.isActive === 1).length;
+  const explicitDirComplete =
+    typeof latestRunSummary.teacherDirectoryComplete === "boolean"
+      ? latestRunSummary.teacherDirectoryComplete
+      : latestSnapshot?.sourceCompleteness?.teacherDirectoryComplete;
+  const directoryComplete = directory.length > 0 && explicitDirComplete !== false;
+
+  const directoryStatus: AdminTeacherDirectoryStatusDto = {
+    centerCode,
+    totalTeachers: directory.length,
+    activeTeachers,
+    directoryComplete,
+    directoryRunId:
+      directory[0]?.directoryRunId ||
+      (typeof latestRunSummary.teacherDirectoryRunId === "string"
+        ? latestRunSummary.teacherDirectoryRunId
+        : null),
+    syncedAt:
+      directory[0]?.syncedAt ||
+      (typeof latestRunSummary.teacherDirectorySyncedAt === "string"
+        ? latestRunSummary.teacherDirectorySyncedAt
+        : null),
+    ...(typeof latestRunSummary.teacherDirectoryError === "string" &&
+    latestRunSummary.teacherDirectoryError.trim()
+      ? { error: redactSecrets(latestRunSummary.teacherDirectoryError) }
+      : {}),
+  };
+
+  const rawIdentityLinks = adminCenterRepo.listTeacherIdentityLinks(centerCode);
+  const teacherIdentityLinks: AdminTeacherIdentityLinkDto[] = rawIdentityLinks.map(
+    (link) => {
+      const dirEntry = directoryById.get(String(link.lmsTeacherId || "").trim());
+      return {
+        id: link.id,
+        centerCode: link.centerCode,
+        exactNameTones: link.exactNameTones,
+        lmsTeacherId: link.lmsTeacherId,
+        ...(dirEntry?.fullName ? { teacherFullName: dirEntry.fullName } : {}),
+        ...(dirEntry?.username ? { teacherUsername: dirEntry.username } : {}),
+        hasVerifiedWorkEmail: Boolean(
+          dirEntry && dirEntry.isActive === 1 && String(dirEntry.workEmail || "").trim()
+        ),
+        confirmedBy: link.confirmedBy,
+        status: link.status,
+        invalidatedReason: link.invalidatedReason,
+        confirmedAt: link.confirmedAt,
+        updatedAt: link.updatedAt,
+      };
+    }
+  );
+
+  // Enrich class rows with 3-tier identity statuses
+  for (const cls of classes) {
+    const clsConflicts = classSourceConflictsByCode.get(cls.classCode) || [];
+    const mainResolved = resolveTeacherIdentity3Tier({
+      centerCode,
+      lmsTeacherId: cls.mainTeacherId,
+      username: cls.mainTeacherUsername,
+      displayName: cls.mainTeacher,
+      teachingUsername: cls.teachingInstructorUsername,
+      sourceConflicts: clsConflicts,
+      directory,
+      directoryComplete,
+      identityLinks: rawIdentityLinks,
+    });
+    cls.mainTeacherIdentityStatus = mainResolved.status;
+
+    if (
+      cls.weeklyOps.evaluatedSessionTeacher ||
+      cls.weeklyOps.evaluatedSessionTeacherId ||
+      cls.weeklyOps.evaluatedSessionTeacherPresence === "MULTI_TEACHER"
+    ) {
+      const evalResolved = resolveTeacherIdentity3Tier({
+        centerCode,
+        lmsTeacherId: cls.weeklyOps.evaluatedSessionTeacherId,
+        username: cls.weeklyOps.evaluatedSessionTeacherUsername,
+        displayName: cls.weeklyOps.evaluatedSessionTeacher,
+        presenceState: cls.weeklyOps.evaluatedSessionTeacherPresence,
+        multiTeacherCandidates: cls.weeklyOps.evaluatedSessionTeacherCandidates,
+        directory,
+        directoryComplete,
+        identityLinks: rawIdentityLinks,
+      });
+      cls.weeklyOps.evaluatedSessionTeacherIdentityStatus = evalResolved.status;
+    }
+  }
+
   const { instructors, campusZaloSummaryText } = buildInstructorSummariesAndCampusText(
     classes,
-    centerCode
+    centerCode,
+    {
+      identityContext: {
+        directory,
+        directoryComplete,
+        identityLinks: rawIdentityLinks,
+        classSourceConflictsByCode,
+        snapshotItems: latestSnapshot?.items,
+      },
+    }
   );
 
   let runningClasses = 0;
@@ -3102,19 +4182,46 @@ export function buildAdminOverviewResponse(options?: {
   let earlyWarningsTotal = 0;
   let rosterMismatchClassesCount = 0;
   let makeupDebtClassesCount = 0;
+  let zaloOverdueIssuesCount = 0;
+  let lmsOverdueIssuesCount = 0;
+  let unverifiedBcnbClassesCount = 0;
+  let btvnEarlyMonitorClassesCount = 0;
+  let btvnInsufficientDataClassesCount = 0;
 
   for (const c of classes) {
     if (isConfirmedRunningStatus(c.status)) runningClasses++;
     if (c.blockType === "ROBOTICS") roboticsClasses++;
     else codingClasses++;
 
+    const bcnbOk =
+      c.weeklyOps.bcnbWeekVerified !== false && c.bcnbWeekVerified !== false;
+    const zaloOverdue =
+      bcnbOk &&
+      (c.weeklyOps.zaloChannelState
+        ? c.weeklyOps.zaloChannelState === "OVERDUE"
+        : Boolean(c.weeklyOps.isZaloLateOrMissing));
+    const lmsOverdue =
+      bcnbOk &&
+      (c.weeklyOps.lmsChannelState
+        ? c.weeklyOps.lmsChannelState === "OVERDUE"
+        : Boolean(c.weeklyOps.isLmsLateOrMissing));
+    if (zaloOverdue) zaloOverdueIssuesCount++;
+    if (lmsOverdue) lmsOverdueIssuesCount++;
+    if (
+      !bcnbOk ||
+      c.weeklyOps.zaloChannelState === "UNVERIFIED" ||
+      c.weeklyOps.lmsChannelState === "UNVERIFIED"
+    ) {
+      unverifiedBcnbClassesCount++;
+    }
+
     const hasWeeklyIssue =
       c.weeklyOps.attendanceStatus === "NOT_MARKED" ||
       c.weeklyOps.attendanceStatus === "PARTIAL" ||
       (c.weeklyOps.evaluatedSessionNumber > 0 && !c.weeklyOps.hasSummaryAndHomework) ||
       c.weeklyOps.missingCommentStudentNames.length > 0 ||
-      c.weeklyOps.isZaloLateOrMissing ||
-      c.weeklyOps.isLmsLateOrMissing ||
+      zaloOverdue ||
+      lmsOverdue ||
       Boolean(
         c.weeklyOps.checkpointAlert &&
           !c.weeklyOps.checkpointAlert.isMakeupPendingOnly &&
@@ -3124,10 +4231,24 @@ export function buildAdminOverviewResponse(options?: {
 
     if (c.blockType === "CODING" && c.btvnSummary.applicable) {
       codingUngradedSubmissionsTotal += c.btvnSummary.ungradedCellsCount;
+      const btvnSeverity = c.btvnSummary.syncSeverity;
+      if (btvnSeverity === "EARLY_MONITOR") {
+        btvnEarlyMonitorClassesCount++;
+      }
+      if (
+        btvnSeverity === "INSUFFICIENT_DATA" ||
+        Boolean(c.btvnSummary.hasInsufficientData) ||
+        Number(c.btvnSummary.unmatchedStudents || 0) > 0
+      ) {
+        btvnInsufficientDataClassesCount++;
+      }
+      const isOutOfSync = btvnSeverity
+        ? btvnSeverity === "OUT_OF_SYNC"
+        : Boolean(c.btvnSummary.isOutOfSyncWithTeaching);
       if (
         c.btvnSummary.ungradedCellsCount > 0 ||
         c.btvnSummary.lowSubmissionWarning ||
-        c.btvnSummary.isOutOfSyncWithTeaching
+        isOutOfSync
       ) {
         codingBtvnIssuesCount++;
       }
@@ -3159,6 +4280,13 @@ export function buildAdminOverviewResponse(options?: {
     }
   }
 
+  let conflictReviewTeachersCount = 0;
+  let needsConfirmTeachersCount = 0;
+  for (const inst of instructors) {
+    if (inst.identityStatus === "CONFLICT_REVIEW") conflictReviewTeachersCount++;
+    else if (inst.identityStatus === "NEEDS_FIRST_CONFIRM") needsConfirmTeachersCount++;
+  }
+
   const kpis: AdminOverviewKpis = {
     totalClasses: classes.length,
     runningClasses,
@@ -3173,9 +4301,15 @@ export function buildAdminOverviewResponse(options?: {
     earlyWarningsTotal,
     rosterMismatchClassesCount,
     makeupDebtClassesCount,
+    zaloOverdueIssuesCount,
+    lmsOverdueIssuesCount,
+    unverifiedBcnbClassesCount,
+    btvnEarlyMonitorClassesCount,
+    btvnInsufficientDataClassesCount,
+    conflictReviewTeachersCount,
+    needsConfirmTeachersCount,
   };
 
-  const latestRunRaw = adminCenterRepo.getLatestScanRun(centerCode);
   const maskSimple = (u: string) =>
     !u
       ? ""
@@ -3213,6 +4347,12 @@ export function buildAdminOverviewResponse(options?: {
     instructors,
     campusZaloSummaryText,
     makeupRecords: options?.makeupRecords || [],
+    latestSnapshot,
+    deltaReport,
+    snapshotStaleAfterMutation,
+    latestClassUpdatedAt,
+    directoryStatus,
+    teacherIdentityLinks,
   };
 }
 
@@ -3239,6 +4379,7 @@ const FALLBACK_CLASSES_QUERY = `
             name
           }
           teacher {
+            id
             fullName
             username
           }
@@ -3284,6 +4425,7 @@ const CAMPUS_CLASSES_BY_CENTRE_QUERY = `
             name
           }
           teacher {
+            id
             fullName
             username
           }
@@ -3315,6 +4457,7 @@ const CAMPUS_CLASSES_BY_CENTRE_NO_STATUS_QUERY = `
             name
           }
           teacher {
+            id
             fullName
             username
           }
@@ -3355,6 +4498,7 @@ const CAMPUS_MISS_ATTEND_CLASSES_QUERY = `
             name
           }
           teacher {
+            id
             fullName
             username
           }
@@ -3403,6 +4547,7 @@ const FALLBACK_GET_CLASS_BY_ID_QUERY = `
           name
         }
         teacher {
+          id
           fullName
           username
         }
@@ -3543,6 +4688,7 @@ const FALLBACK_CLASS_FIELD_BY_ID_QUERY = `
           name
         }
         teacher {
+          id
           fullName
           username
         }
@@ -4056,6 +5202,8 @@ export interface AdminLmsFetchedBundle {
   discoveryComplete?: boolean;
   discoveryError?: string;
   expectedTotal?: number | null;
+  duplicateClassCodes?: string[];
+  resolvedCentreIds?: string[];
 }
 
 export async function fetchSingleLmsClassGqlInAdminSession(
@@ -4842,16 +5990,22 @@ function parseAdminNodeDateMs(rawDate: unknown): number | null {
 }
 
 async function resolveAdminNodeCentreIds(
-  adminCfg: ReturnType<typeof getDynamicAdminConfig>
+  adminCfg: ReturnType<typeof getDynamicAdminConfig>,
+  options?: { noPlaywrightBootstrap?: boolean }
 ): Promise<string[]> {
   if (adminCfg.adminLmsCentreFilterDisabled) return [];
   if (Array.isArray(adminCfg.adminLmsCentreIds) && adminCfg.adminLmsCentreIds.length > 0) {
     return [...adminCfg.adminLmsCentreIds];
   }
+  const noPw = Boolean(options?.noPlaywrightBootstrap);
   try {
-    const tokenRec = await lmsHttpClient.getValidTokenRecord("ADMIN");
+    const tokenRec = await lmsHttpClient.getValidTokenRecord("ADMIN", {
+      noPlaywrightBootstrap: noPw,
+    });
     if (tokenRec.userId) {
-      const teacherInfo = await lmsHttpClient.getTeacherByUserId("ADMIN", tokenRec.userId);
+      const teacherInfo = await lmsHttpClient.getTeacherByUserId("ADMIN", tokenRec.userId, {
+        noPlaywrightBootstrap: noPw,
+      });
       const mainId = String(teacherInfo?.mainCentre?.id || "").trim();
       if (mainId) return [mainId];
     }
@@ -4870,30 +6024,95 @@ async function resolveAdminNodeCentreIds(
 async function findSingleClassViaAdminApi(
   targetCode: string,
   candidates: string[],
-  centreIds: string[]
-): Promise<{ found: any | null; anyOk: boolean; error: string }> {
+  centreIds: string[],
+  options?: { noPlaywrightBootstrap?: boolean }
+): Promise<{ found: any | null; anyOk: boolean; error: string; duplicateIds?: string[] }> {
   const normTarget = String(targetCode || "").trim().toUpperCase();
   const candList = Array.isArray(candidates) && candidates.length > 0 ? candidates : [normTarget];
+  const noPw = Boolean(options?.noPlaywrightBootstrap);
+  const PAGE_SIZE = 50;
+  const MAX_PAGES = 10;
   let anyOk = false;
   let lastErr = "";
 
   for (const cand of candList) {
-    ensureQueueNotStopped();
-    const res = await lmsHttpClient.listClasses("ADMIN", {
-      filter_textSearch: cand,
-      pageIndex: 0,
-      itemsPerPage: 20,
-    });
-    if (!Array.isArray(res.errors) || res.errors.length === 0) {
-      anyOk = true;
-      const found = res.data.find(
-        (c: any) => String(c?.name || "").trim().toUpperCase() === normTarget
+    const matchedById = new Map<string, any>();
+    let fetchedCount = 0;
+    let candComplete = true;
+    let candAnyOk = false;
+
+    for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+      ensureQueueNotStopped();
+      const res = await lmsHttpClient.listClasses(
+        "ADMIN",
+        {
+          filter_textSearch: cand,
+          pageIndex: pageIdx,
+          itemsPerPage: PAGE_SIZE,
+        },
+        { noPlaywrightBootstrap: noPw }
       );
-      if (found?.id) {
-        return { found, anyOk: true, error: "" };
+      if (Array.isArray(res.errors) && res.errors.length > 0) {
+        candComplete = false;
+        if (!lastErr) {
+          lastErr = String(res.errors[0]?.message || `GraphQL error (${normTarget})`);
+        }
+        break;
       }
-    } else if (!lastErr) {
-      lastErr = String(res.errors[0]?.message || `GraphQL error (${normTarget})`);
+      candAnyOk = true;
+      anyOk = true;
+      const pageItems = Array.isArray(res.data) ? res.data : [];
+      fetchedCount += pageItems.length;
+      for (const c of pageItems) {
+        const nm = String(c?.name || "").trim().toUpperCase();
+        const cid = String(c?.id || "").trim();
+        if (nm === normTarget && cid && !matchedById.has(cid)) {
+          matchedById.set(cid, c);
+        }
+      }
+      if (matchedById.size >= 2) {
+        const distinctIds = Array.from(matchedById.keys());
+        return {
+          found: null,
+          anyOk: true,
+          duplicateIds: distinctIds,
+          error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
+        };
+      }
+      if (pageItems.length === 0) {
+        if (res.total !== null && fetchedCount < res.total) {
+          candComplete = false;
+          if (!lastErr) {
+            lastErr = `Danh sách tìm lớp ${normTarget} bị thiếu trang (${fetchedCount}/${res.total}).`;
+          }
+        }
+        break;
+      }
+      if (res.total !== null && fetchedCount >= res.total) {
+        break;
+      }
+      if (res.total === null && pageItems.length < PAGE_SIZE) {
+        break;
+      }
+      if (pageIdx === MAX_PAGES - 1) {
+        candComplete = false;
+        if (!lastErr) {
+          lastErr = `Kết quả tìm lớp ${normTarget} vượt quá giới hạn phân trang (${fetchedCount}/${res.total ?? "?"}).`;
+        }
+      }
+    }
+
+    if (candAnyOk && candComplete && matchedById.size === 1) {
+      return { found: Array.from(matchedById.values())[0], anyOk: true, error: "" };
+    }
+    if (!candComplete && matchedById.size >= 1) {
+      return {
+        found: null,
+        anyOk: false,
+        error:
+          lastErr ||
+          `Không thể xác minh tính duy nhất của mã lớp ${normTarget} do lỗi phân trang tìm kiếm.`,
+      };
     }
   }
 
@@ -4905,32 +6124,77 @@ async function findSingleClassViaAdminApi(
           search: cand,
           centres: centreIds,
           status: ["RUNNING", "FINISHED"],
-          pageIndex: 0,
-          itemsPerPage: 50,
           orderBy: "createdAt_desc",
         },
         {
           type: [],
           search: cand,
           centres: centreIds,
-          pageIndex: 0,
-          itemsPerPage: 50,
           orderBy: "createdAt_desc",
         },
       ];
-      for (const vars of missAttempts) {
-        ensureQueueNotStopped();
-        const mRes = await lmsHttpClient.findClassesMissAttendOrComment("ADMIN", vars);
-        if (!mRes.error) {
-          anyOk = true;
-          const found = mRes.data.find(
-            (c: any) => String(c?.name || "").trim().toUpperCase() === normTarget
+      for (const baseVars of missAttempts) {
+        const matchedById = new Map<string, any>();
+        let attemptComplete = true;
+        let attemptAnyOk = false;
+
+        for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+          ensureQueueNotStopped();
+          const mRes = await lmsHttpClient.findClassesMissAttendOrComment(
+            "ADMIN",
+            {
+              ...baseVars,
+              pageIndex: pageIdx,
+              itemsPerPage: PAGE_SIZE,
+            },
+            { noPlaywrightBootstrap: noPw }
           );
-          if (found?.id) {
-            return { found, anyOk: true, error: "" };
+          if (mRes.error) {
+            attemptComplete = false;
+            if (!lastErr) lastErr = mRes.error;
+            break;
           }
-        } else if (!lastErr) {
-          lastErr = mRes.error;
+          attemptAnyOk = true;
+          anyOk = true;
+          const pageItems = Array.isArray(mRes.data) ? mRes.data : [];
+          for (const c of pageItems) {
+            const nm = String(c?.name || "").trim().toUpperCase();
+            const cid = String(c?.id || "").trim();
+            if (nm === normTarget && cid && !matchedById.has(cid)) {
+              matchedById.set(cid, c);
+            }
+          }
+          if (matchedById.size >= 2) {
+            const distinctIds = Array.from(matchedById.keys());
+            return {
+              found: null,
+              anyOk: true,
+              duplicateIds: distinctIds,
+              error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
+            };
+          }
+          if (pageItems.length < PAGE_SIZE) {
+            break;
+          }
+          if (pageIdx === MAX_PAGES - 1) {
+            attemptComplete = false;
+            if (!lastErr) {
+              lastErr = `Kết quả tìm lớp ${normTarget} (missAttend) vượt quá giới hạn phân trang.`;
+            }
+          }
+        }
+
+        if (attemptAnyOk && attemptComplete && matchedById.size === 1) {
+          return { found: Array.from(matchedById.values())[0], anyOk: true, error: "" };
+        }
+        if (!attemptComplete && matchedById.size >= 1) {
+          return {
+            found: null,
+            anyOk: false,
+            error:
+              lastErr ||
+              `Không thể xác minh tính duy nhất của mã lớp ${normTarget} do lỗi phân trang.`,
+          };
         }
       }
     }
@@ -4941,7 +6205,7 @@ async function findSingleClassViaAdminApi(
 
 export async function fetchSingleLmsClassViaAdminApi(
   classCode: string,
-  options?: { lmsClassId?: string }
+  options?: { lmsClassId?: string; noPlaywrightBootstrap?: boolean }
 ): Promise<{
   lmsClassId: string;
   classByIdData: any | null;
@@ -4953,6 +6217,7 @@ export async function fetchSingleLmsClassViaAdminApi(
   ensureQueueNotStopped();
   const normCode = String(classCode || "").trim().toUpperCase();
   const knownLmsId = String(options?.lmsClassId || "").trim();
+  const noPw = Boolean(options?.noPlaywrightBootstrap);
   const adminCfg = getDynamicAdminConfig();
   const isRob = isRoboticsClassCode(normCode);
 
@@ -4962,6 +6227,7 @@ export async function fetchSingleLmsClassViaAdminApi(
   if (lmsId) {
     const byKnown = await lmsHttpClient.getClassById("ADMIN", lmsId, {
       allowClassFieldFallback: true,
+      noPlaywrightBootstrap: noPw,
     });
     if (byKnown.clsPayload) {
       try {
@@ -4977,9 +6243,16 @@ export async function fetchSingleLmsClassViaAdminApi(
   }
 
   if (!resolvedClsPayload) {
-    const activeCentreIds = await resolveAdminNodeCentreIds(adminCfg);
+    const activeCentreIds = await resolveAdminNodeCentreIds(adminCfg, {
+      noPlaywrightBootstrap: noPw,
+    });
     const searchCandidates = buildLmsClassSearchCandidates(normCode);
-    const foundRes = await findSingleClassViaAdminApi(normCode, searchCandidates, activeCentreIds);
+    const foundRes = await findSingleClassViaAdminApi(normCode, searchCandidates, activeCentreIds, {
+      noPlaywrightBootstrap: noPw,
+    });
+    if (foundRes.duplicateIds && foundRes.duplicateIds.length >= 2) {
+      throw new Error(redactSecrets(foundRes.error));
+    }
     if (foundRes.found?.id) {
       lmsId = String(foundRes.found.id).trim();
     } else if (!lmsId) {
@@ -4992,6 +6265,7 @@ export async function fetchSingleLmsClassViaAdminApi(
 
     const byFound = await lmsHttpClient.getClassById("ADMIN", lmsId, {
       allowClassFieldFallback: true,
+      noPlaywrightBootstrap: noPw,
     });
     if (!byFound.clsPayload) {
       throw new Error(
@@ -5006,7 +6280,9 @@ export async function fetchSingleLmsClassViaAdminApi(
 
   let submissionGqlData: any = null;
   if (!isRob) {
-    const subRes = await lmsHttpClient.findStudentSubmissionByClass("ADMIN", lmsId);
+    const subRes = await lmsHttpClient.findStudentSubmissionByClass("ADMIN", lmsId, {
+      noPlaywrightBootstrap: noPw,
+    });
     if (subRes.error || !subRes.submissionGqlData) {
       throw new Error(
         redactSecrets(
@@ -5026,6 +6302,7 @@ export async function fetchSingleLmsClassViaAdminApi(
     sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
     expectedMinStudentCount: spckScope.expectedMinStudentCount,
     strictSingleSlotCapCheck: true,
+    noPlaywrightBootstrap: noPw,
   });
   if (worksRes.error || !Array.isArray(worksRes.works)) {
     throw new Error(
@@ -5053,12 +6330,25 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
   centerCode: string;
   scope: AdminScanScope;
   singleClassCode: string;
+  includeMakeup?: boolean;
+  httpOnlyNoPlaywright?: boolean;
   teachingOverview: Awaited<ReturnType<typeof fetchAdminTeachingOverviewPages>>;
   progressState: AdminScanProgressState;
 }): Promise<AdminLmsFetchedBundle> {
   ensureQueueNotStopped();
-  const { adminCfg, centerCode, scope, singleClassCode, teachingOverview, progressState } = params;
-  const activeCentreIds = await resolveAdminNodeCentreIds(adminCfg);
+  const {
+    adminCfg,
+    centerCode,
+    scope,
+    singleClassCode,
+    teachingOverview,
+    progressState,
+  } = params;
+  const noPw = Boolean(params.httpOnlyNoPlaywright);
+  const scanIncludeMakeup = params.includeMakeup !== false;
+  const activeCentreIds = await resolveAdminNodeCentreIds(adminCfg, {
+    noPlaywrightBootstrap: noPw,
+  });
   const hasCentres = activeCentreIds.length > 0;
   const nowMs = Date.now();
   const recentFinishedCutoffMs = nowMs - 21 * ONE_DAY_MS;
@@ -5072,6 +6362,9 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       if (scope === "CODING_ONLY" && isRoboticsClassCode(cleanCode)) {
         continue;
       }
+      if (!scanIncludeMakeup && /-HB$/i.test(cleanCode)) {
+        continue;
+      }
       if (!teachingScheduleCodeSet.has(cleanCode)) {
         teachingScheduleCodeSet.add(cleanCode);
         teachingScheduleTargets.push({
@@ -5082,12 +6375,26 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     }
   }
 
+  // B1: Track ALL distinct LMS classIds per classCode BEFORE deduplicating across pages/tiers!
   const collected: any[] = [];
   const seenNames = new Set<string>();
+  const idsByClassCode = new Map<string, Set<string>>();
+  const recordClassIdForCode = (code: string, id: string) => {
+    if (!code || !id) return;
+    let idSet = idsByClassCode.get(code);
+    if (!idSet) {
+      idSet = new Set<string>();
+      idsByClassCode.set(code, idSet);
+    }
+    idSet.add(id);
+  };
   const pushUnique = (items: any[]) => {
     for (const c of items || []) {
       const n = String(c?.name || "").trim().toUpperCase();
-      if (!n || seenNames.has(n)) continue;
+      const id = String(c?.id || "").trim();
+      if (!n) continue;
+      if (id) recordClassIdForCode(n, id);
+      if (seenNames.has(n)) continue;
       seenNames.add(n);
       collected.push(c);
     }
@@ -5113,9 +6420,16 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     const singleRes = await findSingleClassViaAdminApi(
       singleClassCode,
       buildLmsClassSearchCandidates(singleClassCode),
-      activeCentreIds
+      activeCentreIds,
+      { noPlaywrightBootstrap: noPw }
     );
-    if (singleRes.found) {
+    if (singleRes.duplicateIds && singleRes.duplicateIds.length >= 2) {
+      for (const dupId of singleRes.duplicateIds) {
+        recordClassIdForCode(singleClassCode, dupId);
+      }
+      discoveryComplete = false;
+      discoveryError = singleRes.error;
+    } else if (singleRes.found) {
       pushUnique([singleRes.found]);
       expectedTotal = 1;
       discoveryComplete = true;
@@ -5137,12 +6451,16 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       for (let pageIdx = 0; pageIdx < 25; pageIdx++) {
         if (pageIdx > 0) await paceLmsBatchRequest(150);
         ensureQueueNotStopped();
-        let res = await lmsHttpClient.listClasses("ADMIN", {
-          centre_in: activeCentreIds,
-          ...(schemaSupportsStatus ? { status_in: ["RUNNING"] } : {}),
-          pageIndex: pageIdx,
-          itemsPerPage: 100,
-        });
+        let res = await lmsHttpClient.listClasses(
+          "ADMIN",
+          {
+            centre_in: activeCentreIds,
+            ...(schemaSupportsStatus ? { status_in: ["RUNNING"] } : {}),
+            pageIndex: pageIdx,
+            itemsPerPage: 100,
+          },
+          { noPlaywrightBootstrap: noPw }
+        );
         if (
           pageIdx === 0 &&
           schemaSupportsStatus &&
@@ -5150,11 +6468,15 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           res.errors.length > 0
         ) {
           schemaSupportsStatus = false;
-          res = await lmsHttpClient.listClasses("ADMIN", {
-            centre_in: activeCentreIds,
-            pageIndex: pageIdx,
-            itemsPerPage: 100,
-          });
+          res = await lmsHttpClient.listClasses(
+            "ADMIN",
+            {
+              centre_in: activeCentreIds,
+              pageIndex: pageIdx,
+              itemsPerPage: 100,
+            },
+            { noPlaywrightBootstrap: noPw }
+          );
         }
         if (Array.isArray(res.errors) && res.errors.length > 0) {
           runningComplete = false;
@@ -5190,12 +6512,16 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
         for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
           await paceLmsBatchRequest(150);
           ensureQueueNotStopped();
-          const resFin = await lmsHttpClient.listClasses("ADMIN", {
-            centre_in: activeCentreIds,
-            status_in: ["FINISHED"],
-            pageIndex: pageIdx,
-            itemsPerPage: 100,
-          });
+          const resFin = await lmsHttpClient.listClasses(
+            "ADMIN",
+            {
+              centre_in: activeCentreIds,
+              status_in: ["FINISHED"],
+              pageIndex: pageIdx,
+              itemsPerPage: 100,
+            },
+            { noPlaywrightBootstrap: noPw }
+          );
           if (Array.isArray(resFin.errors) && resFin.errors.length > 0) {
             finishedComplete = false;
             finishedErr = String(
@@ -5233,14 +6559,18 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
         if (pageIdx > 0) await paceLmsBatchRequest(150);
         ensureQueueNotStopped();
-        const r = await lmsHttpClient.findClassesMissAttendOrComment("ADMIN", {
-          type: [],
-          centres: activeCentreIds,
-          status: ["RUNNING"],
-          pageIndex: pageIdx,
-          itemsPerPage: 100,
-          orderBy: "createdAt_desc",
-        });
+        const r = await lmsHttpClient.findClassesMissAttendOrComment(
+          "ADMIN",
+          {
+            type: [],
+            centres: activeCentreIds,
+            status: ["RUNNING"],
+            pageIndex: pageIdx,
+            itemsPerPage: 100,
+            orderBy: "createdAt_desc",
+          },
+          { noPlaywrightBootstrap: noPw }
+        );
         if (r.error) {
           runOk = false;
           runErr = r.error;
@@ -5261,14 +6591,18 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
         for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
           await paceLmsBatchRequest(150);
           ensureQueueNotStopped();
-          const rFin = await lmsHttpClient.findClassesMissAttendOrComment("ADMIN", {
-            type: [],
-            centres: activeCentreIds,
-            status: ["FINISHED"],
-            pageIndex: pageIdx,
-            itemsPerPage: 100,
-            orderBy: "createdAt_desc",
-          });
+          const rFin = await lmsHttpClient.findClassesMissAttendOrComment(
+            "ADMIN",
+            {
+              type: [],
+              centres: activeCentreIds,
+              status: ["FINISHED"],
+              pageIndex: pageIdx,
+              itemsPerPage: 100,
+              orderBy: "createdAt_desc",
+            },
+            { noPlaywrightBootstrap: noPw }
+          );
           if (rFin.error) {
             finOk = false;
             finErr = rFin.error;
@@ -5303,11 +6637,15 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       for (let pageIdx = 0; pageIdx < 25; pageIdx++) {
         if (pageIdx > 0) await paceLmsBatchRequest(150);
         ensureQueueNotStopped();
-        const r = await lmsHttpClient.listClasses("ADMIN", {
-          filter_textSearch: centerCode,
-          pageIndex: pageIdx,
-          itemsPerPage: 100,
-        });
+        const r = await lmsHttpClient.listClasses(
+          "ADMIN",
+          {
+            filter_textSearch: centerCode,
+            pageIndex: pageIdx,
+            itemsPerPage: 100,
+          },
+          { noPlaywrightBootstrap: noPw }
+        );
         if (Array.isArray(r.errors) && r.errors.length > 0) {
           legacyComplete = false;
           legacyErr = String(r.errors[0]?.message || `GraphQL error ở trang ${pageIdx + 1}`);
@@ -5346,11 +6684,36 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     for (const t of teachingScheduleTargets) {
       const codeUpper = String(t?.classCode || "").trim().toUpperCase();
       if (!codeUpper || seenNames.has(codeUpper)) continue;
-      const resT = await findSingleClassViaAdminApi(codeUpper, t.candidates, activeCentreIds);
-      if (resT.found) {
+      const resT = await findSingleClassViaAdminApi(codeUpper, t.candidates, activeCentreIds, {
+        noPlaywrightBootstrap: noPw,
+      });
+      if (resT.duplicateIds && resT.duplicateIds.length >= 2) {
+        for (const dupId of resT.duplicateIds) {
+          recordClassIdForCode(codeUpper, dupId);
+        }
+      } else if (resT.found) {
         pushUnique([resT.found]);
       }
     }
+  }
+
+  // B1: Detect any classCode mapping to >= 2 distinct LMS classIds BEFORE deduplication!
+  const duplicateClassCodes: string[] = [];
+  const duplicateDetailParts: string[] = [];
+  for (const [code, idSet] of idsByClassCode.entries()) {
+    if (idSet.size < 2) continue;
+    if (singleClassCode && code !== singleClassCode) continue;
+    if (scope === "CODING_ONLY" && isRoboticsClassCode(code)) continue;
+    if (!singleClassCode && !scanIncludeMakeup && /-HB$/i.test(code)) continue;
+    duplicateClassCodes.push(code);
+    duplicateDetailParts.push(`${code} (${Array.from(idSet).join(", ")})`);
+  }
+  duplicateClassCodes.sort();
+  const duplicateCodeSet = new Set(duplicateClassCodes);
+  if (duplicateClassCodes.length > 0) {
+    discoveryComplete = false;
+    const dupMsg = `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Phát hiện mã lớp trùng ánh xạ tới >= 2 LMS classId khác nhau: ${duplicateDetailParts.join("; ")}. Dừng fail-closed, không cập nhật lớp bị xung đột, không lập mốc và không dọn danh sách.`;
+    discoveryError = discoveryError ? `${discoveryError} | ${dupMsg}` : dupMsg;
   }
 
   const filteredDiscovery = collected
@@ -5358,11 +6721,17 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       const classCode = String(c?.name || "").trim().toUpperCase();
       let mainT = "";
       let taT = "";
-      for (const t of c?.teachers || []) {
+      const sortedTeachers = [...(c?.teachers || [])].sort(
+        (a: any, b: any) =>
+          (a?.isActive !== false ? 0 : 1) - (b?.isActive !== false ? 0 : 1)
+      );
+      for (const t of sortedTeachers) {
         const tn = String(t?.teacher?.fullName || t?.teacher?.username || "").trim();
-        const rn = String(t?.role?.name || "").toLowerCase();
+        const rn = [t?.role?.name, t?.role?.shortName, typeof t?.role === "string" ? t.role : ""]
+          .filter(Boolean)
+          .join(" ");
         if (!tn) continue;
-        if (rn.includes("ta") || rn.includes("assistant")) {
+        if (isTaRoleNameStrict(rn)) {
           if (!taT) taT = tn;
         } else if (!mainT) {
           mainT = tn;
@@ -5383,7 +6752,9 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     })
     .filter((c) => {
       if (!c.classCode || !c.lmsClassId) return false;
+      if (duplicateCodeSet.has(c.classCode)) return false;
       if (singleClassCode) return c.classCode === singleClassCode;
+      if (!scanIncludeMakeup && /-HB$/i.test(c.classCode)) return false;
       const statusUp = String(c.status || "").trim().toUpperCase();
       if (/CANCEL|CLOSE|DROP|PENDING|UPCOMING|OPENING|WAITING|PREPARING/.test(statusUp)) return false;
       const isRunning = isConfirmedRunningStatus(c.status);
@@ -5444,6 +6815,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     try {
       const clsRes = await lmsHttpClient.getClassById("ADMIN", item.lmsClassId, {
         allowClassFieldFallback: true,
+        noPlaywrightBootstrap: noPw,
       });
       if (!clsRes.clsPayload) {
         throw new Error(clsRes.error || `Không đọc được chi tiết lớp ${item.classCode}.`);
@@ -5490,11 +6862,17 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       if (clsPayload?.startDate) item.startDate = String(clsPayload.startDate).trim();
       if (clsPayload?.endDate) item.endDate = String(clsPayload.endDate).trim();
       if (clsPayload?.course?.name) item.courseName = String(clsPayload.course.name).trim();
-      for (const t of clsPayload?.teachers || []) {
+      const sortedDetailTeachers = [...(clsPayload?.teachers || [])].sort(
+        (a: any, b: any) =>
+          (a?.isActive !== false ? 0 : 1) - (b?.isActive !== false ? 0 : 1)
+      );
+      for (const t of sortedDetailTeachers) {
         const tn = String(t?.teacher?.fullName || t?.teacher?.username || "").trim();
-        const rn = String(t?.role?.name || "").toLowerCase();
+        const rn = [t?.role?.name, t?.role?.shortName, typeof t?.role === "string" ? t.role : ""]
+          .filter(Boolean)
+          .join(" ");
         if (!tn) continue;
-        if (rn.includes("ta") || rn.includes("assistant")) {
+        if (isTaRoleNameStrict(rn)) {
           if (!item.assistantTeacher) item.assistantTeacher = tn;
         } else if (!item.mainTeacher) {
           item.mainTeacher = tn;
@@ -5504,7 +6882,9 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       let submissionGqlData: any = null;
       let subError = "";
       if (!isRob) {
-        const subRes = await lmsHttpClient.findStudentSubmissionByClass("ADMIN", item.lmsClassId);
+        const subRes = await lmsHttpClient.findStudentSubmissionByClass("ADMIN", item.lmsClassId, {
+          noPlaywrightBootstrap: noPw,
+        });
         if (subRes.error || !subRes.submissionGqlData) {
           subError =
             subRes.error || "Không đọc được dữ liệu BTVN (submissions) từ LMS GraphQL.";
@@ -5538,6 +6918,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
           expectedMinStudentCount: spckScope.expectedMinStudentCount,
           strictSingleSlotCapCheck: true,
+          noPlaywrightBootstrap: noPw,
         });
         if (worksRes.error || !Array.isArray(worksRes.works)) {
           worksError =
@@ -5547,7 +6928,9 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           worksUsedMinimalSchema = Boolean(worksRes.usedMinimalSchema);
           worksRosterCoverageWarning = String(worksRes.rosterCoverageWarning || "").trim();
         }
-        const lettersRes = await lmsHttpClient.findStudentLettersByClass("ADMIN", item.lmsClassId);
+        const lettersRes = await lmsHttpClient.findStudentLettersByClass("ADMIN", item.lmsClassId, {
+          noPlaywrightBootstrap: noPw,
+        });
         studentLetters = lettersRes.letters || [];
       }
 
@@ -5587,6 +6970,8 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     discoveryComplete,
     discoveryError: discoveryError || undefined,
     expectedTotal,
+    ...(duplicateClassCodes.length > 0 ? { duplicateClassCodes } : {}),
+    resolvedCentreIds: activeCentreIds,
   };
 }
 
@@ -5595,7 +6980,10 @@ export async function scanAdminCenterClasses(options?: {
   classCode?: string;
   centerCode?: string;
   includeMakeup?: boolean;
+  isBackgroundAutoSync?: boolean;
+  httpOnlyNoPlaywright?: boolean;
   lmsBundleOverride?: AdminLmsFetchedBundle;
+  lmsDirectoryOverride?: LmsTeachersDirectoryResult;
   teachingDeps?: AdminTeachingHttpFetcherDeps;
 }): Promise<{
   success: boolean;
@@ -5615,8 +7003,17 @@ export async function scanAdminCenterClasses(options?: {
   const singleClassCode = options?.classCode
     ? String(options.classCode).trim().toUpperCase()
     : "";
-  const includeMakeup = options?.includeMakeup !== false;
+  const scanIncludeMakeup = options?.includeMakeup !== false;
+  const includeMakeup = scanIncludeMakeup;
 
+  // B1: Reject any non-empty classCode when scope !== "SINGLE_CLASS"
+  if (scope !== "SINGLE_CLASS" && singleClassCode) {
+    throw new Error(
+      redactSecrets(
+        `Tham số không hợp lệ: không được truyền classCode ("${singleClassCode}") khi chế độ quét là "${scope}".`
+      )
+    );
+  }
   if (scope === "SINGLE_CLASS" && !isValidLmsClassCode(singleClassCode)) {
     throw new Error(redactSecrets(`Mã lớp không hợp lệ: "${options?.classCode || ""}".`));
   }
@@ -5704,6 +7101,15 @@ export async function scanAdminCenterClasses(options?: {
             const hasCheckNhanXetError = teachingOverview.fetchWarnings.some((w) =>
               w.includes("/check_nhanxet.php")
             );
+            const bcnbVerif = teachingOverview.bcnbWeekVerification;
+            const bcnbUnverified =
+              hasCheckNhanXetError || bcnbVerif?.currentWeekVerified === false;
+            const bcnbReason = bcnbUnverified
+              ? redactSecrets(
+                  (bcnbVerif?.unverifiedReasons || []).join("; ") ||
+                    "BCNB chưa xác minh tuần"
+                )
+              : null;
 
             for (const existing of existingRows) {
               ensureQueueNotStopped();
@@ -5718,38 +7124,70 @@ export async function scanAdminCenterClasses(options?: {
               const detail = detailsByClass.get(existing.classCode) || null;
               const makeupRows = teachingOverview.makeupByClass.get(existing.classCode) || [];
 
-              const weeklyOps = safeJsonParse<AdminWeeklyOpsSummary>(
-                existing.weeklyOpsJson,
-                {} as AdminWeeklyOpsSummary
-              );
+              const weeklyOps = safeJsonParse<
+                AdminWeeklyOpsSummary & { _teacherMeta?: PersistedWeeklyTeacherMeta }
+              >(existing.weeklyOpsJson, {} as AdminWeeklyOpsSummary);
               const matchedCheck = findMatchingCheckNhanXetRow(
                 checkRows,
                 existing.classCode,
                 weeklyOps.evaluatedSessionNumber || 0,
                 weeklyOps.evaluatedSessionDate
               );
-              if (matchedCheck) {
+              if (bcnbUnverified) {
+                // B2: Preserve prior verified zaloStatus/lmsCheckStatus/bcnbVerifiedAt for reference
+                // while marking bcnbWeekVerified=false, channels UNVERIFIED, and late flags false!
+                weeklyOps.bcnbWeekVerified = false;
+                weeklyOps.bcnbUnverifiedReason = bcnbReason;
+                weeklyOps.zaloChannelState = "UNVERIFIED";
+                weeklyOps.lmsChannelState = "UNVERIFIED";
+                weeklyOps.isZaloLateOrMissing = false;
+                weeklyOps.isLmsLateOrMissing = false;
+              } else if (matchedCheck) {
+                const zaloSt = deriveTeachingChannelState(
+                  matchedCheck.zaloChannelState,
+                  matchedCheck.zaloStatus,
+                  true
+                );
+                const lmsSt = deriveTeachingChannelState(
+                  matchedCheck.lmsChannelState,
+                  matchedCheck.lmsStatus,
+                  true
+                );
                 weeklyOps.zaloStatus = matchedCheck.zaloStatus;
                 weeklyOps.zaloDeadline = matchedCheck.zaloDeadline;
+                weeklyOps.zaloChannelState = zaloSt;
                 weeklyOps.isZaloLateOrMissing = isTeachingCheckLateOrMissing(
-                  matchedCheck.zaloStatus
+                  matchedCheck.zaloStatus,
+                  zaloSt
                 );
                 weeklyOps.lmsCheckStatus = matchedCheck.lmsStatus;
                 weeklyOps.lmsDeadline = matchedCheck.lmsDeadline;
+                weeklyOps.lmsChannelState = lmsSt;
                 weeklyOps.isLmsLateOrMissing = isTeachingCheckLateOrMissing(
-                  matchedCheck.lmsStatus
+                  matchedCheck.lmsStatus,
+                  lmsSt
                 );
                 weeklyOps.checkIssueNote = matchedCheck.issueDescription;
                 weeklyOps.checkTeacherNote = matchedCheck.teacherNote || "";
-              } else if (!hasCheckNhanXetError && (weeklyOps.evaluatedSessionNumber || 0) > 0) {
+                weeklyOps.bcnbWeekVerified = true;
+                weeklyOps.bcnbVerifiedAt =
+                  bcnbVerif?.verifiedAt || new Date().toISOString();
+                weeklyOps.bcnbUnverifiedReason = null;
+              } else if ((weeklyOps.evaluatedSessionNumber || 0) > 0) {
                 weeklyOps.zaloStatus = "Chưa xác minh";
                 weeklyOps.zaloDeadline = "";
+                weeklyOps.zaloChannelState = "UNVERIFIED";
                 weeklyOps.isZaloLateOrMissing = false;
                 weeklyOps.lmsCheckStatus = "Chưa xác minh";
                 weeklyOps.lmsDeadline = "";
+                weeklyOps.lmsChannelState = "UNVERIFIED";
                 weeklyOps.isLmsLateOrMissing = false;
                 weeklyOps.checkIssueNote = "";
                 weeklyOps.checkTeacherNote = "";
+                weeklyOps.bcnbWeekVerified = true;
+                weeklyOps.bcnbVerifiedAt =
+                  bcnbVerif?.verifiedAt || new Date().toISOString();
+                weeklyOps.bcnbUnverifiedReason = null;
               }
 
               const existingSnap = safeJsonParse<any>(existing.lmsReportCardSnapshotJson, null);
@@ -5783,6 +7221,7 @@ export async function scanAdminCenterClasses(options?: {
                 studentWorks: [],
                 teachingScheduleEntry: schedule || null,
                 teachingCheckRows: checkRows,
+                teachingBcnbVerification: bcnbVerif || null,
                 teachingDetail: detail,
                 teachingMakeupRows: makeupRows,
               });
@@ -5819,10 +7258,17 @@ export async function scanAdminCenterClasses(options?: {
               progressState.scannedClasses = scannedCount;
             }
 
-            if (finalRunStatus !== "STOPPED" && (failedClasses.length > 0 || runWarnings.length > 0)) {
-              finalRunStatus = scannedOkCount > 0 || existingRows.length === 0 && failedClasses.length === 0 ? "PARTIAL" : "FAILED";
-              if (existingRows.length === 0 && failedClasses.length === 0 && runWarnings.length > 0) {
-                finalRunStatus = "FAILED";
+            if (finalRunStatus !== "STOPPED") {
+              if (existingRows.length === 0) {
+                const emptyMsg =
+                  "Chưa có lớp nào trong cơ sở để làm mới dữ liệu Teaching (0 lớp). Vui lòng chạy Quét toàn cơ sở trước.";
+                if (!runWarnings.includes(emptyMsg)) {
+                  runWarnings.push(emptyMsg);
+                }
+                finalRunStatus =
+                  teachingOverview.fetchWarnings.length > 0 ? "FAILED" : "PARTIAL";
+              } else if (failedClasses.length > 0 || runWarnings.length > 0) {
+                finalRunStatus = scannedOkCount > 0 ? "PARTIAL" : "FAILED";
               }
             }
 
@@ -6002,12 +7448,23 @@ export async function scanAdminCenterClasses(options?: {
                   const collected: any[] = [];
                   const seenIds = new Set<string>();
                   const seenNames = new Set<string>();
+                  const idsByName = new Map<string, Set<string>>();
+                  const recordNameId = (nm: string, id: string) => {
+                    if (!nm || !id) return;
+                    let set = idsByName.get(nm);
+                    if (!set) {
+                      set = new Set<string>();
+                      idsByName.set(nm, set);
+                    }
+                    set.add(id);
+                  };
                   const pushUnique = (items: any[]) => {
                     for (const item of items || []) {
                       if (!item || typeof item !== "object") continue;
                       const id = String(item.id || "").trim();
                       const nm = String(item.name || "").trim().toUpperCase();
                       if (!id && !nm) continue;
+                      if (nm && id) recordNameId(nm, id);
                       if ((id && seenIds.has(id)) || (nm && seenNames.has(nm))) continue;
                       if (id) seenIds.add(id);
                       if (nm) seenNames.add(nm);
@@ -6053,85 +7510,208 @@ export async function scanAdminCenterClasses(options?: {
 
                   const searchSingleExact = async (targetCode: string, candidates: string[]) => {
                     const normTarget = String(targetCode || "").trim().toUpperCase();
+                    const PAGE_SIZE = 50;
+                    const MAX_PAGES = 10;
                     let anyOk = false;
                     let lastErr = "";
                     let sawTransportErr = false;
 
                     for (const cand of candidates) {
-                      let r = await gql(clsQuery, { text: cand, pageIndex: 0, itemsPerPage: 20 });
-                      if (
-                        ((Array.isArray(r?.errors) && r.errors.length > 0) ||
-                          !Array.isArray(r?.data?.classes?.data)) &&
-                        minClsQuery &&
-                        !isTransportOrAuthErr(r)
-                      ) {
-                        r = await gql(minClsQuery, { text: cand });
-                      }
-                      if (
-                        (!Array.isArray(r?.errors) || r.errors.length === 0) &&
-                        Array.isArray(r?.data?.classes?.data)
-                      ) {
-                        anyOk = true;
-                        const found = r.data.classes.data.find(
-                          (c: any) => String(c?.name || "").trim().toUpperCase() === normTarget
-                        );
-                        if (found) return { found, anyOk: true, error: "" };
-                      } else {
-                        const errMsg =
-                          (Array.isArray(r?.errors) && r.errors[0]?.message) ||
-                          `LMS GraphQL error (${normTarget})`;
-                        if (isTransportOrAuthErr(r)) {
-                          lastErr = errMsg;
-                          sawTransportErr = true;
-                          break;
-                        }
-                        if (!lastErr) {
-                          lastErr = errMsg;
-                        }
-                      }
-                    }
+                      const matchedById = new Map<string, any>();
+                      let fetchedCount = 0;
+                      let candComplete = true;
+                      let candAnyOk = false;
+                      let usedMinimalNoPagination = false;
 
-                    if (!sawTransportErr && Array.isArray(centreIds) && centreIds.length > 0 && missAttendQ) {
-                      for (const cand of candidates) {
-                        const vars = {
-                          type: [],
-                          search: cand,
-                          centres: centreIds,
-                          status: ["RUNNING", "FINISHED"],
-                          pageIndex: 0,
-                          itemsPerPage: 50,
-                          orderBy: "createdAt_desc",
-                        };
-                        let mRes = await gql(missAttendQ, vars, "classesMissAttendOrComment");
+                      for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+                        let r = await gql(clsQuery, {
+                          text: cand,
+                          pageIndex: pageIdx,
+                          itemsPerPage: PAGE_SIZE,
+                        });
                         if (
-                          ((Array.isArray(mRes?.errors) && mRes.errors.length > 0) ||
-                            !Array.isArray(mRes?.data?.classesMissAttendOrComment?.data)) &&
-                          missAttendMinQ &&
-                          !isTransportOrAuthErr(mRes)
+                          pageIdx === 0 &&
+                          ((Array.isArray(r?.errors) && r.errors.length > 0) ||
+                            !Array.isArray(r?.data?.classes?.data)) &&
+                          minClsQuery &&
+                          !isTransportOrAuthErr(r)
                         ) {
-                          mRes = await gql(missAttendMinQ, vars, "classesMissAttendOrComment");
+                          r = await gql(minClsQuery, { text: cand });
+                          usedMinimalNoPagination = true;
                         }
-                        const mData = mRes?.data?.classesMissAttendOrComment?.data;
                         if (
-                          (!Array.isArray(mRes?.errors) || mRes.errors.length === 0) &&
-                          Array.isArray(mData)
+                          (!Array.isArray(r?.errors) || r.errors.length === 0) &&
+                          Array.isArray(r?.data?.classes?.data)
                         ) {
+                          candAnyOk = true;
                           anyOk = true;
-                          const found = mData.find(
-                            (c: any) => String(c?.name || "").trim().toUpperCase() === normTarget
-                          );
-                          if (found) return { found, anyOk: true, error: "" };
+                          const pageItems = r.data.classes.data;
+                          const rawTotal = r?.data?.classes?.pagination?.total;
+                          const total =
+                            typeof rawTotal === "number" && Number.isFinite(rawTotal)
+                              ? rawTotal
+                              : null;
+                          fetchedCount += pageItems.length;
+                          for (const c of pageItems) {
+                            const nm = String(c?.name || "").trim().toUpperCase();
+                            const cid = String(c?.id || "").trim();
+                            if (nm === normTarget && cid && !matchedById.has(cid)) {
+                              matchedById.set(cid, c);
+                            }
+                          }
+                          if (matchedById.size >= 2) {
+                            const distinctIds = Array.from(matchedById.keys());
+                            for (const did of distinctIds) recordNameId(normTarget, did);
+                            return {
+                              found: null,
+                              anyOk: true,
+                              duplicateIds: distinctIds,
+                              error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
+                            };
+                          }
+                          if (usedMinimalNoPagination) break;
+                          if (pageItems.length === 0) {
+                            if (total !== null && fetchedCount < total) {
+                              candComplete = false;
+                              if (!lastErr) {
+                                lastErr = `Danh sách tìm lớp ${normTarget} bị thiếu trang (${fetchedCount}/${total}).`;
+                              }
+                            }
+                            break;
+                          }
+                          if (total !== null && fetchedCount >= total) break;
+                          if (total === null && pageItems.length < PAGE_SIZE) break;
+                          if (pageIdx === MAX_PAGES - 1) {
+                            candComplete = false;
+                            if (!lastErr) {
+                              lastErr = `Kết quả tìm lớp ${normTarget} vượt quá giới hạn phân trang (${fetchedCount}/${total ?? "?"}).`;
+                            }
+                          }
                         } else {
+                          candComplete = false;
                           const errMsg =
-                            (Array.isArray(mRes?.errors) && mRes.errors[0]?.message) || lastErr;
-                          if (isTransportOrAuthErr(mRes)) {
+                            (Array.isArray(r?.errors) && r.errors[0]?.message) ||
+                            `LMS GraphQL error (${normTarget})`;
+                          if (isTransportOrAuthErr(r)) {
                             lastErr = errMsg;
+                            sawTransportErr = true;
                             break;
                           }
                           if (!lastErr) {
                             lastErr = errMsg;
                           }
+                          break;
                         }
+                      }
+
+                      if (candAnyOk && candComplete && matchedById.size === 1) {
+                        return {
+                          found: Array.from(matchedById.values())[0],
+                          anyOk: true,
+                          error: "",
+                        };
+                      }
+                      if (!candComplete && matchedById.size >= 1) {
+                        return {
+                          found: null,
+                          anyOk: false,
+                          error:
+                            lastErr ||
+                            `Không thể xác minh tính duy nhất của mã lớp ${normTarget} do lỗi phân trang tìm kiếm.`,
+                        };
+                      }
+                      if (sawTransportErr) break;
+                    }
+
+                    if (!sawTransportErr && Array.isArray(centreIds) && centreIds.length > 0 && missAttendQ) {
+                      for (const cand of candidates) {
+                        const matchedById = new Map<string, any>();
+                        let attemptComplete = true;
+                        let attemptAnyOk = false;
+
+                        for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+                          const vars = {
+                            type: [],
+                            search: cand,
+                            centres: centreIds,
+                            status: ["RUNNING", "FINISHED"],
+                            pageIndex: pageIdx,
+                            itemsPerPage: PAGE_SIZE,
+                            orderBy: "createdAt_desc",
+                          };
+                          let mRes = await gql(missAttendQ, vars, "classesMissAttendOrComment");
+                          if (
+                            ((Array.isArray(mRes?.errors) && mRes.errors.length > 0) ||
+                              !Array.isArray(mRes?.data?.classesMissAttendOrComment?.data)) &&
+                            missAttendMinQ &&
+                            !isTransportOrAuthErr(mRes)
+                          ) {
+                            mRes = await gql(missAttendMinQ, vars, "classesMissAttendOrComment");
+                          }
+                          const mData = mRes?.data?.classesMissAttendOrComment?.data;
+                          if (
+                            (!Array.isArray(mRes?.errors) || mRes.errors.length === 0) &&
+                            Array.isArray(mData)
+                          ) {
+                            attemptAnyOk = true;
+                            anyOk = true;
+                            for (const c of mData) {
+                              const nm = String(c?.name || "").trim().toUpperCase();
+                              const cid = String(c?.id || "").trim();
+                              if (nm === normTarget && cid && !matchedById.has(cid)) {
+                                matchedById.set(cid, c);
+                              }
+                            }
+                            if (matchedById.size >= 2) {
+                              const distinctIds = Array.from(matchedById.keys());
+                              for (const did of distinctIds) recordNameId(normTarget, did);
+                              return {
+                                found: null,
+                                anyOk: true,
+                                duplicateIds: distinctIds,
+                                error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
+                              };
+                            }
+                            if (mData.length < PAGE_SIZE) break;
+                            if (pageIdx === MAX_PAGES - 1) {
+                              attemptComplete = false;
+                              if (!lastErr) {
+                                lastErr = `Kết quả tìm lớp ${normTarget} (missAttend) vượt quá giới hạn phân trang.`;
+                              }
+                            }
+                          } else {
+                            attemptComplete = false;
+                            const errMsg =
+                              (Array.isArray(mRes?.errors) && mRes.errors[0]?.message) || lastErr;
+                            if (isTransportOrAuthErr(mRes)) {
+                              lastErr = errMsg;
+                              sawTransportErr = true;
+                              break;
+                            }
+                            if (!lastErr) {
+                              lastErr = errMsg;
+                            }
+                            break;
+                          }
+                        }
+
+                        if (attemptAnyOk && attemptComplete && matchedById.size === 1) {
+                          return {
+                            found: Array.from(matchedById.values())[0],
+                            anyOk: true,
+                            error: "",
+                          };
+                        }
+                        if (!attemptComplete && matchedById.size >= 1) {
+                          return {
+                            found: null,
+                            anyOk: false,
+                            error:
+                              lastErr ||
+                              `Không thể xác minh tính duy nhất của mã lớp ${normTarget} do lỗi phân trang.`,
+                          };
+                        }
+                        if (sawTransportErr) break;
                       }
                     }
 
@@ -6144,7 +7724,12 @@ export async function scanAdminCenterClasses(options?: {
                         ? singleCandidates
                         : [String(cCode || "").trim().toUpperCase()];
                     const singleRes = await searchSingleExact(cCode, candList);
-                    if (singleRes.found) {
+                    const dupSingleCodes: string[] = [];
+                    if (singleRes.duplicateIds && singleRes.duplicateIds.length >= 2) {
+                      dupSingleCodes.push(String(cCode || "").trim().toUpperCase());
+                      complete = false;
+                      errorMsg = singleRes.error;
+                    } else if (singleRes.found) {
                       pushUnique([singleRes.found]);
                       expectedTotal = 1;
                       complete = true;
@@ -6157,6 +7742,7 @@ export async function scanAdminCenterClasses(options?: {
                       complete,
                       expectedTotal,
                       error: errorMsg,
+                      duplicateClassCodes: dupSingleCodes,
                     };
                   }
 
@@ -6517,11 +8103,27 @@ export async function scanAdminCenterClasses(options?: {
                     }
                   }
 
+                  const duplicateClassCodes: string[] = [];
+                  const dupParts: string[] = [];
+                  for (const [nm, idSet] of idsByName.entries()) {
+                    if (idSet.size >= 2) {
+                      duplicateClassCodes.push(nm);
+                      dupParts.push(`${nm} (${Array.from(idSet).join(", ")})`);
+                    }
+                  }
+                  duplicateClassCodes.sort();
+                  if (duplicateClassCodes.length > 0) {
+                    complete = false;
+                    const dupMsg = `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Phát hiện mã lớp trùng ánh xạ tới >= 2 LMS classId khác nhau: ${dupParts.join("; ")}.`;
+                    errorMsg = errorMsg ? `${errorMsg} | ${dupMsg}` : dupMsg;
+                  }
+
                   return {
                     collected,
                     complete,
                     expectedTotal,
                     error: errorMsg,
+                    duplicateClassCodes,
                   };
                 },
                 {
@@ -6543,19 +8145,44 @@ export async function scanAdminCenterClasses(options?: {
                 }
               );
 
+              const pwDuplicateClassCodes: string[] = Array.isArray(
+                discoveryResult?.duplicateClassCodes
+              )
+                ? discoveryResult.duplicateClassCodes
+                    .map((s: any) => String(s || "").trim().toUpperCase())
+                    .filter((code: string) => {
+                      if (!code) return false;
+                      if (singleClassCode && code !== singleClassCode) return false;
+                      if (scope === "CODING_ONLY" && isRoboticsClassCode(code)) return false;
+                      if (!singleClassCode && !scanIncludeMakeup && /-HB$/i.test(code)) return false;
+                      return true;
+                    })
+                : [];
+              const pwDuplicateCodeSet = new Set<string>(pwDuplicateClassCodes);
+
               const nowMs = Date.now();
               const filteredDiscovery = (discoveryResult?.collected || [])
                 .map((c: any) => {
                   const classCode = String(c?.name || "").trim().toUpperCase();
                   let mainT = "";
                   let taT = "";
-                  for (const t of c?.teachers || []) {
+                  const sortedTeachers = [...(c?.teachers || [])].sort(
+                    (a: any, b: any) =>
+                      (a?.isActive !== false ? 0 : 1) - (b?.isActive !== false ? 0 : 1)
+                  );
+                  for (const t of sortedTeachers) {
                     const tn = String(
                       t?.teacher?.fullName || t?.teacher?.username || ""
                     ).trim();
-                    const rn = String(t?.role?.name || "").toLowerCase();
+                    const rn = [
+                      t?.role?.name,
+                      t?.role?.shortName,
+                      typeof t?.role === "string" ? t.role : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
                     if (!tn) continue;
-                    if (rn.includes("ta") || rn.includes("assistant")) {
+                    if (isTaRoleNameStrict(rn)) {
                       if (!taT) taT = tn;
                     } else if (!mainT) {
                       mainT = tn;
@@ -6580,7 +8207,9 @@ export async function scanAdminCenterClasses(options?: {
                 })
                 .filter((c: any) => {
                   if (!c.classCode || !c.lmsClassId) return false;
+                  if (pwDuplicateCodeSet.has(c.classCode)) return false;
                   if (singleClassCode) return c.classCode === singleClassCode;
+                  if (!scanIncludeMakeup && /-HB$/i.test(c.classCode)) return false;
                   const statusUp = String(c.status || "").trim().toUpperCase();
                   if (/CANCEL|CLOSE|DROP|PENDING|UPCOMING|OPENING|WAITING|PREPARING/.test(statusUp)) return false;
                   const isRunning = isConfirmedRunningStatus(c.status);
@@ -7470,9 +9099,15 @@ export async function scanAdminCenterClasses(options?: {
                       const tn = String(
                         t?.teacher?.fullName || t?.teacher?.username || ""
                       ).trim();
-                      const rn = String(t?.role?.name || "").toLowerCase();
+                      const rn = [
+                        t?.role?.name,
+                        t?.role?.shortName,
+                        typeof t?.role === "string" ? t.role : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
                       if (!tn) continue;
-                      if (/\bta\b/.test(rn) || rn.includes("assistant") || rn.includes("trợ")) {
+                      if (isTaRoleNameStrict(rn)) {
                         if (!item.assistantTeacher) item.assistantTeacher = tn;
                       } else if (!item.mainTeacher) {
                         item.mainTeacher = tn;
@@ -7517,17 +9152,23 @@ export async function scanAdminCenterClasses(options?: {
                 ),
                 perClass,
                 stoppedEarly,
-                discoveryComplete: Boolean(discoveryResult?.complete),
+                discoveryComplete:
+                  Boolean(discoveryResult?.complete) && pwDuplicateClassCodes.length === 0,
                 discoveryError: discoveryResult?.error || undefined,
                 expectedTotal: discoveryResult?.expectedTotal ?? null,
+                ...(pwDuplicateClassCodes.length > 0
+                  ? { duplicateClassCodes: pwDuplicateClassCodes }
+                  : {}),
+                resolvedCentreIds: activeCentreIds,
               };
             } finally {
               page.off("request", reqListener);
             }
           });
           if (
-            isLmsApiReadEnabled() &&
-            authService.withAdminLmsSession === AuthService.prototype.withAdminLmsSession
+            options?.httpOnlyNoPlaywright ||
+            (isLmsApiReadEnabled() &&
+              authService.withAdminLmsSession === AuthService.prototype.withAdminLmsSession)
           ) {
             let apiBundle: AdminLmsFetchedBundle | null = null;
             try {
@@ -7536,10 +9177,17 @@ export async function scanAdminCenterClasses(options?: {
                 centerCode,
                 scope,
                 singleClassCode,
+                includeMakeup: scanIncludeMakeup,
+                httpOnlyNoPlaywright: Boolean(options?.httpOnlyNoPlaywright),
                 teachingOverview,
                 progressState,
               });
+              const hasDupConflict =
+                Array.isArray(candidate.duplicateClassCodes) &&
+                candidate.duplicateClassCodes.length > 0;
               if (
+                !options?.httpOnlyNoPlaywright &&
+                !hasDupConflict &&
                 !candidate.stoppedEarly &&
                 candidate.discoveryComplete === false &&
                 candidate.discoveredClasses.length === 0
@@ -7563,6 +9211,7 @@ export async function scanAdminCenterClasses(options?: {
               }
             } catch (apiErr: any) {
               if (
+                options?.httpOnlyNoPlaywright ||
                 isQueueStoppedError(apiErr) ||
                 isLmsAuthFailureError(apiErr) ||
                 isLmsTransientAuthError(apiErr)
@@ -7577,9 +9226,56 @@ export async function scanAdminCenterClasses(options?: {
                 )
               );
             }
+            if (options?.httpOnlyNoPlaywright && !apiBundle) {
+              throw new Error(
+                "Quét nền HTTP-only không đọc được dữ liệu LMS (đã chặn mở trình duyệt Playwright)."
+              );
+            }
             lmsBundle = apiBundle ?? (await runPlaywrightAdminBundle());
           } else {
             lmsBundle = await runPlaywrightAdminBundle();
+          }
+        }
+
+        // B1: Detect duplicate classCode -> >= 2 distinct lmsClassIds across BOTH bundle flag and discoveredClasses (covers overrides too!)
+        const bundleDuplicateSet = new Set<string>(
+          (lmsBundle.duplicateClassCodes || [])
+            .map((s) => String(s || "").trim().toUpperCase())
+            .filter(Boolean)
+        );
+        const overrideIdsByCode = new Map<string, Set<string>>();
+        for (const c of lmsBundle.discoveredClasses || []) {
+          const code = String(c?.classCode || "").trim().toUpperCase();
+          const id = String(c?.lmsClassId || "").trim();
+          if (!code || !id) continue;
+          let set = overrideIdsByCode.get(code);
+          if (!set) {
+            set = new Set<string>();
+            overrideIdsByCode.set(code, set);
+          }
+          set.add(id);
+        }
+        for (const [code, set] of overrideIdsByCode.entries()) {
+          if (set.size >= 2) {
+            if (singleClassCode && code !== singleClassCode) continue;
+            if (scope === "CODING_ONLY" && isRoboticsClassCode(code)) continue;
+            if (!singleClassCode && !scanIncludeMakeup && /-HB$/i.test(code)) continue;
+            bundleDuplicateSet.add(code);
+          }
+        }
+        const duplicateClassCodes = Array.from(bundleDuplicateSet).sort();
+        if (duplicateClassCodes.length > 0) {
+          const dupMsg = redactSecrets(
+            `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Phát hiện mã lớp trùng ánh xạ tới >= 2 LMS classId: ${duplicateClassCodes.join(", ")}. Đã dừng cập nhật các lớp bị xung đột.`
+          );
+          if (!runWarnings.some((w) => w.includes("DUPLICATE_CLASS_CODE_ID_CONFLICT"))) {
+            runWarnings.push(dupMsg);
+          }
+          for (const dupCode of duplicateClassCodes) {
+            failedClasses.push({
+              classCode: dupCode,
+              error: `Xung đột mã lớp ${dupCode} có >= 2 LMS classId khác nhau (fail-closed).`,
+            });
           }
         }
 
@@ -7591,18 +9287,49 @@ export async function scanAdminCenterClasses(options?: {
           if (lmsBundle.discoveredClasses.length === 0) {
             throw new Error(discErr);
           }
-          runWarnings.push(discErr);
+          if (!runWarnings.includes(discErr)) {
+            runWarnings.push(discErr);
+          }
         }
 
-        // 3. Merge Teaching detail (students, exercises/scores for Coding, SPCK project & tasks for >= Buổi 10)
-        const targetMetaList = lmsBundle.discoveredClasses.filter((c) => {
-          if (singleClassCode) return c.classCode === singleClassCode;
-          if (scope === "CODING_ONLY" && isRoboticsClassCode(c.classCode)) {
-            return false;
-          }
-          return lmsBundle.perClass.has(c.classCode);
-        });
+        // 3. Reconcile 100% of in-scope discoveredClasses vs perClass details (B1: NEVER silently drop missing perClass!)
+        const dedupedInScopeDiscovered: AdminLmsFetchedBundle["discoveredClasses"] = [];
+        const seenInScopeCodes = new Set<string>();
+        for (const rawMeta of lmsBundle.discoveredClasses || []) {
+          const normCode = String(rawMeta?.classCode || "").trim().toUpperCase();
+          if (!normCode) continue;
+          if (singleClassCode && normCode !== singleClassCode) continue;
+          if (scope === "CODING_ONLY" && isRoboticsClassCode(normCode)) continue;
+          if (!singleClassCode && !scanIncludeMakeup && /-HB$/i.test(normCode)) continue;
+          if (bundleDuplicateSet.has(normCode)) continue;
+          if (seenInScopeCodes.has(normCode)) continue;
+          seenInScopeCodes.add(normCode);
+          dedupedInScopeDiscovered.push({ ...rawMeta, classCode: normCode });
+        }
 
+        const missingPerClassDetails: string[] = [];
+        const targetMetaList: AdminLmsFetchedBundle["discoveredClasses"] = [];
+        for (const c of dedupedInScopeDiscovered) {
+          if (!lmsBundle.perClass.has(c.classCode)) {
+            missingPerClassDetails.push(c.classCode);
+            failedClasses.push({
+              classCode: c.classCode,
+              error: `Thiếu dữ liệu chi tiết LMS (perClass) cho lớp ${c.classCode}.`,
+            });
+          } else {
+            targetMetaList.push(c);
+          }
+        }
+        if (missingPerClassDetails.length > 0) {
+          runWarnings.push(
+            redactSecrets(
+              `Thiếu dữ liệu chi tiết LMS cho ${missingPerClassDetails.length} lớp (${missingPerClassDetails.join(", ")}). Không chốt COMPLETED và không dọn danh sách.`
+            )
+          );
+        }
+
+        const inScopeDiscoveredCount =
+          dedupedInScopeDiscovered.length + duplicateClassCodes.length;
         progressState.totalClasses = targetMetaList.length;
 
         const detailTargets = targetMetaList.map((c) => {
@@ -7648,8 +9375,19 @@ export async function scanAdminCenterClasses(options?: {
         const hasCheckNhanXetError = teachingOverview.fetchWarnings.some((w) =>
           w.includes("/check_nhanxet.php")
         );
+        const bcnbVerif = teachingOverview.bcnbWeekVerification;
+        const bcnbUnverified =
+          hasCheckNhanXetError || bcnbVerif?.currentWeekVerified === false;
+        const bcnbUnverifiedReason = bcnbUnverified
+          ? redactSecrets(
+              (bcnbVerif?.unverifiedReasons || []).join("; ") ||
+                "BCNB chưa xác minh tuần"
+            )
+          : null;
 
         // 4. Compute audits & upsert ONLY into admin_center_classes (strict isolation!)
+        const unstartedOrPendingExcludedCodes = new Set<string>();
+        const persistedClassRecordsThisRun: AdminCenterClassRecord[] = [];
         for (const meta of targetMetaList) {
           ensureQueueNotStopped();
           if (progressState.stopAfterCurrentRequested) {
@@ -7704,6 +9442,7 @@ export async function scanAdminCenterClasses(options?: {
             spckRosterCoverageWarning: per.worksRosterCoverageWarning,
             teachingScheduleEntry: teachingOverview.scheduleByClass.get(meta.classCode) || null,
             teachingCheckRows: teachingOverview.checkRowsByClass.get(meta.classCode) || [],
+            teachingBcnbVerification: bcnbVerif || null,
             teachingDetail: tDetail,
             teachingMakeupRows: teachingOverview.makeupByClass.get(meta.classCode) || [],
             teachingAllMakeupRows:
@@ -7712,7 +9451,9 @@ export async function scanAdminCenterClasses(options?: {
               [],
           });
 
-          // Option B: Hide/prune unstarted or PENDING classes (0 occurred sessions) from /admin-center (including single-class scan)
+          // Option B: Hide/prune unstarted or PENDING classes (0 occurred sessions) from /admin-center.
+          // P2-8: NEVER delete eagerly mid-loop (especially during isBackgroundAutoSync or runs that later fail/stop);
+          // deletion is deferred to atomic commit (ALL manual scan) or clean post-loop non-background completion.
           if (
             isAdminUnstartedOrPendingClass({
               status: auditRecord.status,
@@ -7722,11 +9463,7 @@ export async function scanAdminCenterClasses(options?: {
                 per.classByIdData.slots.length > 0,
             })
           ) {
-            try {
-              getDb()
-                .prepare(`DELETE FROM admin_center_classes WHERE centerCode = ? AND classCode = ?`)
-                .run(centerCode, meta.classCode);
-            } catch {}
+            unstartedOrPendingExcludedCodes.add(meta.classCode);
             progressState.totalClasses = Math.max(
               scannedCount,
               progressState.totalClasses - 1
@@ -7775,44 +9512,76 @@ export async function scanAdminCenterClasses(options?: {
                   currBtvn.teachingScoredCellsCount,
                 isOutOfSyncWithTeaching:
                   prevBtvn.isOutOfSyncWithTeaching ?? currBtvn.isOutOfSyncWithTeaching,
+                ...(prevBtvn.syncSeverity !== undefined
+                  ? { syncSeverity: prevBtvn.syncSeverity }
+                  : {}),
+                ...(prevBtvn.expectedCells !== undefined
+                  ? { expectedCells: prevBtvn.expectedCells }
+                  : {}),
+                ...(prevBtvn.comparedCells !== undefined
+                  ? { comparedCells: prevBtvn.comparedCells }
+                  : {}),
+                ...(prevBtvn.matchedCells !== undefined
+                  ? { matchedCells: prevBtvn.matchedCells }
+                  : {}),
+                ...(prevBtvn.missingCells !== undefined
+                  ? { missingCells: prevBtvn.missingCells }
+                  : {}),
+                ...(prevBtvn.mismatchedCells !== undefined
+                  ? { mismatchedCells: prevBtvn.mismatchedCells }
+                  : {}),
+                ...(prevBtvn.unmatchedStudents !== undefined
+                  ? { unmatchedStudents: prevBtvn.unmatchedStudents }
+                  : {}),
+                ...(prevBtvn.mismatchedSessions !== undefined
+                  ? { mismatchedSessions: prevBtvn.mismatchedSessions }
+                  : {}),
+                ...(prevBtvn.missingSessions !== undefined
+                  ? { missingSessions: prevBtvn.missingSessions }
+                  : {}),
+                ...(prevBtvn.hasInsufficientData !== undefined
+                  ? { hasInsufficientData: prevBtvn.hasInsufficientData }
+                  : {}),
+                ...(prevBtvn.syncDetailNote !== undefined
+                  ? { syncDetailNote: prevBtvn.syncDetailNote }
+                  : {}),
               });
               auditRecord.btvnSyncStatus = prevRecord.btvnSyncStatus;
               auditRecord.btvnSyncedAt = prevRecord.btvnSyncedAt;
             }
           }
 
-          if (prevRecord && hasCheckNhanXetError) {
+          // B2: When BCNB week verification fails or /check_nhanxet.php fails, preserve prior verified
+          // zaloStatus/lmsCheckStatus/bcnbVerifiedAt for reference while setting bcnbWeekVerified=false,
+          // channel states UNVERIFIED, and late flags false so no false reminders are generated!
+          if (prevRecord && bcnbUnverified) {
             const prevWeekly = safeJsonParse<Partial<AdminWeeklyOpsSummary>>(
               prevRecord.weeklyOpsJson,
               {}
             );
-            const currWeekly = safeJsonParse<AdminWeeklyOpsSummary>(
-              auditRecord.weeklyOpsJson,
-              {} as AdminWeeklyOpsSummary
-            );
-            const currMatchedCheck = findMatchingCheckNhanXetRow(
-              teachingOverview.checkRowsByClass.get(meta.classCode) || [],
-              meta.classCode,
-              currWeekly.evaluatedSessionNumber || 0,
-              currWeekly.evaluatedSessionDate
-            );
+            const currWeekly = safeJsonParse<
+              AdminWeeklyOpsSummary & { _teacherMeta?: PersistedWeeklyTeacherMeta }
+            >(auditRecord.weeklyOpsJson, {} as AdminWeeklyOpsSummary);
             const sameEvalSession =
               !prevWeekly.evaluatedSessionNumber ||
               prevWeekly.evaluatedSessionNumber === currWeekly.evaluatedSessionNumber;
-            if (!currMatchedCheck && sameEvalSession) {
+            if (sameEvalSession) {
               auditRecord.weeklyOpsJson = JSON.stringify({
                 ...currWeekly,
                 zaloStatus: prevWeekly.zaloStatus ?? currWeekly.zaloStatus,
                 zaloDeadline: prevWeekly.zaloDeadline ?? currWeekly.zaloDeadline,
-                isZaloLateOrMissing:
-                  prevWeekly.isZaloLateOrMissing ?? currWeekly.isZaloLateOrMissing,
+                zaloChannelState: "UNVERIFIED",
+                isZaloLateOrMissing: false,
                 lmsCheckStatus: prevWeekly.lmsCheckStatus ?? currWeekly.lmsCheckStatus,
                 lmsDeadline: prevWeekly.lmsDeadline ?? currWeekly.lmsDeadline,
-                isLmsLateOrMissing:
-                  prevWeekly.isLmsLateOrMissing ?? currWeekly.isLmsLateOrMissing,
+                lmsChannelState: "UNVERIFIED",
+                isLmsLateOrMissing: false,
                 checkIssueNote: prevWeekly.checkIssueNote ?? currWeekly.checkIssueNote,
                 checkTeacherNote:
                   prevWeekly.checkTeacherNote ?? currWeekly.checkTeacherNote,
+                bcnbWeekVerified: false,
+                bcnbVerifiedAt: prevWeekly.bcnbVerifiedAt ?? null,
+                bcnbUnverifiedReason,
               });
             }
           }
@@ -7869,42 +9638,263 @@ export async function scanAdminCenterClasses(options?: {
             scannedOkCount++;
           }
 
-          adminCenterRepo.upsertClass(auditRecord);
+          const savedRec = adminCenterRepo.upsertClass(auditRecord);
+          persistedClassRecordsThisRun.push(savedRec);
           scannedCount++;
           progressState.scannedClasses = scannedCount;
         }
 
+        // 5. Teacher Directory Sync during ALL scan (NEVER overwrites directory on directoryComplete=false!)
+        const runSummaryObj: Record<string, unknown> = {
+          scanIncludeMakeup,
+          isBackgroundAutoSync: Boolean(options?.isBackgroundAutoSync),
+          bcnbCurrentWeekVerified: bcnbVerif ? Boolean(bcnbVerif.currentWeekVerified) : !bcnbUnverified,
+          bcnbPrevWeekVerified: bcnbVerif ? Boolean(bcnbVerif.prevWeekVerified) : false,
+        };
+        let teacherDirectoryCompleteForRun = false;
+
+        if (
+          scope === "ALL" &&
+          !lmsBundle.stoppedEarly &&
+          !progressState.stopAfterCurrentRequested
+        ) {
+          let dirRes: LmsTeachersDirectoryResult | null = null;
+          if (options?.lmsDirectoryOverride) {
+            dirRes = options.lmsDirectoryOverride;
+          } else if (!options?.lmsBundleOverride && isLmsApiReadEnabled()) {
+            try {
+              const dirCentres =
+                Array.isArray(lmsBundle.resolvedCentreIds) &&
+                lmsBundle.resolvedCentreIds.length > 0
+                  ? lmsBundle.resolvedCentreIds
+                  : await resolveAdminNodeCentreIds(adminCfg, {
+                      noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
+                    });
+              if (dirCentres.length > 0) {
+                dirRes = await lmsHttpClient.fetchTeachersDirectory("ADMIN", dirCentres, {
+                  noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
+                });
+              }
+            } catch (dirErr: any) {
+              if (isQueueStoppedError(dirErr)) throw dirErr;
+              dirRes = {
+                teachers: [],
+                directoryComplete: false,
+                pagesFetched: 0,
+                error: sanitizeErrorMessage(dirErr),
+              };
+            }
+          }
+
+          if (dirRes) {
+            const dirSyncedAt = new Date().toISOString();
+            const validTeachers = Array.isArray(dirRes.teachers)
+              ? dirRes.teachers.filter((t) => String(t?.id || "").trim().length > 0)
+              : [];
+            if (dirRes.directoryComplete === true && validTeachers.length > 0) {
+              const replaceRes = adminCenterRepo.replaceTeacherDirectory(
+                centerCode,
+                runId,
+                validTeachers,
+                { directoryComplete: true, syncedAt: dirSyncedAt }
+              );
+              teacherDirectoryCompleteForRun = replaceRes.replacedCount > 0;
+              runSummaryObj.teacherDirectoryComplete = teacherDirectoryCompleteForRun;
+              runSummaryObj.teacherDirectoryRunId = runId;
+              runSummaryObj.teacherDirectorySyncedAt = dirSyncedAt;
+              runSummaryObj.teacherDirectoryCount = replaceRes.replacedCount;
+              runSummaryObj.invalidatedTeacherLinksCount = replaceRes.invalidatedLinksCount;
+            } else {
+              // P2-9 fail closed: empty or incomplete directory MUST NOT wipe cached teacher rows;
+              // mark directoryComplete=false so automated email remains blocked!
+              teacherDirectoryCompleteForRun = false;
+              runSummaryObj.teacherDirectoryComplete = false;
+              const dirErrMsg = redactSecrets(
+                dirRes.error ||
+                  (dirRes.directoryComplete === true && validTeachers.length === 0
+                    ? "Danh bạ giáo viên LMS trả về 0 giáo viên hợp lệ — giữ nguyên danh bạ cũ để tránh xóa nhầm email."
+                    : "Danh bạ giáo viên LMS chưa đầy đủ.")
+              );
+              runSummaryObj.teacherDirectoryError = dirErrMsg;
+              if (dirRes.directoryComplete === true && validTeachers.length === 0) {
+                if (!runWarnings.includes(dirErrMsg)) {
+                  runWarnings.push(dirErrMsg);
+                }
+              }
+            }
+          } else {
+            const existingDir = adminCenterRepo.listTeacherDirectory(centerCode);
+            teacherDirectoryCompleteForRun = existingDir.length > 0;
+            runSummaryObj.teacherDirectoryComplete = teacherDirectoryCompleteForRun;
+          }
+        } else {
+          const existingDir = adminCenterRepo.listTeacherDirectory(centerCode);
+          teacherDirectoryCompleteForRun = existingDir.length > 0;
+        }
+
+        // 6. B1 strict separation of 3 permissions:
+        //    (a) marking COMPLETED (requires 100% reconciliation & non-empty discovery)
+        //    (b) creating immutable snapshot (clean ALL scans incl. isBackgroundAutoSync)
+        //    (c) pruning via atomic pruneCenterClassesKeepList inside saveScanSnapshotWithRunCompletion
+        //        (clean manual ALL scan ONLY — NEVER background or limited scopes!)
+        const hasZeroActiveDiscovery =
+          inScopeDiscoveredCount === 0 || (scope === "ALL" && scannedOkCount === 0);
+        if (
+          hasZeroActiveDiscovery &&
+          failedClasses.length === 0 &&
+          !lmsBundle.stoppedEarly &&
+          !progressState.stopAfterCurrentRequested
+        ) {
+          const zeroMsg =
+            "Không phát hiện lớp đang hoạt động hợp lệ nào từ LMS (0 lớp). Không chốt COMPLETED, không lập mốc và không dọn danh sách lớp cũ.";
+          if (!runWarnings.includes(zeroMsg)) {
+            runWarnings.push(zeroMsg);
+          }
+        }
+
+        const allDiscoveredReconciled =
+          !hasZeroActiveDiscovery &&
+          duplicateClassCodes.length === 0 &&
+          missingPerClassDetails.length === 0 &&
+          scannedOkCount + unstartedOrPendingExcludedCodes.size === inScopeDiscoveredCount;
+
         if (lmsBundle.stoppedEarly || progressState.stopAfterCurrentRequested) {
           finalRunStatus = "STOPPED";
-        } else if (failedClasses.length > 0 || runWarnings.length > 0) {
+        } else if (
+          failedClasses.length > 0 ||
+          runWarnings.length > 0 ||
+          !allDiscoveredReconciled ||
+          lmsBundle.discoveryComplete === false ||
+          Boolean(lmsBundle.discoveryError)
+        ) {
           finalRunStatus =
             scannedOkCount > 0 || hasPartialClassData ? "PARTIAL" : "FAILED";
         }
 
-        // Only prune classes not in active set after a full, uninterrupted, 100%-clean ALL scan
-        if (
-          scope === "ALL" &&
+        const canMarkCompleted =
           finalRunStatus === "COMPLETED" &&
+          allDiscoveredReconciled &&
           lmsBundle.discoveryComplete !== false &&
           !lmsBundle.discoveryError &&
+          duplicateClassCodes.length === 0 &&
           failedClasses.length === 0 &&
           runWarnings.length === 0 &&
-          targetMetaList.length > 0 &&
-          !progressState.stopAfterCurrentRequested
-        ) {
-          adminCenterRepo.clearCenterClassesNotIn(
-            centerCode,
-            targetMetaList.map((c) => c.classCode)
-          );
-        }
+          !lmsBundle.stoppedEarly &&
+          !progressState.stopAfterCurrentRequested;
 
-        adminCenterRepo.updateScanRun(runId, {
-          status: finalRunStatus,
-          totalClasses: progressState.totalClasses,
-          scannedClasses: scannedCount,
-          failedClassesJson: JSON.stringify(failedClasses),
-          finishedAt: new Date().toISOString(),
-        });
+        const canCreateSnapshot =
+          scope === "ALL" && canMarkCompleted && scannedOkCount > 0;
+
+        const canPruneClasses =
+          scope === "ALL" &&
+          !options?.isBackgroundAutoSync &&
+          scanIncludeMakeup &&
+          canMarkCompleted &&
+          scannedOkCount > 0;
+
+        const pruneKeepList = canPruneClasses
+          ? targetMetaList
+              .filter((c) => !unstartedOrPendingExcludedCodes.has(c.classCode))
+              .map((c) => c.classCode)
+          : undefined;
+
+        const finishedAtIso = new Date().toISOString();
+
+        if (canCreateSnapshot) {
+          const snapshotClassesDtos = persistedClassRecordsThisRun.map((rec) =>
+            mapAdminClassRecordToDto(rec, "https://teachingmindx.top")
+          );
+          const directoryForSnap = adminCenterRepo.listTeacherDirectory(centerCode);
+          const linksForSnap = adminCenterRepo.listTeacherIdentityLinks(centerCode);
+          const hasScheduleWarning = teachingOverview.fetchWarnings.some((w) =>
+            w.includes("/index.php")
+          );
+          const sourceCompleteness: AdminSnapshotSourceCompleteness = {
+            lmsClassesComplete: lmsBundle.discoveryComplete !== false,
+            lmsDetailsComplete:
+              failedClasses.length === 0 && missingPerClassDetails.length === 0,
+            teachingScheduleVerified: !hasScheduleWarning,
+            bcnbCurrentWeekVerified: bcnbVerif
+              ? Boolean(bcnbVerif.currentWeekVerified)
+              : !bcnbUnverified,
+            bcnbPrevWeekVerified: bcnbVerif ? Boolean(bcnbVerif.prevWeekVerified) : false,
+            teacherDirectoryComplete: teacherDirectoryCompleteForRun,
+            ...(bcnbVerif?.unverifiedReasons && bcnbVerif.unverifiedReasons.length > 0
+              ? { unverifiedReasons: bcnbVerif.unverifiedReasons }
+              : {}),
+            ...(duplicateClassCodes.length > 0
+              ? { duplicateClassCodesDetected: duplicateClassCodes }
+              : {}),
+          };
+
+          const builtSnapshot = buildImmutableSnapshotPayload({
+            runId,
+            centerCode,
+            scanScope: scope,
+            scanIncludeMakeup,
+            ruleVersion: ADMIN_REPORT_RULE_VERSION,
+            finishedAt: finishedAtIso,
+            bcnbVerifiedAt: bcnbVerif?.verifiedAt ?? null,
+            sourceCompleteness,
+            classes: snapshotClassesDtos,
+            directory: directoryForSnap,
+            directoryComplete: teacherDirectoryCompleteForRun,
+            identityLinks: linksForSnap,
+          });
+
+          runSummaryObj.snapshotId = builtSnapshot.snapshotId;
+          runSummaryObj.ruleVersion = builtSnapshot.ruleVersion;
+
+          // P2-8 Atomic transaction: finalize admin_center_scan_runs (COMPLETED) + insert immutable snapshot
+          // + prune out-of-scope / PENDING center classes together so any snapshot failure rolls back 0 deletes!
+          // Omit `createdAt` so SQLite generates datetime('now', 'localtime') matching admin_center_classes.updatedAt!
+          adminCenterRepo.saveScanSnapshotWithRunCompletion({
+            snapshotId: builtSnapshot.snapshotId,
+            runId,
+            centerCode,
+            scanScope: scope,
+            scanIncludeMakeup,
+            ruleVersion: builtSnapshot.ruleVersion,
+            totalClasses: progressState.totalClasses,
+            scannedClasses: scannedCount,
+            failedClassesJson: JSON.stringify(failedClasses),
+            summaryJson: JSON.stringify(runSummaryObj),
+            finishedAt: finishedAtIso,
+            sourceCompletenessJson: JSON.stringify(builtSnapshot.sourceCompleteness),
+            kpisJson: JSON.stringify(builtSnapshot.kpis),
+            itemsJson: JSON.stringify(builtSnapshot.items),
+            classesJson: JSON.stringify(builtSnapshot.classes),
+            bcnbVerifiedAt: builtSnapshot.bcnbVerifiedAt,
+            ...(pruneKeepList && pruneKeepList.length > 0
+              ? { pruneCenterClassesKeepList: pruneKeepList }
+              : {}),
+          });
+        } else {
+          // For clean manual non-ALL scans (e.g. SINGLE_CLASS of a PENDING class), delete excluded PENDING rows
+          // ONLY after loop completion without stop/error (NEVER during isBackgroundAutoSync!).
+          if (
+            !options?.isBackgroundAutoSync &&
+            canMarkCompleted &&
+            unstartedOrPendingExcludedCodes.size > 0
+          ) {
+            const delStmt = getDb().prepare(
+              `DELETE FROM admin_center_classes WHERE centerCode = ? AND classCode = ?`
+            );
+            for (const pendingCode of unstartedOrPendingExcludedCodes) {
+              try {
+                delStmt.run(centerCode, pendingCode);
+              } catch {}
+            }
+          }
+          adminCenterRepo.updateScanRun(runId, {
+            status: finalRunStatus,
+            totalClasses: progressState.totalClasses,
+            scannedClasses: scannedCount,
+            failedClassesJson: JSON.stringify(failedClasses),
+            summaryJson: JSON.stringify(runSummaryObj),
+            finishedAt: finishedAtIso,
+          });
+        }
 
         jobLogRepo.add({
           jobId: runId,

@@ -58,6 +58,41 @@ interface QuickTagCategoryItem {
   tags: QuickTagItem[];
 }
 
+interface DbBackupMetadataItem {
+  fileName: string;
+  backupKind: "HOT_ONLINE" | "READONLY_PRE_MIGRATION";
+  createdAt: string;
+  sizeBytes: number;
+  sha256: string;
+  tableCount: number;
+  totalRows: number;
+}
+
+interface DbBackupListItem {
+  fileName: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  metaStatus: "OK" | "MISSING" | "CORRUPT" | "SIZE_MISMATCH";
+  valid: boolean;
+  issues: string[];
+  metadata: DbBackupMetadataItem | null;
+}
+
+interface DbBackupGuardInfo {
+  allowed: boolean;
+  status: "ALLOWED" | "MISSING" | "CORRUPT" | "LOCKED" | "WATERMARK_LAG" | "INVALID_DB_WATERMARKS";
+  reason: string;
+  locked: boolean;
+  lockReason: string | null;
+}
+
+function formatBackupBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export default function SyllabusConfigPage() {
   const [activeTab, setActiveTab] = useState<"courses" | "quickTags">("courses");
 
@@ -95,6 +130,139 @@ export default function SyllabusConfigPage() {
     type: "success" | "error";
     text: string;
   } | null>(null);
+
+  // SQLite Backup & Restore Drill panel state (collapsed by default)
+  const [backupLoadedOnce, setBackupLoadedOnce] = useState<boolean>(false);
+  const [backupLoading, setBackupLoading] = useState<boolean>(false);
+  const [backupBusyAction, setBackupBusyAction] = useState<"CREATE" | "RESTORE_DRILL" | null>(null);
+  const [backupDbExists, setBackupDbExists] = useState<boolean>(false);
+  const [backupDbFileName, setBackupDbFileName] = useState<string>("mindx_bot.db");
+  const [backupDbSizeBytes, setBackupDbSizeBytes] = useState<number>(0);
+  const [backupsList, setBackupsList] = useState<DbBackupListItem[]>([]);
+  const [selectedDrillFile, setSelectedDrillFile] = useState<string>("");
+  const [backupGuard, setBackupGuard] = useState<DbBackupGuardInfo | null>(null);
+  const [backupFeedback, setBackupFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  const loadBackupStatus = useCallback(async () => {
+    setBackupLoading(true);
+    try {
+      const res = await fetch("/api/system/db-backup", { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.success !== true) {
+        setBackupFeedback({
+          type: "error",
+          text: data?.error || "Không thể tải danh sách bản sao lưu cơ sở dữ liệu.",
+        });
+        return;
+      }
+      const nextList: DbBackupListItem[] = Array.isArray(data.backups) ? data.backups : [];
+      setBackupDbExists(Boolean(data.dbExists));
+      setBackupDbFileName(typeof data.dbFileName === "string" ? data.dbFileName : "mindx_bot.db");
+      setBackupDbSizeBytes(typeof data.dbSizeBytes === "number" ? data.dbSizeBytes : 0);
+      setBackupsList(nextList);
+      setBackupGuard(data.guard && typeof data.guard === "object" ? data.guard : null);
+      setSelectedDrillFile((prev) => {
+        if (prev && nextList.some((b) => b.valid && b.fileName === prev)) {
+          return prev;
+        }
+        return nextList.find((b) => b.valid)?.fileName || "";
+      });
+      setBackupLoadedOnce(true);
+    } catch (err) {
+      setBackupFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBackupLoading(false);
+    }
+  }, []);
+
+  const handleCreateDbBackup = async () => {
+    if (backupBusyAction) return;
+    setBackupBusyAction("CREATE");
+    setBackupFeedback(null);
+    try {
+      const res = await fetch("/api/system/db-backup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "CREATE" }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.success !== true) {
+        setBackupFeedback({
+          type: "error",
+          text: data?.error || "Sao lưu cơ sở dữ liệu thất bại.",
+        });
+        return;
+      }
+      const nextList: DbBackupListItem[] = Array.isArray(data.backups) ? data.backups : [];
+      setBackupDbExists(Boolean(data.dbExists));
+      setBackupDbFileName(typeof data.dbFileName === "string" ? data.dbFileName : "mindx_bot.db");
+      setBackupDbSizeBytes(typeof data.dbSizeBytes === "number" ? data.dbSizeBytes : 0);
+      setBackupsList(nextList);
+      setBackupGuard(data.guard && typeof data.guard === "object" ? data.guard : null);
+      if (data.backup?.fileName) {
+        setSelectedDrillFile(data.backup.fileName);
+      }
+      setBackupLoadedOnce(true);
+      setBackupFeedback({
+        type: "success",
+        text: data.message || "Đã tạo bản sao lưu SQLite an toàn thành công.",
+      });
+    } catch (err) {
+      setBackupFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBackupBusyAction(null);
+    }
+  };
+
+  const handleRunRestoreDrill = async () => {
+    if (backupBusyAction) return;
+    const validTarget =
+      selectedDrillFile || backupsList.find((b) => b.valid)?.fileName || "";
+    if (!validTarget) {
+      setBackupFeedback({
+        type: "error",
+        text: "Chưa có bản sao lưu hợp lệ để kiểm tra khôi phục.",
+      });
+      return;
+    }
+    setBackupBusyAction("RESTORE_DRILL");
+    setBackupFeedback(null);
+    try {
+      const res = await fetch("/api/system/db-backup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "RESTORE_DRILL", fileName: validTarget }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.success !== true) {
+        setBackupFeedback({
+          type: "error",
+          text: data?.error || "Kiểm tra khôi phục phát hiện lỗi.",
+        });
+        return;
+      }
+      setBackupFeedback({
+        type: "success",
+        text: data.message || "Diễn tập khôi phục đạt toàn vẹn 100%.",
+      });
+    } catch (err) {
+      setBackupFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBackupBusyAction(null);
+    }
+  };
 
   const loadAllConfigs = useCallback(async () => {
     setLoading(true);
@@ -274,6 +442,176 @@ export default function SyllabusConfigPage() {
           </button>
         </div>
       )}
+
+      {/* Collapsed SQLite Backup & Restore Drill Panel (MindX Neo-Brutalism) */}
+      <details
+        data-testid="db-backup-details"
+        className="neo-details-bar rounded-xl px-4 py-2.5"
+        onToggle={(e) => {
+          if (e.currentTarget.open && !backupLoadedOnce && !backupLoading) {
+            void loadBackupStatus();
+          }
+        }}
+      >
+        <summary className="cursor-pointer text-xs sm:text-sm font-black select-none flex flex-wrap items-center justify-between gap-2 text-[#0f172a] dark:text-[#fef3c7]">
+          <span>💾 Sao lưu &amp; Kiểm định Cơ sở dữ liệu</span>
+          <span className="text-xs font-extrabold text-slate-800 dark:text-amber-200">
+            {backupLoadedOnce
+              ? `${backupsList.filter((b) => b.valid).length} bản sao hợp lệ`
+              : "Bấm để mở"}
+          </span>
+        </summary>
+
+        <div className="mt-3 pt-2.5 border-t-2 border-[#0f172a]/20 dark:border-amber-500/40 space-y-2.5">
+          {/* Scope Notice */}
+          <div
+            data-testid="db-backup-scope-notice"
+            className="text-xs font-bold text-[#0f172a] dark:text-[#fef3c7]"
+          >
+            ⚠️ Chỉ sao lưu tệp cơ sở dữ liệu SQLite (<code>{backupDbFileName}</code>) — tách biệt hoàn toàn với ảnh, bài nộp SPCK và các tệp cấu hình JSON.
+          </div>
+
+          {/* Primary Actions Row */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="db-backup-create-btn"
+              onClick={handleCreateDbBackup}
+              disabled={backupBusyAction !== null || backupLoading || (backupLoadedOnce && !backupDbExists)}
+              title="Tạo bản sao lưu nóng SQLite (hỗ trợ WAL), kiểm tra toàn vẹn & lưu SHA-256"
+              className="neo-btn-emerald px-3.5 py-2 rounded-xl text-xs font-black disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 cursor-pointer mindx-dark-keep"
+            >
+              {backupBusyAction === "CREATE" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : null}
+              <span>
+                {backupBusyAction === "CREATE" ? "Đang sao lưu..." : "💾 Sao lưu ngay"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="db-backup-drill-btn"
+              onClick={handleRunRestoreDrill}
+              disabled={
+                backupBusyAction !== null ||
+                backupLoading ||
+                backupsList.filter((b) => b.valid).length === 0
+              }
+              title="Diễn tập kiểm tra khôi phục trên bản sao tạm trong thư mục hệ thống — không đụng vào dữ liệu chính"
+              className="neo-btn-blue px-3.5 py-2 rounded-xl text-xs font-black disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 cursor-pointer mindx-dark-keep"
+            >
+              {backupBusyAction === "RESTORE_DRILL" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : null}
+              <span>
+                {backupBusyAction === "RESTORE_DRILL"
+                  ? "Đang kiểm tra..."
+                  : "🧪 Kiểm tra khôi phục"}
+              </span>
+            </button>
+
+            {backupsList.filter((b) => b.valid).length > 1 && (
+              <select
+                aria-label="Chọn bản sao lưu để kiểm tra khôi phục"
+                data-testid="db-backup-select"
+                value={selectedDrillFile}
+                onChange={(e) => setSelectedDrillFile(e.target.value)}
+                disabled={backupBusyAction !== null}
+                className="neo-select px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-500"
+              >
+                {backupsList
+                  .filter((b) => b.valid)
+                  .map((item) => (
+                    <option key={item.fileName} value={item.fileName}>
+                      {item.fileName}
+                    </option>
+                  ))}
+              </select>
+            )}
+
+            {backupLoadedOnce && (
+              <span className="text-xs font-bold text-slate-800 dark:text-slate-200 ml-auto">
+                {backupDbExists
+                  ? `DB chính: ${formatBackupBytes(backupDbSizeBytes)}`
+                  : "Chưa khởi tạo tệp DB"}
+              </span>
+            )}
+          </div>
+
+          {/* Action Feedback */}
+          {backupFeedback && (
+            <div
+              data-testid="db-backup-feedback"
+              role={backupFeedback.type === "error" ? "alert" : "status"}
+              className={`px-3 py-2 rounded-lg border-2 text-xs font-extrabold ${
+                backupFeedback.type === "success"
+                  ? "bg-emerald-100 text-emerald-950 border-emerald-800 dark:bg-emerald-950 dark:text-emerald-100 dark:border-emerald-500"
+                  : "bg-rose-100 text-rose-950 border-rose-800 dark:bg-rose-950 dark:text-rose-100 dark:border-rose-500"
+              }`}
+            >
+              {backupFeedback.text}
+            </div>
+          )}
+
+          {/* Outbound Dispatch Guard Status (only alert on hard lock / corruption / lag) */}
+          {backupGuard &&
+            (backupGuard.status === "LOCKED" ||
+              backupGuard.status === "CORRUPT" ||
+              backupGuard.status === "WATERMARK_LAG") && (
+              <div
+                data-testid="db-backup-guard-alert"
+                role="alert"
+                className="px-3 py-2 rounded-lg border-2 text-xs font-extrabold bg-rose-100 text-rose-950 border-rose-800 dark:bg-rose-950 dark:text-rose-100 dark:border-rose-500"
+              >
+                🔒 Chốt chống gửi trùng đang khóa Email &amp; Form: {backupGuard.reason}
+              </div>
+            )}
+
+          {/* Recent Backups Compact List */}
+          {backupLoading && !backupLoadedOnce ? (
+            <div className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Đang đọc danh sách sao lưu...</span>
+            </div>
+          ) : backupsList.length > 0 ? (
+            <ul
+              data-testid="db-backup-list"
+              className="divide-y divide-[#0f172a]/15 dark:divide-slate-700 text-xs"
+            >
+              {backupsList.slice(0, 7).map((item) => (
+                <li
+                  key={item.fileName}
+                  className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[#0f172a] dark:text-slate-100"
+                >
+                  <span className="font-mono font-bold break-all">{item.fileName}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {formatBackupBytes(item.sizeBytes)}
+                      {item.metadata
+                        ? ` · ${item.metadata.tableCount} bảng / ${item.metadata.totalRows} dòng · #${item.metadata.sha256.slice(0, 8)}`
+                        : ""}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-black border ${
+                        item.valid
+                          ? "bg-emerald-100 text-emerald-950 border-emerald-800 dark:bg-emerald-950 dark:text-emerald-100 dark:border-emerald-500"
+                          : "bg-rose-100 text-rose-950 border-rose-800 dark:bg-rose-950 dark:text-rose-100 dark:border-rose-500"
+                      }`}
+                    >
+                      {item.valid ? "✓ Hợp lệ" : `⚠ ${item.metaStatus}`}
+                    </span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : backupLoadedOnce ? (
+            <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+              Chưa có bản sao lưu nào trong thư mục <code>backups/</code>.
+            </div>
+          ) : null}
+        </div>
+      </details>
 
       {loading ? (
         <div className="p-12 rounded-2xl mindx-card flex items-center justify-center space-x-3 text-slate-400">

@@ -267,7 +267,31 @@ function stripMediaFieldsForMinimal(works: MockWork[]): any[] {
 function buildEmptyTeachingDeps() {
   return {
     httpClient: {
-      getHtmlPage: async () => "<table><thead><tr><th>STT</th></tr></thead><tbody></tbody></table>",
+      getHtmlPage: async (rel: string) => {
+        if (String(rel || "").includes("check_nhanxet.php")) {
+          const {
+            getVietnamIsoWeek,
+            getIsoWeekDateRange,
+            getPreviousIsoWeek,
+          } = await import("../src/lib/admin-center/admin-teaching-scraper");
+          const fmtDmy = (iso: string) => {
+            const [y, m, d] = iso.split("-");
+            return `${d}/${m}/${y}`;
+          };
+          const curWk = getVietnamIsoWeek();
+          const prevWk = getPreviousIsoWeek(curWk.week, curWk.year)!;
+          const isExplicitWeek = /[?&]week=/.test(String(rel || ""));
+          const target = isExplicitWeek ? prevWk : curWk;
+          const range = getIsoWeekDateRange(target.year, target.week)!;
+          return `
+            <header class="cs-topbar"><div class="cs-brand-sub">Tuần ${target.week} (${fmtDmy(range.mondayIso)} - ${fmtDmy(range.sundayIso)})</div></header>
+            <input id="week-input" value="${target.week}"><input id="year-input" value="${target.year}">
+            <script>const selectedWeek = ${target.week}; const selectedYear = ${target.year};</script>
+            <table><thead><tr><th>STT</th><th>Mã lớp</th><th>Buổi</th><th>Ngày học</th><th>Giảng viên chính</th><th>Trợ giảng</th><th>Khối</th><th>Deadline Zalo</th><th>NX Zalo</th><th>Deadline LMS</th><th>NX LMS</th><th>Mô tả vấn đề</th><th>Ghi chú</th><th>Tình trạng đánh giá</th></tr></thead><tbody></tbody></table>
+          `;
+        }
+        return "<table><thead><tr><th>STT</th></tr></thead><tbody></tbody></table>";
+      },
     },
     reportCardTransport: {
       getStudents: async () => [],

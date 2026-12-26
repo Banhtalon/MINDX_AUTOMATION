@@ -1,6 +1,12 @@
 import type {
+  AdminBtvnSyncSeverity,
   AdminClassRowDto,
+  AdminDeltaInstructorItem,
+  AdminDeltaReportDto,
   AdminEarlyWarningItem,
+  AdminInstructorSummaryDto,
+  AdminReportIssueChannel,
+  AdminTeachingChannelState,
 } from "@/lib/admin-center/admin-types";
 
 export type AdminTabKey = "weekly" | "btvn" | "spck" | "gt9" | "instructors";
@@ -15,15 +21,90 @@ export interface AdminFilterState {
   searchQuery: string;
 }
 
+export function resolveAdminBcnbVerified(cls: AdminClassRowDto): boolean {
+  if (cls.weeklyOps?.bcnbWeekVerified !== undefined) {
+    return Boolean(cls.weeklyOps.bcnbWeekVerified);
+  }
+  if (cls.bcnbWeekVerified !== undefined) {
+    return Boolean(cls.bcnbWeekVerified);
+  }
+  return true;
+}
+
+export function resolveAdminChannelState(
+  explicitState: AdminTeachingChannelState | undefined,
+  legacyLateOrMissing: boolean,
+  bcnbVerified: boolean
+): AdminTeachingChannelState {
+  if (!bcnbVerified) return "UNVERIFIED";
+  if (
+    explicitState === "DONE" ||
+    explicitState === "IN_WINDOW" ||
+    explicitState === "OVERDUE" ||
+    explicitState === "UNVERIFIED"
+  ) {
+    return explicitState;
+  }
+  return legacyLateOrMissing ? "OVERDUE" : "DONE";
+}
+
+export function isAdminChannelOverdue(
+  explicitState: AdminTeachingChannelState | undefined,
+  legacyLateOrMissing: boolean,
+  bcnbVerified: boolean
+): boolean {
+  return (
+    resolveAdminChannelState(explicitState, legacyLateOrMissing, bcnbVerified) ===
+    "OVERDUE"
+  );
+}
+
+export function resolveAdminBtvnSyncSeverity(
+  cls: AdminClassRowDto
+): AdminBtvnSyncSeverity {
+  if (cls.blockType !== "CODING" || !cls.btvnSummary?.applicable) {
+    return "NONE";
+  }
+  const explicit = cls.btvnSummary.syncSeverity;
+  if (
+    explicit === "NONE" ||
+    explicit === "EARLY_MONITOR" ||
+    explicit === "OUT_OF_SYNC" ||
+    explicit === "INSUFFICIENT_DATA"
+  ) {
+    return explicit;
+  }
+  if (
+    cls.btvnSummary.hasInsufficientData ||
+    Number(cls.btvnSummary.unmatchedStudents || 0) > 0
+  ) {
+    return cls.btvnSummary.isOutOfSyncWithTeaching
+      ? "OUT_OF_SYNC"
+      : "INSUFFICIENT_DATA";
+  }
+  return cls.btvnSummary.isOutOfSyncWithTeaching ? "OUT_OF_SYNC" : "NONE";
+}
+
 export function hasWeeklyOpsIssue(cls: AdminClassRowDto): boolean {
   const w = cls.weeklyOps;
+  const bcnbVerified = resolveAdminBcnbVerified(cls);
+  const zaloOverdue = isAdminChannelOverdue(
+    w.zaloChannelState,
+    w.isZaloLateOrMissing,
+    bcnbVerified
+  );
+  const lmsOverdue = isAdminChannelOverdue(
+    w.lmsChannelState,
+    w.isLmsLateOrMissing,
+    bcnbVerified
+  );
   return (
     w.attendanceStatus === "NOT_MARKED" ||
     w.attendanceStatus === "PARTIAL" ||
     (w.evaluatedSessionNumber > 0 && !w.hasSummaryAndHomework) ||
     w.missingCommentStudentNames.length > 0 ||
-    w.isZaloLateOrMissing ||
-    w.isLmsLateOrMissing ||
+    zaloOverdue ||
+    lmsOverdue ||
     Boolean(
       w.checkpointAlert &&
         !w.checkpointAlert.isMakeupPendingOnly &&
@@ -34,10 +115,15 @@ export function hasWeeklyOpsIssue(cls: AdminClassRowDto): boolean {
 
 export function hasCodingBtvnIssue(cls: AdminClassRowDto): boolean {
   if (cls.blockType !== "CODING" || !cls.btvnSummary.applicable) return false;
+  const severity = resolveAdminBtvnSyncSeverity(cls);
+  const hasUrgentSyncIssue =
+    severity === "OUT_OF_SYNC" ||
+    severity === "INSUFFICIENT_DATA" ||
+    (severity !== "EARLY_MONITOR" && cls.btvnSummary.isOutOfSyncWithTeaching);
   return (
     cls.btvnSummary.ungradedCellsCount > 0 ||
     cls.btvnSummary.lowSubmissionWarning ||
-    cls.btvnSummary.isOutOfSyncWithTeaching ||
+    hasUrgentSyncIssue ||
     cls.btvnSyncStatus === "FAILED"
   );
 }
@@ -76,21 +162,112 @@ export function hasAnyClassIssue(
   );
 }
 
+function normalizeDisplayNameKeepTones(raw?: string | null): string {
+  return String(raw || "")
+    .normalize("NFC")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+export function formatAdminShortTimestamp(iso?: string | null): string {
+  const clean = String(iso || "").trim();
+  if (!clean) return "";
+  return clean.slice(0, 16).replace("T", " ");
+}
+
+export function sumAdminDeltaChannels(
+  deltaReport: AdminDeltaReportDto | null | undefined,
+  channels: readonly AdminReportIssueChannel[]
+): number | null {
+  if (!deltaReport || !deltaReport.comparable) return null;
+  let total = 0;
+  for (const ch of channels) {
+    total += Number(deltaReport.byChannelDelta?.[ch] ?? 0);
+  }
+  return total;
+}
+
+export function findAdminInstructorDelta(
+  deltaReport: AdminDeltaReportDto | null | undefined,
+  inst: AdminInstructorSummaryDto
+): AdminDeltaInstructorItem | null {
+  if (
+    !deltaReport ||
+    !deltaReport.comparable ||
+    !Array.isArray(deltaReport.byInstructor) ||
+    deltaReport.byInstructor.length === 0
+  ) {
+    return null;
+  }
+
+  const targetKey = String(inst.teacherKey || "").trim();
+  if (targetKey) {
+    const byKey = deltaReport.byInstructor.find(
+      (item) => String(item.teacherKey || "").trim() === targetKey
+    );
+    if (byKey) return byKey;
+  }
+
+  const targetId = String(inst.lmsTeacherId || "").trim();
+  if (targetId) {
+    const byId = deltaReport.byInstructor.find(
+      (item) => String(item.lmsTeacherId || "").trim() === targetId
+    );
+    if (byId) return byId;
+  }
+
+  const targetNameTones = normalizeDisplayNameKeepTones(
+    inst.exactNameTones || inst.instructorName
+  );
+  if (targetNameTones) {
+    const byName = deltaReport.byInstructor.find(
+      (item) =>
+        normalizeDisplayNameKeepTones(item.instructorName) === targetNameTones
+    );
+    if (byName) return byName;
+  }
+
+  return null;
+}
+
+export function getTeacherConfirmBusyKey(
+  exactNameTones: string,
+  lmsTeacherId: string
+): string {
+  return `${normalizeDisplayNameKeepTones(exactNameTones)}::${String(
+    lmsTeacherId || ""
+  ).trim()}`;
+}
+
+export function formatSafeMaskedEmail(rawMasked?: string | null): string {
+  const clean = String(rawMasked || "").trim();
+  if (!clean || !clean.includes("@")) return "";
+  if (clean.includes("*")) return clean;
+  const atIdx = clean.indexOf("@");
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (!local || !domain) return "";
+  if (local.length <= 1) return `*@${domain}`;
+  if (local.length === 2) return `${local[0]}*@${domain}`;
+  return `${local.slice(0, 2)}***@${domain}`;
+}
+
 export function filterAdminClasses(
   classes: AdminClassRowDto[],
   filters: AdminFilterState,
   activeTab?: AdminTabKey
 ): AdminClassRowDto[] {
   const q = filters.searchQuery.trim().toLowerCase();
-  const instFilter = filters.instructorFilter.trim().toLowerCase();
+  const instFilter = normalizeDisplayNameKeepTones(filters.instructorFilter);
 
   return classes.filter((cls) => {
     if (filters.blockFilter !== "ALL" && cls.blockType !== filters.blockFilter) {
       return false;
     }
     if (instFilter) {
-      const mainLower = (cls.mainTeacher || "").trim().toLowerCase();
-      const taLower = (cls.assistantTeacher || "").trim().toLowerCase();
+      const mainLower = normalizeDisplayNameKeepTones(cls.mainTeacher);
+      const taLower = normalizeDisplayNameKeepTones(cls.assistantTeacher);
       if (mainLower !== instFilter && taLower !== instFilter) {
         return false;
       }
