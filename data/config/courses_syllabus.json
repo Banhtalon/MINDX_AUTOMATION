@@ -3,6 +3,10 @@
     "courseCode": "PTA",
     "courseName": "PTA - [App Producer] Level Advanced (Python OOP, PyQt6, Qt Designer & Uizard AI)",
     "description": "Khóa học App Producer - Level Advanced (14 buổi - 28 giờ): Ôn tập cú pháp Python, lập trình hướng đối tượng (Lớp, Đối tượng, Phương thức, __init__(), Kế thừa), thiết kế và lập trình ứng dụng giao diện người dùng với PyQt6 & Qt Designer, xử lý sự kiện & hộp thoại thông báo, kết hợp công cụ AI Uizard tạo giao diện từ mô tả.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/176xv8AqZVlbyYdL77kpLnb_tqu4hO0l0/view?usp=drive_link",
     "sessions": [
       {
@@ -150,16 +154,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức Python OOP, PyQt6 & Qt Designer đã học trong khóa PTA và hoàn thiện sản phẩm sau buổi thuyết trình."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "PTB",
     "courseName": "PTB - [App Producer] Level Basic (Python & VS Code)",
     "description": "Khóa học App Producer - Level Basic (14 buổi - 28 giờ): Làm quen ngôn ngữ lập trình Python trên VS Code (kèm Intellisense AI), biến và kiểu dữ liệu, toán tử, câu điều kiện rẽ nhánh if-elif-else, thuật toán & sơ đồ khối, vòng lặp hữu hạn for/range(), vòng lặp vô hạn while, danh sách (List), xâu ký tự (String), hàm (Function) và kiểm tra Hackathon cuối khóa.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1M3-AQx-mI6oH5Un4SejRNT2-Ig2H4QUK/view?usp=drive_link",
     "sessions": [
       {
@@ -309,16 +313,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức nền tảng Python đã học trong khóa App Producer Basic (PTB) và hoàn thiện các bài toán trong kỳ thi Hackathon."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "JSB",
     "courseName": "JSB - [Web Developer] Level Basic (HTML, CSS, Bootstrap, MS Copilot & VS Code)",
     "description": "Khóa học Web Developer - Level Basic (14 buổi - 28 giờ): Tìm hiểu tiêu chuẩn web W3C, URL, HTTPS, lập trình HTML5, CSS Selectors, Box Model, Positioning, Flexbox, Media Queries Responsive, thư viện Bootstrap & Web Design (Color Theory, Typography), biểu mẫu HTML Form, kết hợp AI (MS Copilot) và xây dựng dự án website cuối khóa trên Visual Studio Code.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1-ax539cpJ9FFD1Cb0PqmXA9bW9b_57k0/view?usp=drive_link",
     "sessions": [
       {
@@ -469,16 +473,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức HTML, CSS, Responsive, Bootstrap & Web Design đã học trong khóa JSB sau buổi thuyết trình cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "SB",
     "courseName": "SB - [Scratch Creator] Level Basic (Scratch & Craiyon)",
     "description": "Khóa học Scratch Basic (14 buổi - 28 giờ): Làm quen giao diện Scratch, khởi tạo nhân vật, di chuyển, điều hướng, trang phục, cảm biến, tạo bản sao (Clone), biến số, phát tin - nhận tin, xử lý âm thanh - hình ảnh kết hợp công cụ AI Craiyon và thuyết trình Canva.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1KEht4y-cw2ynXnf6tJCXKxDu_8GqWBbJ/view?usp=drive_link",
     "sessions": [
       {
@@ -638,16 +642,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Scratch Basic (SB) và lưu giữ file dự án (.sb3) cùng slide thuyết trình vào hồ sơ cá nhân."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "GB",
     "courseName": "GB - [Game Creator] Level Basic (GameMaker Studio 2)",
     "description": "Khóa học Game Creator Basic (14 buổi - 28 giờ): Làm quen phần mềm GameMaker Studio 2 (GMS2), xây dựng logic game với Alarm, Random(), Object Spawner, Path, điều kiện If Else, sự kiện Step, Room, Timeline, hệ tọa độ cực (game Cá lớn ăn cá bé & Ace Pilot) và ứng dụng AI tạo hình ảnh.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1w8e19k2eh8e_ARZKEC3sRfhKDpcNS68l/view?usp=drive_link",
     "sessions": [
       {
@@ -794,57 +798,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Game Creator Basic (GB) và lưu giữ sản phẩm game cùng slide thuyết trình vào hồ sơ cá nhân."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
-    ]
-  },
-  {
-    "courseCode": "ROB",
-    "courseName": "Robotics & IoT - Lập trình Phần cứng Thông minh",
-    "description": "Lập trình vi điều khiển, cảm biến và mạch điện tử thông minh.",
-    "sessions": [
-      {
-        "sessionNumber": 1,
-        "topic": "Làm quen với Mạch vi điều khiển & Đèn LED",
-        "keyKnowledge": [
-          "Cấu trúc chân GPIO",
-          "Lệnh digitalWrite, pinMode",
-          "Hàm delay"
-        ],
-        "homeworkBrief": "Lập trình hiệu ứng đèn giao thông và đèn nhấp nháy theo nhịp."
-      },
-      {
-        "sessionNumber": 2,
-        "topic": "Cảm biến Khoảng cách Siêu âm & Còi Buzzer",
-        "keyKnowledge": [
-          "Nguyên lý cảm biến siêu âm (Trigger / Echo)",
-          "Đo khoảng cách vật cản",
-          "Phát âm thanh cảnh báo"
-        ],
-        "homeworkBrief": "Xây dựng hệ thống Cảnh báo lùi xe thông minh."
-      },
-      {
-        "sessionNumber": 3,
-        "topic": "Động cơ Servo & Xe tự hành tránh vật cản",
-        "keyKnowledge": [
-          "Điều khiển góc quay Servo",
-          "Động cơ DC và mạch cầu H L298N",
-          "Thuật toán tránh vật cản"
-        ],
-        "homeworkBrief": "Lập trình robot xe tự hành vượt mê cung."
-      }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "CSB",
     "courseName": "CSB - [Computer Scientist] Level Basic (Python OOP, Cấu trúc dữ liệu & Giải thuật)",
     "description": "Khóa học Computer Scientist - Level Basic (14 buổi - 28 giờ): Ôn tập cú pháp Python, List, Hàm & Đọc/ghi file, nắm vững 4 tính chất Lập trình hướng đối tượng (Trừu tượng, Đóng gói, Kế thừa, Đa hình), đánh giá độ phức tạp thuật toán, các thuật toán Tìm kiếm (Linear Search, Binary Search), Sắp xếp (Insertion Sort, Bubble Sort) và cài đặt Cấu trúc dữ liệu (Set, Map/Dictionary, Stack, Queue) giải quyết bài toán thực tế.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1SUzv6ukUqGh8v7bP5AOm1OeGf2gbX6uS/view?usp=drive_link",
     "sessions": [
       {
@@ -988,16 +951,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức Lập trình hướng đối tượng (OOP), Cấu trúc dữ liệu và Giải thuật đã học trong khóa CSB."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "CSA",
     "courseName": "CSA - [Computer Scientist] Level Advanced (Python, Numpy, Pandas, Scikit-Learn, Matplotlib & Streamlit)",
     "description": "Khóa học Computer Scientist - Level Advanced (14 buổi - 28 giờ): Tư duy dữ liệu & Vòng đời phân tích dữ liệu (Data Analysis Life Cycle), thu thập và xử lý dữ liệu với Pandas & Jupyter Notebook, huấn luyện mô hình dự đoán tuyến tính đơn biến & đa biến (Linear Regression / Multivariable Linear Regression với Scikit-Learn), trực quan hóa và kể câu chuyện dữ liệu (Data Story) với Matplotlib/Seaborn và xây dựng ứng dụng Dashboard dự án cuối khóa với Streamlit.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1aU1FhR7rSD9qM7Ix8DF5Et5VvtQumcjk/view?usp=drive_link",
     "sessions": [
       {
@@ -1147,16 +1110,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức Phân tích dữ liệu (Pandas), Trực quan hóa (Matplotlib/Seaborn), Mô hình dự đoán tuyến tính (Scikit-Learn) & Streamlit trong khóa CSA."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "CSI",
     "courseName": "CSI - [Computer Scientist] Level Intensive (AI, Keras, CNN, OpenCV, LLM & Streamlit)",
     "description": "Khóa học Computer Scientist - Level Intensive (14 buổi - 28 giờ): Tìm hiểu thế giới AI & trách nhiệm đạo đức AI, huấn luyện mạng Neuron với Keras & mạng Neuron tích chập (CNN) trên tập MNIST, nhận diện vật thể (Object Detection: YOLO, SSD, R-CNN) với OpenCV, xây dựng ứng dụng Chatbot (Rule-based, Pattern-matching NLP, Mô hình ngôn ngữ lớn LLM / OpenAI GPT / Gemini API & Prompt Engineering) và triển khai dự án ứng dụng AI cuối khóa với Streamlit.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1P68L4Zo6o6NziuMb9RcilooExNgrnhsY/view?usp=drive_link",
     "sessions": [
       {
@@ -1300,16 +1263,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức Mạng Neuron (Keras/CNN), Thị giác máy tính (OpenCV/Object Detection), NLP, LLM/Prompt Engineering & Streamlit trong khóa CSI."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "PTI",
     "courseName": "PTI - [App Producer] Level Intensive (Python OOP, JSON, PyQt6, Uizard AI & Speech API)",
     "description": "Khóa học App Producer - Level Intensive (14 buổi - 28 giờ): Xây dựng ứng dụng quản lý thực tế từ khâu lên ý tưởng cùng AI (ChatGPT, Gemini), quản lý danh sách đối tượng OOP, đọc/ghi dữ liệu định dạng JSON (AI JSON Data), thiết kế giao diện ứng dụng quản lý với PyQt6 & Uizard AI, xử lý sự kiện tương tác dữ liệu, tích hợp tính năng AI API (Text-to-Speech / Google Speech Recognition) và triển khai phần mềm lên môi trường thực tế.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1sr-RI2MjHgEyW2CG6ciaQDmLJf1Ta4nF/view?usp=drive_link",
     "sessions": [
       {
@@ -1467,16 +1430,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức quản lý danh sách đối tượng OOP, dữ liệu JSON, giao diện PyQt6 & tích hợp AI API trong khóa PTI."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "JSA",
     "courseName": "JSA - [Web Developer] Level Advanced (JavaScript, API, AI, LocalStorage & GitHub)",
     "description": "Khóa học Web Developer - Level Advanced (14 buổi - 28 giờ): Thiết kế giao diện với CSS Grid (Mondrian-Style Painting), lập trình ngôn ngữ JavaScript (Biến, Kiểu dữ liệu, Toán tử, Câu điều kiện, Vòng lặp, Danh sách & Đối tượng CRUD, Hàm & DOM), lưu trữ phiên bản code với Git/GitHub & LocalStorage, tích hợp API và xây dựng dự án thực tế MindX Cinema.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1Hk6tYnpqeu4NtXJ2gMt3_RJKH4SatGdc/view?usp=drive_link",
     "sessions": [
       {
@@ -1620,16 +1583,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức CSS Grid, JavaScript, DOM, LocalStorage, API & Git/GitHub đã học trong khóa JSA sau buổi thuyết trình."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "JSI",
     "courseName": "JSI - [Web Developer] Level Intensive (ES6, Firebase Authentication, Firestore & AI)",
     "description": "Khóa học Web Developer - Level Intensive (14 buổi - 28 giờ): Ôn tập HTML/CSS/JS & API (Pokemon Wiki), JavaScript ES6 chuyên sâu (map, filter, find), thiết lập Firebase, xác thực người dùng Firebase Authentication & cơ sở dữ liệu trực tuyến Firebase Firestore (dự án Coffee Management), quản lý dự án theo mô hình Waterfall kết hợp bộ công cụ AI (Microsoft Copilot, Color Hunt, Canva AI, AI Chatbot, AI Slide Generator) và triển khai sản phẩm thực tế.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1WzibLByh1kH-iey-COOJS5t_e6N_dgmr/view?usp=drive_link",
     "sessions": [
       {
@@ -1781,16 +1744,16 @@
         ],
         "homeworkBrief": "Tổng kết toàn bộ kiến thức ES6, Firebase Authentication, Firestore, Google Analytics, AI Chatbot & quản lý dự án Waterfall trong khóa JSI."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "SA",
     "courseName": "SA - [Scratch Creator] Level Advanced (Scratch & Teachable Machine AI)",
     "description": "Khóa học Scratch Advanced (14 buổi - 28 giờ): Ứng dụng AI trong cuộc sống, lập trình game nâng cao với điều khiển WASD đi xéo, hiệu ứng Hover, danh sách (List) & bảng xếp hạng, huấn luyện mô hình AI với Teachable Machine (Dataset webcam) tích hợp vào Scratch.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1cg4ATUu-5fiTA6Re3FMi807dcFb-uajy/view?usp=drive_link",
     "sessions": [
       {
@@ -1941,16 +1904,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Scratch Advanced (SA) và lưu giữ sản phẩm cuối khóa cùng slide thuyết trình vào hồ sơ cá nhân."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "SI",
     "courseName": "SI - [Scratch Creator] Level Intensive (Micro:bit, MakeCode & AI)",
     "description": "Khóa học Scratch Intensive (14 buổi - 28 giờ): Kết hợp Scratch, Scratch Link, Micro:bit V2, Microsoft MakeCode, mạch mở rộng MakerEdu/IOBIT, Servo, LED giao thông/RGB LED, cảm biến siêu âm và Teachable Machine AI để chế tạo sản phẩm STEM thông minh.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/12p8sHSFUmlrbyEkyTFKBOAw4V_ZSYmpc/view?usp=drive_link",
     "sessions": [
       {
@@ -2139,16 +2102,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Scratch Intensive (SI) và lưu giữ mã nguồn, hình ảnh/video sản phẩm STEM Micro:bit cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "GA",
     "courseName": "GA - [Game Creator] Level Advanced (GameMaker Studio 2 & GML)",
     "description": "Khóa học Game Creator Advanced (14 buổi - 28 giờ): Làm chủ ngôn ngữ lập trình GML trong GameMaker Studio 2 qua các dự án MindX Run, Mario Run và Dangerous Maze (biến môi trường, sự kiện Step/Draw, trọng lực, vùng va chạm, Tileset, Camera & Viewport, mảng, Font chữ, âm thanh) kết hợp AI tạo cốt truyện game.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1vMB1MimP6w8ks6vvQLKYmMNXrCmgLGC7/view?usp=drive_link",
     "sessions": [
       {
@@ -2300,16 +2263,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Game Creator Advanced (GA) và lưu giữ sản phẩm game cùng slide thuyết trình vào hồ sơ cá nhân."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "GI",
     "courseName": "GI - [Game Creator] Level Intensive (GML, FSM & GX.games)",
     "description": "Khóa học Game Creator Intensive (14 buổi - 28 giờ): Làm chủ hàm (Function), vòng lặp While xử lý va chạm tinh gọn, cấu trúc switch - case - break, máy trạng thái hữu hạn (FSM), tính kế thừa trong FSM, thuật toán kẻ thù, Camera thông minh và xuất bản game lên nền tảng GX.games.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
     "studyMaterialsUrl": "https://drive.google.com/file/d/1eWlRg7K57bMwAAdKzYy4LBseoSxu9XJP/view?usp=drive_link",
     "sessions": [
       {
@@ -2465,16 +2428,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Game Creator Intensive (GI) và lưu giữ đường link GX.games cùng mã nguồn dự án vào hồ sơ cá nhân."
       }
-    ],
-    "checkpointSessions": [
-      5,
-      9
     ]
   },
   {
     "courseCode": "PREB",
     "courseName": "PreB - Basic Level: Hành trình Sao Hỏa (VEX GO)",
     "description": "Học viên làm quen với các thành phần chính của bộ Kit VEX GO; lắp ráp các mô hình đơn giản sử dụng 1 động cơ kết hợp với não, pin, cảm biến mắt, cảm biến LED bumper, nam châm điện; lập trình mô hình Robot thực hiện nhiệm vụ đơn giản với thẻ lệnh chuyển động, thẻ lệnh wait, wait until.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -2631,16 +2594,16 @@
         "homeworkBrief": "Tổng kết hành trình khám phá Sao Hỏa cùng VEX GO và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa.",
         "studyMaterialsUrl": "https://drive.google.com/file/d/1v3qTkB-xJnSBqTEY0NdENKznhvVTy2VN/view?usp=drive_link"
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "PREA",
     "courseName": "PreA - Advanced Level: Khu Vườn Bách Thú (VEX GO)",
     "description": "Học viên lắp ráp các mô hình sử dụng 2 động cơ kết hợp với não, pin, cảm biến mắt, cảm biến LED bumper, nam châm điện; tìm hiểu Robot phỏng sinh học; lập trình mô hình Robot với thẻ lệnh wait, wait until, thẻ lệnh điều kiện if..then, if..else và vòng lặp.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -2797,16 +2760,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Khu Vườn Bách Thú (PreA) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "PREI",
     "courseName": "PreI - Intensive Level: Cuộc Trở Lại Sao Hỏa (VEX GO)",
     "description": "Học viên lắp ráp các mô hình phức tạp sử dụng 2 động cơ kết hợp với não, pin, cảm biến mắt, cảm biến LED bumper, nam châm điện; lập trình Robot tự động thực thi nhiệm vụ với câu lệnh điều kiện if..else, vòng lặp loop và nhóm thẻ lệnh sự kiện.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -2955,16 +2918,16 @@
         "homeworkBrief": "Tổng kết khóa học Cuộc Trở Lại Sao Hỏa (PreI) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa.",
         "studyMaterialsUrl": "https://drive.google.com/file/d/1PE6ADdFMIwT1PWchRE8l38AoPa9hlMDS/view?usp=drive_link"
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "ARMB",
     "courseName": "ARMB - Cấp Độ Cơ Bản: Hành Trình Thám Hiểm Trái Đất (Robotics Arm Basic)",
     "description": "Tìm hiểu đặc tính kỹ thuật, đặc tính Vật lý trong thiết kế Robot; lắp ráp và lập trình mô hình Robot VEX GO từ 1 đến 3 động cơ kết hợp LED Bumper, cảm biến mắt, nam châm điện.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -3125,16 +3088,16 @@
         "homeworkBrief": "Tổng kết khóa học Hành Trình Thám Hiểm Trái Đất (ARMB) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa.",
         "studyMaterialsUrl": "https://drive.google.com/file/d/1PO_rpYDPOljiMq4wpU-VEOFLOfL0lJvn/view?usp=drive_link"
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "ARMA",
     "courseName": "ARMA - Cấp Độ Nâng Cao: Nhiệm Vụ Bất Khả Thi (Robotics Arm Advance)",
     "description": "Lắp ráp và lập trình hệ thống cánh tay Robot và Robot giải cứu 2-3 động cơ kết hợp nam châm điện, cảm biến mắt, LED Bumper; sử dụng biến số, toán tử logic, repeat..until, if..elif..else và điều kiện lồng nhau.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -3286,16 +3249,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Nhiệm Vụ Bất Khả Thi (ARMA) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "ARMI",
     "courseName": "ARMI - Cấp Độ Chuyên Sâu: Thành Phố Hiện Đại (Robotics Arm Intensive)",
     "description": "Lắp ráp và lập trình các mô hình Robot thông minh phục vụ Thành phố hiện đại (2-3 động cơ kết hợp LED Bumper, cảm biến mắt, nam châm điện, ròng rọc) với câu lệnh điều kiện if..else, điều kiện lồng nhau và vòng lặp.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -3451,16 +3414,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Thành Phố Hiện Đại (ARMI) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "SEMIB",
     "courseName": "SEMIB - Cấp Độ Cơ Bản: Nền Tảng Robot (Semi Robotics Basic - VEX IQ)",
     "description": "Khám phá các khái niệm cơ bản về Robot và tự động hóa; lắp ráp mô hình Robot sử dụng VEX IQ Robotics Kit; hiểu cấu trúc, chức năng của các linh kiện và cảm biến (cảm biến chạm, cảm biến điện dung, cảm biến khoảng cách, cảm biến màu sắc/quang học); lập trình Robot trên VEXcode IQ thực hiện các thao tác di chuyển, xoay và tương tác tự động.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -3612,16 +3575,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Nền Tảng Robot (SEMIB) và lưu giữ hình ảnh/video sản phẩm Robot VEX IQ cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "SEMIA",
     "courseName": "SEMIA - Cấp Độ Nâng Cao: Tương Tác Hệ Thống (Semi Robotics Advanced - VEX IQ)",
     "description": "Tìm hiểu cách kết nối và tương tác với thiết bị điều khiển (VEX IQ Controller); lắp ráp mô hình Robot trang bị cảm biến và cơ cấu cánh tay; lập trình Robot phản ứng với tín hiệu từ cảm biến và thiết bị điều khiển (nút bấm, cần điều khiển Joystick) kết hợp biến số, toán tử để di chuyển, nâng - hạ và thu gom đồ vật.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -3773,16 +3736,16 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Tương Tác Hệ Thống (SEMIA) và lưu giữ hình ảnh/video sản phẩm Robot VEX IQ cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   },
   {
     "courseCode": "SEMII",
     "courseName": "SEMII - Cấp Độ Chuyên Sâu: Thách Thức Sáng Tạo (Semi Robotics Intensive - VEX IQ)",
     "description": "Làm chủ cảm biến con quay hồi chuyển (Gyro Sensor), hệ thống treo, cơ cấu nâng - hạ và cánh tay Robot công nghiệp đa động cơ trên nền tảng VEX IQ; lập trình truyền nhận thông điệp (When I receive), xử lý chuỗi tác vụ phức tạp kết hợp cảm biến và bộ điều khiển.",
+    "checkpointSessions": [
+      4,
+      8
+    ],
     "sessions": [
       {
         "sessionNumber": 1,
@@ -3937,10 +3900,6 @@
         ],
         "homeworkBrief": "Tổng kết khóa học Thách Thức Sáng Tạo (SEMII) và lưu giữ hình ảnh/video sản phẩm Robot VEX IQ cuối khóa."
       }
-    ],
-    "checkpointSessions": [
-      4,
-      8
     ]
   }
 ]

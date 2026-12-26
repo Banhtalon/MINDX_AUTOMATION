@@ -300,5 +300,108 @@
         "expectedSnippetOrConcept": "Sử dụng hàm game_restart() hoặc game_end() trong sự kiện Collision giữa Player và Enemy."
       }
     ]
+  },
+  {
+    "rubricId": "GI_HW_02",
+    "courseCode": "GI",
+    "sessionNumber": 2,
+    "lessonKind": "HOMEWORK",
+    "assignmentTitle": "Bài tập về nhà Buổi 2 (BTVN 2)",
+    "assignmentPrompt": "Tải tài nguyên về máy và lập trình theo yêu cầu sau:\n- Nhân vật di chuyển chịu trọng lực (2 đ)\n- Xử lý va chạm chuẩn theo bài học (2 đ)\n- Gom ra hàm (1 đ)",
+    "maxTotalScore": 100,
+    "criteria": [
+      {
+        "criterionId": "CRIT_01",
+        "name": "Nhân vật di chuyển chịu trọng lực",
+        "maxPoints": 40,
+        "description": "Học sinh lập trình thành công cơ chế trọng lực tác động lên nhân vật (vận tốc rơi tăng dần theo thời gian hoặc cộng dồn hằng số trọng lực vào tọa độ/vận tốc Y của nhân vật mỗi frame). Trừ điểm nếu nhân vật rơi xuyên qua sàn hoặc đứng lơ lửng không tự nhiên.",
+        "expectedSnippetOrConcept": "vy += gravity; y += vy; hoặc sử dụng lực hấp dẫn đúng chuẩn đã học trên lớp."
+      },
+      {
+        "criterionId": "CRIT_02",
+        "name": "Xử lý va chạm chuẩn",
+        "maxPoints": 40,
+        "description": "Lập trình logic phát hiện và xử lý va chạm giữa nhân vật và các đối tượng tĩnh/sàn nhà đúng theo lý thuyết buổi học. Nhân vật phải dừng lại đúng mặt trên của vật cản khi rơi xuống, không bị lún sâu hoặc đi xuyên qua.",
+        "expectedSnippetOrConcept": "Kiểm tra va chạm AABB (Axis-Aligned Bounding Box) hoặc sử dụng hàm va chạm chuẩn được hướng dẫn, cập nhật lại vị trí nhân vật sát bề mặt vật cản khi có va chạm."
+      },
+      {
+        "criterionId": "CRIT_03",
+        "name": "Tổ chức mã nguồn (Gom ra hàm)",
+        "maxPoints": 20,
+        "description": "Code được chia tách thành các hàm rõ ràng, mạch lạc (ví dụ: hàm cập nhật trọng lực, hàm xử lý va chạm riêng biệt). Không viết dồn toàn bộ code vào vòng lặp chính (main loop) gây khó đọc và khó bảo trì.",
+        "expectedSnippetOrConcept": "Định nghĩa các hàm như updateGravity(), checkCollision(), và gọi các hàm này bên trong vòng lặp chính của chương trình."
+      }
+    ]
+  },
+  {
+    "rubricId": "CSA_HW_07",
+    "courseCode": "CSA",
+    "sessionNumber": 7,
+    "lessonKind": "HOMEWORK",
+    "assignmentTitle": "Bài tập về nhà Buổi 7 (BTVN 7)",
+    "assignmentPrompt": "Cho dữ liệu xe hơi của một công ty bán xe cũ \"hw7_cars\". Nhiệm vụ của bạn là dự đoán giá xe phù hợp để bán dựa trên các đặc điểm của chiếc xe.\nCâu hỏi 1: Trong dữ liệu có những đặc điểm nào của xe? Những đặc điểm đó có tương quan với giá xe không?\nCâu hỏi 2: Nếu có, hãy vẽ scatterplot biểu diễn mối quan hệ giữa biến có hệ số tương quan cao nhất với giá xe.\nCâu hỏi 3: Xây dựng mô hình hồi quy tuyến tính đơn biến dự đoán giá xe. Sau đó vẽ đường hồi quy tính toán được trên scatterplot ở câu 2.",
+    "maxTotalScore": 100,
+    "criteria": [
+      {
+        "criterionId": "CRIT_01",
+        "name": "Đọc dữ liệu, liệt kê đặc điểm và phân tích tương quan (Câu 1)",
+        "maxPoints": 30,
+        "description": "Học sinh phải đọc thành công tập dữ liệu 'hw7_cars', liệt kê đầy đủ các đặc điểm (features) của xe và tính toán/nhận định được hệ số tương quan giữa các đặc điểm đó với giá xe.",
+        "expectedSnippetOrConcept": "df.columns, df.corr(), df.info(), sử dụng pandas và seaborn/matplotlib để tính ma trận tương quan"
+      },
+      {
+        "criterionId": "CRIT_02",
+        "name": "Vẽ biểu đồ Scatterplot cho biến có tương quan cao nhất (Câu 2)",
+        "maxPoints": 30,
+        "description": "Xác định chính xác biến số có hệ số tương quan cao nhất với giá xe (ngoài giá) và vẽ biểu đồ phân tán (scatterplot) biểu diễn mối quan hệ giữa biến đó và giá xe, biểu đồ có tiêu đề và nhãn trục rõ ràng.",
+        "expectedSnippetOrConcept": "plt.scatter() hoặc sns.scatterplot(), xác định đúng biến độc lập X có corr cao nhất với biến mục tiêu y (giá xe)"
+      },
+      {
+        "criterionId": "CRIT_03",
+        "name": "Xây dựng mô hình hồi quy tuyến tính đơn biến và vẽ đường hồi quy (Câu 3)",
+        "maxPoints": 40,
+        "description": "Sử dụng thư viện (như scikit-learn hoặc numpy) để xây dựng mô hình hồi quy tuyến tính đơn biến dự đoán giá xe dựa trên biến độc lập đã chọn ở câu 2. Lấy được hệ số góc (coef_) và hệ số chặn (intercept_). Vẽ thành công đường thẳng hồi quy đè lên scatterplot ở câu 2.",
+        "expectedSnippetOrConcept": "LinearRegression(), model.fit(), model.coef_, model.intercept_, plt.plot(X, y_pred, color='red')"
+      }
+    ]
+  },
+  {
+    "rubricId": "CSA_SESSION_09",
+    "courseCode": "CSA",
+    "sessionNumber": 9,
+    "lessonKind": "CHECKPOINT",
+    "assignmentTitle": "Bài kiểm tra định kỳ lần 2 (Checkpoint 2)",
+    "assignmentPrompt": "Sử dụng dữ liệu housing_data.csv gồm các cột Size (Diện tích m2), Age (Tuổi nhà năm), Price (Giá bán ngàn $). Yêu cầu: 1. Xây dựng mô hình Linear Regression dự đoán Price dựa trên Size và Age. 2. Đánh giá độ hiệu quả mô hình bằng chỉ số R^2. 3. Vẽ 02 biểu đồ Scatter Plot biểu diễn mối quan hệ giữa Size, Age với Price và đánh giá yếu tố nào có mối quan hệ rõ rệt hơn.",
+    "maxTotalScore": 100,
+    "criteria": [
+      {
+        "criterionId": "CRIT_01",
+        "name": "Đọc và tiền xử lý dữ liệu",
+        "maxPoints": 20,
+        "description": "Học viên biết cách đọc file 'housing_data.csv' bằng thư viện pandas, kiểm tra cấu trúc dữ liệu, kiểm tra các giá trị thiếu (missing values) và chuẩn bị các biến đặc trưng X (Size, Age) và biến mục tiêu y (Price) đúng chuẩn để đưa vào mô hình học máy.",
+        "expectedSnippetOrConcept": "import pandas as pd; df = pd.read_csv('housing_data.csv'); X = df[['Size', 'Age']]; y = df['Price']"
+      },
+      {
+        "criterionId": "CRIT_02",
+        "name": "Xây dựng mô hình Linear Regression",
+        "maxPoints": 30,
+        "description": "Học viên sử dụng thư viện scikit-learn (LinearRegression) để khởi tạo và huấn luyện (fit) mô hình hồi quy tuyến tính dựa trên hai biến độc lập Size và Age. In ra hoặc lưu lại các hệ số chặn (intercept) và trọng số (coefficients) của mô hình.",
+        "expectedSnippetOrConcept": "from sklearn.linear_model import LinearRegression; model = LinearRegression(); model.fit(X, y); print('Intercept:', model.intercept_); print('Coefficients:', model.coef_)"
+      },
+      {
+        "criterionId": "CRIT_03",
+        "name": "Đánh giá độ hiệu quả bằng chỉ số R^2",
+        "maxPoints": 25,
+        "description": "Học viên tính toán và in ra hệ số xác định R^2 (Coefficient of Determination) của mô hình trên tập dữ liệu. Giải thích được ý nghĩa cơ bản của chỉ số R^2 đối với độ phù hợp của mô hình Linear Regression (với bộ dữ liệu mẫu, R^2 xấp xỉ khoảng 0.95 đến 0.99 tùy cách chia tập dữ liệu hoặc train trên toàn bộ).",
+        "expectedSnippetOrConcept": "from sklearn.metrics import r2_score; y_pred = model.predict(X); r2 = r2_score(y, y_pred); print('R2 Score:', r2)"
+      },
+      {
+        "criterionId": "CRIT_04",
+        "name": "Trực quan hóa dữ liệu và đánh giá mối quan hệ",
+        "maxPoints": 25,
+        "description": "Học viên vẽ thành công 02 biểu đồ Scatter Plot (Size vs Price và Age vs Price) sử dụng matplotlib hoặc seaborn có đầy đủ tiêu đề, nhãn trục. Đưa ra nhận định chính xác: 'Size' (Diện tích) có mối quan hệ đồng biến mạnh mẽ và rõ rệt hơn đối với giá nhà, trong khi 'Age' (Tuổi nhà) có xu hướng nghịch biến và phân tán hơn.",
+        "expectedSnippetOrConcept": "import matplotlib.pyplot as plt; plt.scatter(df['Size'], df['Price']); plt.scatter(df['Age'], df['Price']); Kết luận: Size có mối quan hệ rõ rệt và mạnh hơn Price so với Age."
+      }
+    ]
   }
 ]

@@ -1,5 +1,15 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.65 — Đồng bộ Barem, Dataset CSA B9 & Giáo trình] - 2026-12-26
+### 📝 Đồng bộ cấu hình & dữ liệu mẫu (giữ nguyên phiên bản `v3.9.65`)
+- **Bổ sung `3` barem chấm điểm (`data/config/grading_rubrics.json` — nâng tổng lên `12/12` barem hợp lệ, `0` trùng ID, mỗi barem đủ `100/100` điểm, `0` PII):**
+  - `GI_HW_02` (`courseCode: "GI"`, `sessionNumber: 2`, `lessonKind: "HOMEWORK"`, `3` tiêu chí): Bài tập về nhà Buổi 2 (BTVN 2).
+  - `CSA_HW_07` (`courseCode: "CSA"`, `sessionNumber: 7`, `lessonKind: "HOMEWORK"`, `3` tiêu chí): Bài tập về nhà Buổi 7 (BTVN 7).
+  - `CSA_SESSION_09` (`courseCode: "CSA"`, `sessionNumber: 9`, `lessonKind: "CHECKPOINT"`, `4` tiêu chí): Bài kiểm tra định kỳ lần 2 (Checkpoint 2).
+- **Bổ sung dữ liệu thực hành (`data/config/checkpoint-datasets/CSA_SESSION_09/housing_data.csv`):** `100` dòng số liệu mẫu (`Size,Age,Price`, `2.507` bytes, `0` PII) đi kèm barem `CSA_SESSION_09`.
+- **Cập nhật giáo trình (`data/config/courses_syllabus.json`) & kiểm thử liên quan (`scripts/test-v3964-session-study-materials.ts`):** Gỡ bỏ khóa `ROB` giữ chỗ cũ gồm `3` buổi (giữ nguyên trọn vẹn `24` khóa học chính thức: `15` Lập trình + `9` Robotics và toàn bộ `133/133` link học liệu Google Drive duy nhất, giữ nguyên thứ tự chuẩn khi lưu từ `/syllabus-config`); cập nhật `[SM-01]` trong `scripts/test-v3964-session-study-materials.ts` cho phép `ROB` cũ đã gỡ (vẫn kiểm tra `0` URL nếu `ROB` còn tồn tại).
+- **Kiểm chứng tươi trước khi đẩy GitHub:** `test-v3964-session-study-materials.ts` PASS (`[SM-01..SM-04]`, `133` link Drive duy nhất), `test-phase5.ts` PASS (`8/8`), `test-checkpoint-grader-v386.ts` PASS (`[CPG-01..CPG-06]`), `test-local-qr-and-version-v3930.ts` PASS (`v3.9.65`), `release-gate-verify.ts --scope core` `VERDICT: GO` (`exit 0`, `GATE-00..05` PASS: `64` API routes `0` non-route exports, `40` client files `0` rò rỉ bí mật, `7/7` mẫu thật `0` PII, `tsc --noEmit --incremental false` `0` lỗi, bảo toàn `100%` SHA-256 `11/11` tệp bảo vệ).
+
 ## [v3.9.65] - 2026-12-23
 > **Sửa Dứt Điểm Vòng Đời Lớp Chuyển Giao GV / Dạy Thay Đã Bàn Giao (Hết Hiện Mãi `VT-JSA16` Trên Trang Chủ & Mọi Dropdown Lớp), Thêm Nút `Ẩn hẳn` 1 Chạm & Khóa Trạng Thái Khi Đồng Bộ Lại — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` (`Gemini Neon (XHigh)`) `VERDICT: GO` (`0` Lỗi P0/P1/P2 Mở; `release-gate-verify.ts --scope core` `GO` (`GATE-00..05` PASS: `64` API Routes `0` Non-Route Export, `40` Client Files `0` Rò Rỉ Bí Mật, `7/7` Mẫu Thật `0` PII), `tsc --noEmit --incremental false` `0` Lỗi, PASS `9/9` Bộ Kiểm Thử Cô Lập + Live Chromium Light/Dark WCAG AA `>= 4.5:1` + Bản Sao Dữ Liệu Thực `VT-JSA16`, Bảo Toàn `100%` SHA-256 `11/11` Tệp Bảo Vệ).**
 

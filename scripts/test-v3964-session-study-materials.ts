@@ -9,7 +9,7 @@
  *   - 15 Coding courses have exact course-level Drive PDF URLs and 0 session-level URLs.
  *   - 9 Official Robotics courses have exact per-session Drive slide counts (total 118),
  *     0 course-level URLs, exact 8 missing sessions empty, and exact PREI B14 URL.
- *   - Legacy `ROB` remains untouched (0 course/session URLs).
+ *   - Legacy `ROB` (if present) remains untouched (0 course/session URLs).
  *   - All 133 Drive IDs are 100% unique (0 duplicates), match strict Drive view URL regex,
  *     0 `studyMaterialsLabel` keys anywhere, and 0 empty session topics.
  * - [SM-02] Zalo & Resolution Engine (`resolveSessionStudyMaterials` + `buildAutoZaloBroadcastText`):
@@ -390,20 +390,21 @@ async function main() {
         "PREI B14 must match exact verified Drive slide URL"
       );
 
-      // 4) Legacy ROB untouched
+      // 4) Legacy ROB (if present) remains untouched
       const robCourse = courseByCode.get("ROB");
-      assert.ok(robCourse, "Legacy ROB course must still exist");
-      assert.equal(
-        hasOwn(robCourse, "studyMaterialsUrl"),
-        false,
-        "Legacy ROB must NOT have course-level studyMaterialsUrl"
-      );
-      for (const s of robCourse.sessions || []) {
+      if (robCourse) {
         assert.equal(
-          hasOwn(s, "studyMaterialsUrl"),
+          hasOwn(robCourse, "studyMaterialsUrl"),
           false,
-          `Legacy ROB B${s.sessionNumber} must NOT have session-level studyMaterialsUrl`
+          "Legacy ROB must NOT have course-level studyMaterialsUrl"
         );
+        for (const s of robCourse.sessions || []) {
+          assert.equal(
+            hasOwn(s, "studyMaterialsUrl"),
+            false,
+            `Legacy ROB B${s.sessionNumber} must NOT have session-level studyMaterialsUrl`
+          );
+        }
       }
 
       // 5) Global invariants across ALL courses & sessions
@@ -446,7 +447,7 @@ async function main() {
       }
       assert.equal(totalDriveLinksAcrossFile, 133, "Total Drive links across courses_syllabus.json must equal 133 (15 + 118)");
       assert.equal(seenDriveIds.size, 133, "All 133 Drive file IDs must be strictly unique (0 duplicates)");
-      console.log("  ✓ [SM-01] PASS (15 Coding + 118 Robotics = 133 unique Drive URLs, 8 exact missing sessions, ROB untouched, 0 labels, 0 empty topics)");
+      console.log("  ✓ [SM-01] PASS (15 Coding + 118 Robotics = 133 unique Drive URLs, 8 exact missing sessions, legacy ROB clean/removed, 0 labels, 0 empty topics)");
     }
 
     // =========================================================================
