@@ -619,6 +619,77 @@ async function main() {
     "2027-01-05 08:00",
   ]);
   assert.equal(sleepRunnerCalls, 2);
+
+  // BUG #7a: Cold restart with 0 prior runs in SQLite falls back to cfg.updatedAt -> records missed first slot (0 catch-up!)
+  clearTables();
+  resetAdminAutoSyncSchedulerForTest();
+  updateAdminAutoSyncConfig(
+    { enabled: true, times: ["08:00"], includeMakeupClasses: true },
+    { centerCode: "205ALHP", nowMs: vnMs("2026-12-30", "07:00") }
+  );
+  assert.equal(adminCenterRepo.listAutoSyncRuns("205ALHP", 10).length, 0);
+  // Simulate cold restart at 09:00 (`lastSeenTickMs` is null, 0 prior runs)
+  resetAdminAutoSyncSchedulerForTest();
+  const coldFirstMissed = await evaluateAutoSyncTickOnce({
+    centerCode: "205ALHP",
+    nowMs: vnMs("2026-12-30", "09:00", 0),
+    scanRunner: countingRunner,
+    queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
+    scanProgressProvider: () => ({ isRunning: false }),
+  });
+  assert.equal(
+    coldFirstMissed.action,
+    "MISSED_ONLY",
+    `BUG #7a: Expected MISSED_ONLY on cold restart after missing first slot, got ${coldFirstMissed.action}`
+  );
+  assert.deepEqual(coldFirstMissed.missedSlotKeys, ["2026-12-30 08:00"]);
+  assert.equal(sleepRunnerCalls, 2, "BUG #7a: Cold restart missed first slot MUST perform 0 catch-up runs");
+  const coldFirstRuns = adminCenterRepo.listAutoSyncRuns("205ALHP", 10);
+  assert.equal(coldFirstRuns.length, 1);
+  assert.equal(coldFirstRuns[0].slotKey, "2026-12-30 08:00");
+  assert.equal(coldFirstRuns[0].status, "MISSED");
+
+  // BUG #7b: Enabling at 09:05 with earlier slot 08:00 & 0 prior runs MUST NOT falsely mark 08:00 as MISSED!
+  clearTables();
+  resetAdminAutoSyncSchedulerForTest();
+  updateAdminAutoSyncConfig(
+    { enabled: true, times: ["08:00"], includeMakeupClasses: true },
+    { centerCode: "205ALHP", nowMs: vnMs("2026-12-30", "09:05") }
+  );
+  resetAdminAutoSyncSchedulerForTest();
+  const enabledAfterSlotTick = await evaluateAutoSyncTickOnce({
+    centerCode: "205ALHP",
+    nowMs: vnMs("2026-12-30", "09:10", 0),
+    scanRunner: countingRunner,
+    queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
+    scanProgressProvider: () => ({ isRunning: false }),
+  });
+  assert.equal(enabledAfterSlotTick.action, "NO_SLOT_DUE");
+  assert.deepEqual(enabledAfterSlotTick.missedSlotKeys, []);
+  assert.equal(adminCenterRepo.listAutoSyncRuns("205ALHP", 10).length, 0);
+  assert.equal(sleepRunnerCalls, 2);
+
+  // BUG #7c: Cold restart after 5 days with 0 prior runs still respects 48h MISSED_LOOKBACK_MAX_MS
+  clearTables();
+  resetAdminAutoSyncSchedulerForTest();
+  updateAdminAutoSyncConfig(
+    { enabled: true, times: ["08:00"], includeMakeupClasses: true },
+    { centerCode: "205ALHP", nowMs: vnMs("2026-12-25", "07:00") }
+  );
+  resetAdminAutoSyncSchedulerForTest();
+  const coldFiveDaysFirst = await evaluateAutoSyncTickOnce({
+    centerCode: "205ALHP",
+    nowMs: vnMs("2026-12-30", "09:00", 0),
+    scanRunner: countingRunner,
+    queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
+    scanProgressProvider: () => ({ isRunning: false }),
+  });
+  assert.equal(coldFiveDaysFirst.action, "MISSED_ONLY");
+  assert.deepEqual(coldFiveDaysFirst.missedSlotKeys, [
+    "2026-12-29 08:00",
+    "2026-12-30 08:00",
+  ]);
+  assert.equal(sleepRunnerCalls, 2);
   console.log("  -> PASS [AS-03]");
 
   // =========================================================================

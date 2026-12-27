@@ -6,6 +6,10 @@ import {
   reconcileAndUnlockOutboundDispatch,
 } from "@/lib/db/sqlite-backup";
 import {
+  isGoogleFormSubmissionActiveInProcess,
+  recoverOrphanedGoogleFormSubmittingRowsIfIdle,
+} from "@/lib/google-form/form-submitter";
+import {
   isGoogleFormReconcileStatus,
   type GoogleFormReconcileStatus,
 } from "@/lib/google-form/types";
@@ -21,9 +25,12 @@ const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
 };
 
-function normalizeReconcileStatus(raw: unknown): GoogleFormReconcileStatus | null {
+function normalizeReconcileStatus(raw: unknown): GoogleFormReconcileStatus | "UNKNOWN" | null {
   if (typeof raw !== "string") return null;
   const upper = raw.trim().toUpperCase();
+  if (upper === "UNKNOWN") {
+    return "UNKNOWN";
+  }
   if (isGoogleFormReconcileStatus(upper)) {
     return upper;
   }
@@ -61,20 +68,21 @@ export async function POST(req: Request) {
       );
     }
 
-    const canonicalStatus = normalizeReconcileStatus(body.resolvedStatus);
-    if (!canonicalStatus) {
+    const requestedStatus = normalizeReconcileStatus(body.resolvedStatus);
+    if (!requestedStatus) {
       return NextResponse.json(
         {
           success: false,
           error:
-            "resolvedStatus không hợp lệ (chấp nhận: SUCCESS, FAILED, CANCELLED_NOT_STARTED, RECONCILED_CONFIRMED_SUBMITTED, RECONCILED_NOT_SUBMITTED).",
+            "resolvedStatus không hợp lệ (chấp nhận: SUCCESS, FAILED, CANCELLED_NOT_STARTED, RECONCILED_CONFIRMED_SUBMITTED, RECONCILED_NOT_SUBMITTED, hoặc UNKNOWN để khôi phục bản ghi SUBMITTING mồ côi).",
         },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
+    const isRecoverToUnknownOnly = requestedStatus === "UNKNOWN";
     const note = typeof body.note === "string" ? body.note.trim() : "";
-    if (!note) {
+    if (!isRecoverToUnknownOnly && !note) {
       return NextResponse.json(
         {
           success: false,
@@ -91,15 +99,70 @@ export async function POST(req: Request) {
         { status: 404, headers: NO_STORE_HEADERS }
       );
     }
-    if (existing.status !== "UNKNOWN") {
+
+    let recoveredFromSubmitting = false;
+
+    if (existing.status === "SUBMITTING") {
+      if (isGoogleFormSubmissionActiveInProcess(submissionUuid)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Bản ghi đang được tiến trình hiện tại gửi trực tiếp (SUBMITTING). Không thể đối chiếu hoặc khôi phục khi đang chạy.",
+          },
+          { status: 409, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      recoverOrphanedGoogleFormSubmittingRowsIfIdle({
+        submissionUuid,
+        ...(isRecoverToUnknownOnly && note ? { note } : {}),
+      });
+
+      const afterRecovery = googleFormRepo.getSubmissionByUuid(submissionUuid);
+      if (!afterRecovery || afterRecovery.status !== "UNKNOWN") {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Không thể khôi phục bản ghi '${submissionUuid}' sang UNKNOWN (trạng thái hiện tại: ${afterRecovery?.status ?? "UNKNOWN"}).`,
+          },
+          { status: 409, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      recoveredFromSubmitting = true;
+      if (isRecoverToUnknownOnly) {
+        return NextResponse.json(
+          {
+            success: true,
+            recoveredFromSubmitting: true,
+            submission: toGoogleFormSubmissionDto(afterRecovery),
+          },
+          { headers: NO_STORE_HEADERS }
+        );
+      }
+    } else if (existing.status === "UNKNOWN") {
+      if (isRecoverToUnknownOnly) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Bản ghi đã ở trạng thái UNKNOWN — vui lòng chọn trạng thái kết luận đối chiếu (SUCCESS, FAILED hoặc CANCELLED_NOT_STARTED).",
+          },
+          { status: 409, headers: NO_STORE_HEADERS }
+        );
+      }
+    } else {
       return NextResponse.json(
         {
           success: false,
-          error: `Chỉ có thể đối chiếu bản ghi đang ở trạng thái UNKNOWN (hiện tại: ${existing.status}).`,
+          error: `Chỉ có thể đối chiếu bản ghi đang ở trạng thái UNKNOWN hoặc SUBMITTING mồ côi đã dừng tiến trình (hiện tại: ${existing.status}).`,
         },
         { status: 409, headers: NO_STORE_HEADERS }
       );
     }
+
+    const canonicalStatus: GoogleFormReconcileStatus = requestedStatus;
 
     // Check guard BEFORE reconciliation so we NEVER unlock a pre-existing restore/missing/corrupt lock.
     const guardBefore = checkOutboundDispatchGuard();
@@ -139,6 +202,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: true,
+        ...(recoveredFromSubmitting ? { recoveredFromSubmitting: true } : {}),
         submission: toGoogleFormSubmissionDto(updated),
       },
       { headers: NO_STORE_HEADERS }

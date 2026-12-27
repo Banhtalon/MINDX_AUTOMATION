@@ -93,6 +93,153 @@ const DROPDOWN_MAX_RETRIES = 3;
 const DROPDOWN_OPTION_TIMEOUT_MS = 4000;
 const DEFAULT_CONFIRMATION_TIMEOUT_MS = 12000;
 
+const globalForGoogleFormActive = globalThis as unknown as {
+  __mindxActiveGoogleFormSubmissionUuids?: Set<string>;
+  __mindxActiveGoogleFormBatchIds?: Set<string>;
+};
+
+function getActiveGoogleFormSubmissionUuidSet(): Set<string> {
+  if (!globalForGoogleFormActive.__mindxActiveGoogleFormSubmissionUuids) {
+    globalForGoogleFormActive.__mindxActiveGoogleFormSubmissionUuids = new Set<string>();
+  }
+  return globalForGoogleFormActive.__mindxActiveGoogleFormSubmissionUuids;
+}
+
+function getActiveGoogleFormBatchIdSet(): Set<string> {
+  if (!globalForGoogleFormActive.__mindxActiveGoogleFormBatchIds) {
+    globalForGoogleFormActive.__mindxActiveGoogleFormBatchIds = new Set<string>();
+  }
+  return globalForGoogleFormActive.__mindxActiveGoogleFormBatchIds;
+}
+
+function markGoogleFormSubmissionActiveInProcess(submissionUuid: string, active: boolean): void {
+  const cleanUuid = String(submissionUuid || "").trim();
+  if (!cleanUuid) return;
+  const set = getActiveGoogleFormSubmissionUuidSet();
+  if (active) set.add(cleanUuid);
+  else set.delete(cleanUuid);
+}
+
+function markGoogleFormBatchActiveInProcess(batchId: string, active: boolean): void {
+  const cleanBatchId = String(batchId || "").trim();
+  if (!cleanBatchId) return;
+  const set = getActiveGoogleFormBatchIdSet();
+  if (active) set.add(cleanBatchId);
+  else set.delete(cleanBatchId);
+}
+
+function getActiveGoogleFormExecutionState(): {
+  hasRunningQueueJob: boolean;
+  activeSubmissionUuids: string[];
+  activeBatchIds: string[];
+} {
+  const activeSubSet = new Set<string>(getActiveGoogleFormSubmissionUuidSet());
+  const activeBatchSet = new Set<string>(getActiveGoogleFormBatchIdSet());
+  let hasRunningQueueJob = false;
+
+  try {
+    const qStatus = taskQueue?.getStatus?.();
+    if (qStatus) {
+      const inspectTask = (t?: { id?: string; jobType?: string; status?: string } | null) => {
+        if (!t || t.jobType !== "GOOGLE_FORM_SUBMIT") return;
+        if (t.status === "RUNNING") {
+          hasRunningQueueJob = true;
+        }
+        if (t.status === "RUNNING" || t.status === "PENDING") {
+          const idStr = String(t.id || "");
+          if (idStr.startsWith("gf-batch-")) {
+            const bId = idStr.slice("gf-batch-".length).trim();
+            if (bId) activeBatchSet.add(bId);
+          }
+        }
+      };
+      inspectTask(qStatus.currentTask);
+      if (Array.isArray(qStatus.tasks)) {
+        for (const t of qStatus.tasks) {
+          inspectTask(t);
+        }
+      }
+    }
+  } catch {
+    // Ignore status inspection errors in mocked environments
+  }
+
+  return {
+    hasRunningQueueJob,
+    activeSubmissionUuids: Array.from(activeSubSet),
+    activeBatchIds: Array.from(activeBatchSet),
+  };
+}
+
+/**
+ * Returns true if the given `submissionUuid` is actively executing in the current Node.js
+ * process (either directly tracked in globalThis or owned by a running/queued `GOOGLE_FORM_SUBMIT` batch).
+ */
+export function isGoogleFormSubmissionActiveInProcess(submissionUuid: string): boolean {
+  const cleanUuid = String(submissionUuid || "").trim();
+  if (!cleanUuid) return false;
+  const state = getActiveGoogleFormExecutionState();
+  if (state.activeSubmissionUuids.includes(cleanUuid)) {
+    return true;
+  }
+  const sub = googleFormRepo.getSubmissionByUuid(cleanUuid);
+  if (!sub) return false;
+  if (state.activeBatchIds.includes(sub.batchId)) {
+    return true;
+  }
+  if (
+    state.hasRunningQueueJob &&
+    state.activeBatchIds.length === 0 &&
+    state.activeSubmissionUuids.length === 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Recovers orphaned `SUBMITTING` rows left behind after a crash/restart by transitioning
+ * them to `UNKNOWN` (preserving duplicate locks and guard watermarks). Never touches any
+ * submission or batch actively executing in the current process or `SequentialTaskQueue`.
+ */
+export function recoverOrphanedGoogleFormSubmittingRowsIfIdle(opts?: {
+  submissionUuid?: string;
+  note?: string;
+  nowIso?: string;
+}): {
+  recoveredSubmissions: GoogleFormSubmissionRecord[];
+  cancelledPendingCount: number;
+  updatedBatchIds: string[];
+} {
+  const state = getActiveGoogleFormExecutionState();
+  if (
+    state.hasRunningQueueJob &&
+    state.activeBatchIds.length === 0 &&
+    state.activeSubmissionUuids.length === 0
+  ) {
+    return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
+  }
+
+  const res = googleFormRepo.recoverOrphanedSubmittingSubmissions({
+    excludeSubmissionUuids: state.activeSubmissionUuids,
+    excludeBatchIds: state.activeBatchIds,
+    submissionUuid: opts?.submissionUuid,
+    note: opts?.note,
+    nowIso: opts?.nowIso,
+  });
+
+  if (res.recoveredSubmissions.length > 0) {
+    taskQueue.log({
+      jobId: "gf-recovery",
+      jobType: "GOOGLE_FORM_SUBMIT",
+      level: "WARN",
+      message: `Khôi phục ${res.recoveredSubmissions.length} dòng SUBMITTING mồ côi sang UNKNOWN (lô: ${res.updatedBatchIds.join(", ") || "n/a"}, hủy ${res.cancelledPendingCount} dòng PENDING còn lại).`,
+    });
+  }
+
+  return res;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -517,6 +664,7 @@ export type SimulateGoogleFormBatchResult =
 export function simulateGoogleFormBatch(
   params: SimulateGoogleFormBatchParams
 ): SimulateGoogleFormBatchResult {
+  recoverOrphanedGoogleFormSubmittingRowsIfIdle();
   const executionMode: GoogleFormExecutionMode = params.executionMode ?? "local_simulation";
   if (!isGoogleFormExecutionMode(executionMode)) {
     return {
@@ -1256,7 +1404,12 @@ async function checkGenuineConfirmationScreen(params: {
   page: Page;
   approvedFormId: string;
   allowLocalTestOrigin: boolean;
-}): Promise<{ confirmed: boolean; reason: string; loginRedirect?: boolean }> {
+}): Promise<{
+  confirmed: boolean;
+  reason: string;
+  loginRedirect?: boolean;
+  captchaDetected?: boolean;
+}> {
   const { page, approvedFormId, allowLocalTestOrigin } = params;
 
   if (await detectLoginWall(page)) {
@@ -1270,6 +1423,7 @@ async function checkGenuineConfirmationScreen(params: {
   if (await detectCaptcha(page)) {
     return {
       confirmed: false,
+      captchaDetected: true,
       reason: "Xuất hiện CAPTCHA sau khi bấm Gửi.",
     };
   }
@@ -1434,6 +1588,7 @@ export interface SubmitGoogleFormBatchParams {
   confirmationTimeoutMs?: number;
   screenshotFailureInjectForTest?: boolean;
   preSubmitDelayMsForTest?: number;
+  submitScrollTimeoutMsForTest?: number;
   onBeforeStudentForTest?: (index: number, submissionUuid: string) => Promise<void> | void;
 }
 
@@ -1580,6 +1735,9 @@ export async function submitGoogleFormBatch(
   }
 
   const allowLocalTestOrigin = params.allowLocalTestOrigin === true;
+
+  // Recover any orphaned SUBMITTING rows from a crashed prior process BEFORE duplicate/lock checks
+  recoverOrphanedGoogleFormSubmittingRowsIfIdle();
 
   // Production server lock #1: outbound_dispatch_guard MUST be ALLOWED (HTTP 423 Locked otherwise!)
   if (executionMode === "production") {
@@ -1988,6 +2146,8 @@ export async function submitGoogleFormBatch(
     jobType: "GOOGLE_FORM_SUBMIT",
     description: `Nộp Google Form (${executionMode}, ${createdSubmissions.length} HV, kỳ ${periodKey})`,
     execute: async () => {
+      markGoogleFormBatchActiveInProcess(batchId, true);
+      try {
       const startEpoch = getQueueStopEpoch();
       const startedAt = new Date().toISOString();
       googleFormRepo.updateBatchStatus({
@@ -2073,6 +2233,7 @@ export async function submitGoogleFormBatch(
 
             let context: BrowserContext | null = null;
             let submitClicked = false;
+            let markedSubmissionActive = false;
             let abortBatchAfterRow = false;
             let abortReasonForRemaining = "";
             const capturedScreenshots: Buffer[] = [];
@@ -2173,7 +2334,7 @@ export async function submitGoogleFormBatch(
                 await sleep(params.preSubmitDelayMsForTest);
               }
 
-              // Final stop check IMMEDIATELY before atomic SUBMITTING transition & click!
+              // Pre-scroll stop & guard check (avoid scrolling if already stopped/locked)
               if (isQueueEmergencyStopped(startEpoch)) {
                 googleFormRepo.finalizeSubmission({
                   submissionUuid: sub.submissionUuid,
@@ -2185,7 +2346,49 @@ export async function submitGoogleFormBatch(
                 continue;
               }
 
-              // Final outbound_dispatch_guard check IMMEDIATELY before atomic SUBMITTING & click!
+              const preScrollGuard = checkOutboundDispatchGuard(undefined, guardPathOpts);
+              if (!preScrollGuard.allowed) {
+                const lockMsg = `[OUTBOUND_DISPATCH_LOCKED] ${preScrollGuard.reason}`;
+                googleFormRepo.finalizeSubmission({
+                  submissionUuid: sub.submissionUuid,
+                  status: "CANCELLED_NOT_STARTED",
+                  message: lockMsg,
+                });
+                taskQueue.log({
+                  jobId: `gf-batch-${batchId}`,
+                  jobType: "GOOGLE_FORM_SUBMIT",
+                  classId: sub.actualClassCode,
+                  level: "WARN",
+                  message: `[${i + 1}/${createdSubmissions.length}] Lớp ${sub.actualClassCode}: dừng trước khi cuộn nút Gửi do outbound_dispatch_guard=${preScrollGuard.status}.`,
+                });
+                abortBatchAfterRow = true;
+                abortReasonForRemaining = lockMsg;
+                continue;
+              }
+
+              // BUG #3 fix: Scroll Submit button into view & check login/CAPTCHA STRICTLY BEFORE
+              // transitioning to SUBMITTING or bumping outbound_dispatch_guard watermark!
+              const submitScrollTimeoutMs =
+                typeof params.submitScrollTimeoutMsForTest === "number" &&
+                params.submitScrollTimeoutMsForTest >= 200
+                  ? params.submitScrollTimeoutMsForTest
+                  : 10000;
+              await submitBtn.scrollIntoViewIfNeeded({ timeout: submitScrollTimeoutMs });
+              await assertNoLoginOrCaptcha(page);
+
+              // Final stop check IMMEDIATELY after scroll completes (with ZERO awaits before click!)
+              if (isQueueEmergencyStopped(startEpoch)) {
+                googleFormRepo.finalizeSubmission({
+                  submissionUuid: sub.submissionUuid,
+                  status: "CANCELLED_NOT_STARTED",
+                  message: "Đã dừng khẩn cấp bởi giáo viên ngay trước khi bấm Gửi.",
+                });
+                abortBatchAfterRow = true;
+                abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
+                continue;
+              }
+
+              // Final outbound_dispatch_guard check IMMEDIATELY after scroll completes!
               const preSubmitGuard = checkOutboundDispatchGuard(undefined, guardPathOpts);
               if (!preSubmitGuard.allowed) {
                 const lockMsg = `[OUTBOUND_DISPATCH_LOCKED] ${preSubmitGuard.reason}`;
@@ -2206,7 +2409,9 @@ export async function submitGoogleFormBatch(
                 continue;
               }
 
-              // Atomic Tier-3 `SUBMITTING` transition BEFORE clicking Submit
+              // Register in-process active tracker & perform atomic Tier-3 `SUBMITTING` transition BEFORE clicking Submit
+              markGoogleFormSubmissionActiveInProcess(sub.submissionUuid, true);
+              markedSubmissionActive = true;
               const trans = googleFormRepo.transitionSubmissionToSubmitting(sub.submissionUuid);
               if (!trans.ok) {
                 const prefix =
@@ -2266,7 +2471,6 @@ export async function submitGoogleFormBatch(
               page.on("requestfailed", onRequestFailed);
 
               try {
-                await submitBtn.scrollIntoViewIfNeeded({ timeout: 10000 });
                 submitClicked = true;
                 await submitBtn.click({ timeout: 10000 });
 
@@ -2282,6 +2486,7 @@ export async function submitGoogleFormBatch(
                   confirmed: boolean;
                   reason: string;
                   loginRedirect?: boolean;
+                  captchaDetected?: boolean;
                 } = {
                   confirmed: false,
                   reason: "Hết thời gian chờ màn hình xác nhận sau khi bấm Gửi.",
@@ -2304,7 +2509,7 @@ export async function submitGoogleFormBatch(
                   if (http2xx && domConfirmation.confirmed) {
                     break;
                   }
-                  if (domConfirmation.loginRedirect) {
+                  if (domConfirmation.loginRedirect || domConfirmation.captchaDetected) {
                     break;
                   }
                   if (networkFailedAfterSubmit) {
@@ -2361,6 +2566,9 @@ export async function submitGoogleFormBatch(
                   if (domConfirmation.loginRedirect) {
                     unknownReasonParts.push("[LOGIN_REQUIRED]");
                   }
+                  if (domConfirmation.captchaDetected) {
+                    unknownReasonParts.push("[CAPTCHA_BLOCKED]");
+                  }
                   if (networkFailedAfterSubmit) {
                     unknownReasonParts.push("Đứt kết nối mạng sau khi bấm Gửi.");
                   } else if (!proofA) {
@@ -2394,6 +2602,10 @@ export async function submitGoogleFormBatch(
                     abortBatchAfterRow = true;
                     abortReasonForRemaining =
                       "[LOGIN_REQUIRED] Dừng lô do chuyển hướng đăng nhập Google sau khi nộp.";
+                  } else if (domConfirmation.captchaDetected) {
+                    abortBatchAfterRow = true;
+                    abortReasonForRemaining =
+                      "[CAPTCHA_BLOCKED] Dừng lô do xuất hiện CAPTCHA sau khi bấm Gửi.";
                   }
                 }
               } finally {
@@ -2463,6 +2675,9 @@ export async function submitGoogleFormBatch(
                 });
               }
             } finally {
+              if (markedSubmissionActive) {
+                markGoogleFormSubmissionActiveInProcess(sub.submissionUuid, false);
+              }
               if (context) {
                 await context.close().catch(() => {});
               }
@@ -2540,6 +2755,9 @@ export async function submitGoogleFormBatch(
       });
 
       return { batch: updatedBatch, submissions: finalSubs };
+      } finally {
+        markGoogleFormBatchActiveInProcess(batchId, false);
+      }
     },
   });
 

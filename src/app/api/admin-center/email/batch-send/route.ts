@@ -28,23 +28,28 @@ export async function POST(req: Request) {
     typeof body.action === "string" &&
     body.action.trim().toUpperCase() === "STOP"
   ) {
-    if (typeof body.batchUuid !== "string" || !body.batchUuid.trim()) {
+    if (
+      typeof body.batchUuid !== "string" ||
+      !body.batchUuid.trim() ||
+      body.batchUuid.trim().length > 128
+    ) {
       return NextResponse.json(
         {
           success: false,
           code: "MISSING_BATCH_UUID",
           errorCode: "MISSING_BATCH_UUID",
-          error: "Thiếu batchUuid để dừng đợt gửi hàng loạt.",
+          error: "Thiếu hoặc sai định dạng batchUuid để dừng đợt gửi hàng loạt.",
         },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
-    requestStopAdminEmailBatch(body.batchUuid.trim());
+    const cleanBatchUuid = body.batchUuid.trim();
+    requestStopAdminEmailBatch(cleanBatchUuid);
     return NextResponse.json(
       {
         success: true,
         stopped: true,
-        batchUuid: body.batchUuid.trim(),
+        batchUuid: cleanBatchUuid,
       },
       { status: 200, headers: NO_STORE_HEADERS }
     );
@@ -152,6 +157,24 @@ export async function POST(req: Request) {
     mode = body.mode;
   }
 
+  let callerBatchUuid: string | undefined;
+  if (body.batchUuid !== undefined && body.batchUuid !== null) {
+    if (typeof body.batchUuid !== "string" || body.batchUuid.trim().length > 128) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "INVALID_BATCH_UUID",
+          errorCode: "INVALID_BATCH_UUID",
+          error: "batchUuid phải là chuỗi hợp lệ (tối đa 128 ký tự).",
+        },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+    if (body.batchUuid.trim()) {
+      callerBatchUuid = body.batchUuid.trim();
+    }
+  }
+
   try {
     const centerCode = resolveAdminEmailCenterCode(body.centerCode);
     const result = await sendBatchTeacherReminderEmails({
@@ -162,10 +185,7 @@ export async function POST(req: Request) {
       confirmSend: true,
       confirmDuplicate: body.confirmDuplicate === true,
       mode,
-      batchUuid:
-        typeof body.batchUuid === "string" && body.batchUuid.trim()
-          ? body.batchUuid.trim()
-          : undefined,
+      batchUuid: callerBatchUuid,
       abortSignal: req.signal,
     });
 

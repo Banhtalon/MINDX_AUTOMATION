@@ -712,6 +712,60 @@ async function main() {
         };
       }
 
+      if (op === "LmsTeachersDirectory") {
+        const dirTeachers = [
+          {
+            id: "t_trangdtt1",
+            fullName: "GV Trang",
+            username: "trangdtt1",
+            email: "trangdtt1@mindx.edu.vn",
+            isActive: true,
+          },
+          {
+            id: "t_ngocttk",
+            fullName: "GV Ngọc",
+            username: "ngocttk",
+            email: "ngocttk@mindx.edu.vn",
+            isActive: true,
+          },
+          {
+            id: "t_monv1",
+            fullName: "GV Mơ",
+            username: "monv1",
+            email: "monv1@mindx.edu.vn",
+            isActive: true,
+          },
+          {
+            id: "t_duonglt1",
+            fullName: "GV Dương",
+            username: "duonglt1",
+            email: "duonglt1@mindx.edu.vn",
+            isActive: true,
+          },
+          {
+            id: "t_annt1",
+            fullName: "Trợ giảng An",
+            username: "annt1",
+            email: "annt1@mindx.edu.vn",
+            isActive: true,
+          },
+        ];
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              data: {
+                teachers: {
+                  data: dirTeachers,
+                  pagination: { total: dirTeachers.length },
+                },
+              },
+            })
+          ),
+        };
+      }
+
       return {
         status: 200,
         headers: { "content-type": "application/json" },

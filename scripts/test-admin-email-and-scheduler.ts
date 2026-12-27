@@ -156,6 +156,7 @@ async function runTests() {
   );
   const dbBackupRoute = await import("../src/app/api/system/db-backup/route");
   const { redactEmailAddresses } = await import("../src/lib/security/secret-redactor");
+  const { taskQueue } = await import("../src/lib/queue/task-queue");
 
   const CENTER = "205ALHP";
   let passedCount = 0;
@@ -2808,6 +2809,318 @@ async function runTests() {
         })
       );
       assert.equal(afterUnlockRes.status, 200);
+    }
+  );
+
+  // =========================================================================
+  // T18B (BUG #1): Global Emergency Stop (taskQueue.stopQueue) & route STOP action with caller batchUuid halt batch
+  // =========================================================================
+  await testCase(
+    "T18B (BUG #1): taskQueue.stopQueue() & batch-send route { action: 'STOP', batchUuid } stop emails #2 & #3 immediately",
+    async () => {
+      setSmtpEnv({
+        host: "smtp.test.mindx.local",
+        port: "587",
+        username: "ops.sender@mindx.edu.vn",
+        password: "abcd efgh ijkl mnop",
+        from: "MindX Ops <ops.sender@mindx.edu.vn>",
+        useTls: "starttls",
+        trialTo: "owner.trial@mindx.edu.vn",
+        managerAllowlist: "mgr1@mindx.edu.vn, mgr2@mindx.edu.vn",
+      });
+
+      const tStopIso = "2026-12-26T12:00:00.000Z";
+
+      // (i) Global Emergency Stop (`taskQueue.stopQueue()`) triggered after email #1 stops emails #2 & #3
+      const prevGlobalStop = buildBatchTeacherEmailPreview({
+        centerCode: CENTER,
+        teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+        nowIso: tStopIso,
+      });
+      assert.equal(prevGlobalStop.eligibleCount, 3);
+
+      const deliveredGlobalStop: string[] = [];
+      let globalStopRes: Awaited<ReturnType<typeof sendBatchTeacherReminderEmails>>;
+      try {
+        globalStopRes = await sendBatchTeacherReminderEmails({
+          centerCode: CENTER,
+          teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+          previewToken: prevGlobalStop.previewToken,
+          expectedPreviewDigest: prevGlobalStop.previewDigest,
+          confirmSend: true,
+          confirmDuplicate: true,
+          nowIso: tStopIso,
+          transportOverride: {
+            async sendMail(msg) {
+              deliveredGlobalStop.push(...msg.to);
+              // Trigger global Stop Bot right after email #1 completes
+              taskQueue.stopQueue();
+              return { accepted: [...msg.to], rejected: [] };
+            },
+          },
+        });
+      } finally {
+        taskQueue.resumeQueue();
+      }
+
+      assert.equal(deliveredGlobalStop.length, 1, "Only email #1 may be sent after global Stop Bot");
+      assert.equal(globalStopRes.sentCount, 1);
+      assert.equal(globalStopRes.skippedCount, 2);
+      assert.equal(globalStopRes.stoppedEarly, true);
+      assert.equal(globalStopRes.errorCode, "BATCH_STOPPED_BY_OPERATOR");
+      assert.equal(globalStopRes.items?.[1]?.skipped, true);
+      assert.equal(globalStopRes.items?.[1]?.errorCode, "BATCH_STOPPED_BY_OPERATOR");
+      assert.equal(globalStopRes.items?.[2]?.skipped, true);
+      assert.equal(globalStopRes.items?.[2]?.errorCode, "BATCH_STOPPED_BY_OPERATOR");
+
+      // (i-b) Global Stop Bot already active BEFORE email #1 halts entire batch (0 sent, 3 skipped)
+      const prevPreGlobalStop = buildBatchTeacherEmailPreview({
+        centerCode: CENTER,
+        teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+        nowIso: tStopIso,
+      });
+      let preGlobalSmtpCalls = 0;
+      let preGlobalRes: Awaited<ReturnType<typeof sendBatchTeacherReminderEmails>>;
+      try {
+        taskQueue.stopQueue();
+        preGlobalRes = await sendBatchTeacherReminderEmails({
+          centerCode: CENTER,
+          teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+          previewToken: prevPreGlobalStop.previewToken,
+          expectedPreviewDigest: prevPreGlobalStop.previewDigest,
+          confirmSend: true,
+          confirmDuplicate: true,
+          nowIso: tStopIso,
+          transportOverride: {
+            async sendMail(msg) {
+              preGlobalSmtpCalls += 1;
+              return { accepted: [...msg.to], rejected: [] };
+            },
+          },
+        });
+      } finally {
+        taskQueue.resumeQueue();
+      }
+      assert.equal(preGlobalSmtpCalls, 0);
+      assert.equal(preGlobalRes.sentCount, 0);
+      assert.equal(preGlobalRes.skippedCount, 3);
+      assert.equal(preGlobalRes.stoppedEarly, true);
+
+      // (ii) Calling POST /api/admin-center/email/batch-send with { action: "STOP", batchUuid }
+      // stops an in-flight batch sent through batch-send/route.ts with that caller-supplied batchUuid!
+      const receivedBatchEnvelopes: { rcptTo: string[] }[] = [];
+      let resolveFirstInFlight!: () => void;
+      const firstMailInFlight = new Promise<void>((r) => {
+        resolveFirstInFlight = r;
+      });
+      let releaseFirstReply!: () => void;
+      const allowFirstReply = new Promise<void>((r) => {
+        releaseFirstReply = r;
+      });
+
+      const batchStopSmtpServer = net.createServer((socket) => {
+        let state: "CMD" | "DATA" | "AUTH_USER" | "AUTH_PASS" = "CMD";
+        let buffer = "";
+        let currentRcpt: string[] = [];
+        socket.write("220 fake.batchstop.local ESMTP Ready\r\n");
+
+        socket.on("data", (chunk) => {
+          buffer += chunk.toString("utf8");
+          while (true) {
+            if (state === "DATA") {
+              const endIdx = buffer.indexOf("\r\n.\r\n");
+              if (endIdx === -1) break;
+              buffer = buffer.slice(endIdx + 5);
+              const envIdx = receivedBatchEnvelopes.length;
+              receivedBatchEnvelopes.push({ rcptTo: [...currentRcpt] });
+              currentRcpt = [];
+              state = "CMD";
+              if (envIdx === 0) {
+                resolveFirstInFlight();
+                void allowFirstReply.then(() => {
+                  socket.write("250 2.0.0 OK queued\r\n");
+                });
+                return;
+              }
+              socket.write("250 2.0.0 OK queued\r\n");
+              continue;
+            }
+            const nlIdx = buffer.indexOf("\r\n");
+            if (nlIdx === -1) break;
+            const line = buffer.slice(0, nlIdx);
+            buffer = buffer.slice(nlIdx + 2);
+            const upper = line.toUpperCase();
+
+            if (state === "AUTH_USER") {
+              state = "AUTH_PASS";
+              socket.write("334 UGFzc3dvcmQ6\r\n");
+            } else if (state === "AUTH_PASS") {
+              state = "CMD";
+              socket.write("235 2.7.0 Authentication successful\r\n");
+            } else if (upper.startsWith("EHLO") || upper.startsWith("HELO")) {
+              socket.write("250-fake.batchstop.local\r\n250 AUTH PLAIN LOGIN\r\n");
+            } else if (upper.startsWith("AUTH PLAIN")) {
+              socket.write("235 2.7.0 Authentication successful\r\n");
+            } else if (upper.startsWith("AUTH LOGIN")) {
+              state = "AUTH_USER";
+              socket.write("334 VXNlcm5hbWU6\r\n");
+            } else if (upper.startsWith("MAIL FROM:")) {
+              socket.write("250 2.1.0 OK\r\n");
+            } else if (upper.startsWith("RCPT TO:")) {
+              currentRcpt.push(line.slice(8).trim());
+              socket.write("250 2.1.5 OK\r\n");
+            } else if (upper === "DATA") {
+              state = "DATA";
+              socket.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+            } else if (upper === "QUIT") {
+              socket.write("221 2.0.0 Bye\r\n");
+              socket.end();
+              return;
+            } else {
+              socket.write("250 OK\r\n");
+            }
+          }
+        });
+      });
+
+      await new Promise<void>((resolve) => {
+        batchStopSmtpServer.listen(0, "127.0.0.1", () => resolve());
+      });
+      const smtpAddr = batchStopSmtpServer.address();
+      assert.ok(smtpAddr && typeof smtpAddr === "object");
+
+      try {
+        setSmtpEnv({
+          host: "127.0.0.1",
+          port: String(smtpAddr.port),
+          username: "local-ops@mindx.edu.vn",
+          password: "abcd efgh ijkl mnop",
+          from: "MindX Local <local-ops@mindx.edu.vn>",
+          useTls: "false",
+          trialTo: "owner.trial@mindx.edu.vn",
+          managerAllowlist: "mgr1@mindx.edu.vn, mgr2@mindx.edu.vn",
+        });
+
+        const routePrevRes = await batchPreviewRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-preview", {
+            centerCode: CENTER,
+            teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+          })
+        );
+        assert.equal(routePrevRes.status, 200);
+        const routePrevJson = (await routePrevRes.json()) as {
+          preview: ReturnType<typeof buildBatchTeacherEmailPreview>;
+        };
+        const callerBatchUuid = `batch_bug1_route_stop_${crypto.randomUUID()}`;
+
+        const sendPromise = batchSendRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-send", {
+            centerCode: CENTER,
+            teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+            previewToken: routePrevJson.preview.previewToken,
+            expectedPreviewDigest: routePrevJson.preview.previewDigest,
+            confirmSend: true,
+            confirmDuplicate: true,
+            batchUuid: callerBatchUuid,
+          })
+        );
+
+        // Wait until email #1 is actively in SMTP DATA on our loopback server
+        await firstMailInFlight;
+
+        // Operator clicks Stop button -> POST { action: "STOP", batchUuid }
+        const stopActionRes = await batchSendRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-send", {
+            action: "STOP",
+            batchUuid: callerBatchUuid,
+          })
+        );
+        assert.equal(stopActionRes.status, 200);
+        const stopActionJson = (await stopActionRes.json()) as {
+          success: boolean;
+          stopped: boolean;
+          batchUuid: string;
+        };
+        assert.equal(stopActionJson.success, true);
+        assert.equal(stopActionJson.stopped, true);
+        assert.equal(stopActionJson.batchUuid, callerBatchUuid);
+
+        // Let email #1 receive 250 OK; emails #2 & #3 must be skipped!
+        releaseFirstReply();
+        const batchSendRes = await sendPromise;
+        assert.equal(batchSendRes.status, 200);
+        const batchSendJson = (await batchSendRes.json()) as {
+          success: boolean;
+          result: Awaited<ReturnType<typeof sendBatchTeacherReminderEmails>>;
+        };
+        assert.equal(batchSendJson.success, false);
+        assert.equal(batchSendJson.result.batchUuid, callerBatchUuid);
+        assert.equal(batchSendJson.result.sentCount, 1);
+        assert.equal(batchSendJson.result.skippedCount, 2);
+        assert.equal(batchSendJson.result.stoppedEarly, true);
+        assert.equal(batchSendJson.result.errorCode, "BATCH_STOPPED_BY_OPERATOR");
+        assert.equal(batchSendJson.result.items?.[1]?.errorCode, "BATCH_STOPPED_BY_OPERATOR");
+        assert.equal(batchSendJson.result.items?.[2]?.errorCode, "BATCH_STOPPED_BY_OPERATOR");
+        assert.equal(
+          receivedBatchEnvelopes.length,
+          1,
+          "Loopback SMTP server must have received exactly 1 email before STOP halted emails #2 & #3"
+        );
+
+        // (ii-b) Pre-start race: STOP arrives right before batch-send starts -> 0 sent, 3 skipped, batchUuid cleaned up!
+        const racePrevRes = await batchPreviewRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-preview", {
+            centerCode: CENTER,
+            teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+          })
+        );
+        assert.equal(racePrevRes.status, 200);
+        const racePrevJson = (await racePrevRes.json()) as {
+          preview: ReturnType<typeof buildBatchTeacherEmailPreview>;
+        };
+        const preStopBatchUuid = `batch_bug1_prestop_${crypto.randomUUID()}`;
+        const preStopActionRes = await batchSendRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-send", {
+            action: "STOP",
+            batchUuid: preStopBatchUuid,
+          })
+        );
+        assert.equal(preStopActionRes.status, 200);
+
+        const raceSendRes = await batchSendRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-send", {
+            centerCode: CENTER,
+            teacherKeys: ["id:t-04", "id:t-05", "id:t-06"],
+            previewToken: racePrevJson.preview.previewToken,
+            expectedPreviewDigest: racePrevJson.preview.previewDigest,
+            confirmSend: true,
+            confirmDuplicate: true,
+            batchUuid: preStopBatchUuid,
+          })
+        );
+        assert.equal(raceSendRes.status, 200);
+        const raceSendJson = (await raceSendRes.json()) as {
+          success: boolean;
+          result: Awaited<ReturnType<typeof sendBatchTeacherReminderEmails>>;
+        };
+        assert.equal(raceSendJson.success, false);
+        assert.equal(raceSendJson.result.sentCount, 0);
+        assert.equal(raceSendJson.result.skippedCount, 3);
+        assert.equal(raceSendJson.result.stoppedEarly, true);
+        assert.equal(receivedBatchEnvelopes.length, 1, "Pre-start STOP must send 0 emails");
+
+        // (ii-c) Oversized batchUuid (>128 chars) rejected with HTTP 400
+        const hugeStopRes = await batchSendRoute.POST(
+          makeLocalJsonRequest("/api/admin-center/email/batch-send", {
+            action: "STOP",
+            batchUuid: "x".repeat(129),
+          })
+        );
+        assert.equal(hugeStopRes.status, 400);
+      } finally {
+        releaseFirstReply();
+        await new Promise<void>((resolve) => batchStopSmtpServer.close(() => resolve()));
+      }
     }
   );
 

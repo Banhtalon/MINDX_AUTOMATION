@@ -654,7 +654,8 @@ export async function evaluateAutoSyncTickOnce(
       prevSeenMs !== null && Number.isFinite(prevSeenMs) ? prevSeenMs : null;
 
     // Cold-restart recovery (only when caller did not explicitly pass lastSeenTickMs):
-    // fall back to the latest recorded auto-sync slot in SQLite (bounded by config.updatedAt when <= nowMs).
+    // fall back to the latest recorded auto-sync slot in SQLite (bounded by config.updatedAt when <= nowMs),
+    // or to config.updatedAt when 0 prior runs exist so the first missed slot after enabling is recorded.
     if (effectiveMissedStartMs === null && options?.lastSeenTickMs === undefined) {
       const latestRuns = adminCenterRepo.listAutoSyncRuns(centerCode, 1);
       if (latestRuns.length > 0) {
@@ -674,6 +675,11 @@ export async function evaluateAutoSyncTickOnce(
             startBound = cfgUpdatedMs;
           }
           effectiveMissedStartMs = startBound;
+        }
+      } else {
+        const cfgUpdatedMs = cfg.updatedAt ? Date.parse(cfg.updatedAt) : Number.NaN;
+        if (Number.isFinite(cfgUpdatedMs) && cfgUpdatedMs < nowMs) {
+          effectiveMissedStartMs = cfgUpdatedMs;
         }
       }
     }

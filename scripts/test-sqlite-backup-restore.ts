@@ -133,14 +133,68 @@ async function main() {
     assert.throws(() => browserMod.resolveTempSubmissionsDir(), /Security Exception/);
 
     const liveSymlinkEscape = path.join(tempRoot, "live-etc-link");
-    fs.symlinkSync("/etc", liveSymlinkEscape);
-    process.env.MINDX_TEMP_SUBMISSIONS_DIR = liveSymlinkEscape;
-    assert.throws(() => browserMod.resolveTempSubmissionsDir(), /Security Exception/);
+    const isWin32 = process.platform === "win32";
+    const winOutsideDir = process.env.SystemRoot || "C:\\Windows";
+    if (isWin32) {
+      fs.symlinkSync(winOutsideDir, liveSymlinkEscape, "junction");
+    } else {
+      fs.symlinkSync("/etc", liveSymlinkEscape);
+    }
+    try {
+      process.env.MINDX_TEMP_SUBMISSIONS_DIR = liveSymlinkEscape;
+      assert.throws(() => browserMod.resolveTempSubmissionsDir(), /Security Exception/);
+    } finally {
+      if (isWin32) {
+        fs.rmdirSync(liveSymlinkEscape);
+      } else {
+        fs.unlinkSync(liveSymlinkEscape);
+      }
+    }
 
     const danglingBrowserLink = path.join(tempRoot, "dangling-pw-link");
-    fs.symlinkSync("/etc/nonexistent-mindx-target", danglingBrowserLink);
-    process.env.MINDX_PLAYWRIGHT_AUTH_DIR = danglingBrowserLink;
-    assert.throws(() => browserMod.resolvePlaywrightAuthDir(), /Security Exception/);
+    if (isWin32) {
+      // On non-elevated Windows, test dangling link rejection via a real dangling directory junction
+      // (creating a junction requires no Administrator privilege; fall back gracefully only on EPERM).
+      let danglingLinkCreated = false;
+      let danglingIsJunction = false;
+      try {
+        fs.symlinkSync("/etc/nonexistent-mindx-target", danglingBrowserLink);
+        danglingLinkCreated = true;
+      } catch (err: any) {
+        if (err?.code !== "EPERM") throw err;
+        const ephemeralTarget = path.join(tempRoot, "ephemeral-dangling-target");
+        fs.mkdirSync(ephemeralTarget);
+        try {
+          fs.symlinkSync(ephemeralTarget, danglingBrowserLink, "junction");
+          danglingLinkCreated = true;
+          danglingIsJunction = true;
+        } catch (jErr: any) {
+          if (jErr?.code !== "EPERM") throw jErr;
+        } finally {
+          fs.rmdirSync(ephemeralTarget);
+        }
+      }
+      if (danglingLinkCreated) {
+        try {
+          process.env.MINDX_PLAYWRIGHT_AUTH_DIR = danglingBrowserLink;
+          assert.throws(() => browserMod.resolvePlaywrightAuthDir(), /Security Exception/);
+        } finally {
+          if (danglingIsJunction) {
+            fs.rmdirSync(danglingBrowserLink);
+          } else {
+            fs.unlinkSync(danglingBrowserLink);
+          }
+        }
+      }
+    } else {
+      fs.symlinkSync("/etc/nonexistent-mindx-target", danglingBrowserLink);
+      try {
+        process.env.MINDX_PLAYWRIGHT_AUTH_DIR = danglingBrowserLink;
+        assert.throws(() => browserMod.resolvePlaywrightAuthDir(), /Security Exception/);
+      } finally {
+        fs.unlinkSync(danglingBrowserLink);
+      }
+    }
 
     // Restore isolated overrides
     process.env.MINDX_PLAYWRIGHT_AUTH_DIR = tempPwAuthDir;
@@ -367,26 +421,59 @@ async function main() {
       assert.equal(res.errorCode, "INVALID_FILENAME");
     }
 
-    // 6b. Symlink rejection on .db and .meta.json
+    // 6b. Symlink / junction rejection on .db and .meta.json
     const outsideTarget = path.join(tempRoot, "outside_secret.db");
     fs.copyFileSync(concA.backupPath, outsideTarget);
     const symDbName = "symlink_attack.db";
-    fs.symlinkSync(outsideTarget, path.join(backupDir, symDbName));
-    fs.copyFileSync(concA.metaPath, path.join(backupDir, `${symDbName}.meta.json`));
-    const symRes = await backupMod.runSqliteRestoreDrill(symDbName);
-    assert.equal(symRes.ok, false);
-    assert.equal(symRes.errorCode, "SYMLINK_REJECTED");
-    // listSqliteBackups must also skip symlinks & incomplete .tmp files
+    const symDbPath = path.join(backupDir, symDbName);
+    let symLinkCreated = false;
+    let symLinkIsJunction = false;
+    try {
+      fs.symlinkSync(outsideTarget, symDbPath);
+      symLinkCreated = true;
+    } catch (err: any) {
+      if (process.platform !== "win32" || err?.code !== "EPERM") {
+        throw err;
+      }
+      // On non-elevated Windows, file symlinks throw EPERM — test real directory junction rejection instead!
+      try {
+        fs.symlinkSync(winOutsideDir, symDbPath, "junction");
+        symLinkCreated = true;
+        symLinkIsJunction = true;
+      } catch (jErr: any) {
+        if (jErr?.code !== "EPERM") throw jErr;
+      }
+    }
+
+    // listSqliteBackups must also skip symlinks/junctions & incomplete .tmp files
     fs.writeFileSync(path.join(backupDir, ".tmp-inprogress.db.tmp"), "partial");
     fs.writeFileSync(path.join(backupDir, "partial_artifact.db.tmp"), "partial");
-    const listedWithNoise = backupMod.listSqliteBackups();
-    assert.equal(
-      listedWithNoise.some((e) => e.fileName === symDbName || e.fileName.endsWith(".tmp")),
-      false,
-      "listSqliteBackups must skip symlinks and .tmp files"
-    );
-    fs.unlinkSync(path.join(backupDir, symDbName));
-    fs.unlinkSync(path.join(backupDir, `${symDbName}.meta.json`));
+    try {
+      if (symLinkCreated) {
+        fs.copyFileSync(concA.metaPath, path.join(backupDir, `${symDbName}.meta.json`));
+        const symRes = await backupMod.runSqliteRestoreDrill(symDbName);
+        assert.equal(symRes.ok, false);
+        assert.equal(symRes.errorCode, "SYMLINK_REJECTED");
+      }
+      const listedWithNoise = backupMod.listSqliteBackups();
+      assert.equal(
+        listedWithNoise.some((e) => e.fileName === symDbName || e.fileName.endsWith(".tmp")),
+        false,
+        "listSqliteBackups must skip symlinks and .tmp files"
+      );
+    } finally {
+      if (symLinkCreated) {
+        if (symLinkIsJunction) {
+          fs.rmdirSync(symDbPath);
+        } else {
+          fs.unlinkSync(symDbPath);
+        }
+      }
+      const symMetaPath = path.join(backupDir, `${symDbName}.meta.json`);
+      if (fs.existsSync(symMetaPath)) {
+        fs.unlinkSync(symMetaPath);
+      }
+    }
 
     // 6c. Missing metadata
     const missingMetaName = "missing_meta_case.db";

@@ -105,6 +105,23 @@ function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function generateClientBatchUuid(): string {
+  try {
+    if (
+      typeof globalThis !== "undefined" &&
+      globalThis.crypto &&
+      typeof globalThis.crypto.randomUUID === "function"
+    ) {
+      return `batch_${globalThis.crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fallback below when crypto.randomUUID is unavailable
+  }
+  return `batch_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
+}
+
 async function readStrictJson(res: Response): Promise<{
   ok: boolean;
   status: number;
@@ -1089,6 +1106,8 @@ function BatchTeacherEmailModal({
   const cappedKeys = useMemo(() => teacherKeys.slice(0, 30), [teacherKeys]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [activeBatchUuid, setActiveBatchUuid] = useState<string | null>(null);
   const [preview, setPreview] = useState<BatchPreviewResponseDto | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [confirmDuplicate, setConfirmDuplicate] = useState(false);
@@ -1103,6 +1122,7 @@ function BatchTeacherEmailModal({
     reason: string;
   } | null>(null);
   const previewSeqRef = React.useRef(0);
+  const activeBatchUuidRef = React.useRef<string | null>(null);
 
   const loadPreview = useCallback(async () => {
     const seq = ++previewSeqRef.current;
@@ -1226,6 +1246,10 @@ function BatchTeacherEmailModal({
 
   const handleConfirmBatchSend = async () => {
     if (!preview || !canSendBatch || sending) return;
+    const batchUuid = generateClientBatchUuid();
+    activeBatchUuidRef.current = batchUuid;
+    setActiveBatchUuid(batchUuid);
+    setStopping(false);
     setSending(true);
     setErrorText(null);
     try {
@@ -1238,6 +1262,7 @@ function BatchTeacherEmailModal({
           previewToken: preview.previewToken,
           expectedPreviewDigest: preview.previewDigest,
           confirmSend: true,
+          batchUuid,
           ...(confirmDuplicate ? { confirmDuplicate: true } : {}),
         }),
       });
@@ -1268,7 +1293,48 @@ function BatchTeacherEmailModal({
         err instanceof Error ? err.message : "Lỗi kết nối khi gửi lô email."
       );
     } finally {
+      activeBatchUuidRef.current = null;
+      setActiveBatchUuid(null);
+      setStopping(false);
       setSending(false);
+    }
+  };
+
+  const handleStopBatchSend = async () => {
+    const batchUuid = activeBatchUuidRef.current;
+    if (!sending || !batchUuid || stopping) return;
+    setStopping(true);
+    try {
+      const res = await fetch("/api/admin-center/email/batch-send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "STOP",
+          batchUuid,
+        }),
+      });
+      const { ok, status, data } = await readStrictJson(res);
+      if (!ok) {
+        setErrorText(
+          String(
+            data.error ||
+              data.message ||
+              `Không thể gửi lệnh dừng lô email (HTTP ${status}).`
+          )
+        );
+        if (activeBatchUuidRef.current === batchUuid) {
+          setStopping(false);
+        }
+      }
+    } catch (err: unknown) {
+      setErrorText(
+        err instanceof Error
+          ? err.message
+          : "Lỗi kết nối khi gửi lệnh dừng lô email."
+      );
+      if (activeBatchUuidRef.current === batchUuid) {
+        setStopping(false);
+      }
     }
   };
 
@@ -1301,6 +1367,19 @@ function BatchTeacherEmailModal({
                 className="neo-btn-neutral inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-extrabold disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Làm mới
+              </button>
+            )}
+            {sending && !sendResult && (
+              <button
+                type="button"
+                data-testid="admin-batch-stop-send-btn"
+                disabled={stopping || !activeBatchUuid}
+                onClick={() => void handleStopBatchSend()}
+                title="Dừng gửi các email còn lại trong đợt này (không thu hồi email đã gửi)"
+                className="neo-btn-danger mindx-dark-keep inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer"
+              >
+                {stopping && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {stopping ? "Đang dừng lô..." : "🛑 Dừng gửi ngay"}
               </button>
             )}
             {!sendResult && (
@@ -1414,6 +1493,15 @@ function BatchTeacherEmailModal({
                   </span>
                 )}
               </div>
+
+              {sendResult.errorMessage && (
+                <div
+                  data-testid="admin-batch-result-message"
+                  className="text-xs font-semibold text-rose-800 dark:text-rose-200"
+                >
+                  {sendResult.errorMessage}
+                </div>
+              )}
 
               {Array.isArray(sendResult.items) && sendResult.items.length > 0 && (
                 <div className="overflow-x-auto rounded-xl border-2 border-[#0f172a] dark:border-slate-500">

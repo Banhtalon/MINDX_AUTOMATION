@@ -16426,6 +16426,31 @@ const FINALIZABLE_GOOGLE_FORM_STATUSES = new Set<
   Exclude<GoogleFormSubmissionStatus, "PENDING" | "SUBMITTING">
 >(["SUCCESS", "FAILED", "UNKNOWN", "CANCELLED_NOT_STARTED", "SIMULATED", "DRY_RUN_OK"]);
 
+function computeGoogleFormBatchStatusFromRows(
+  submissions: Array<{ status: GoogleFormSubmissionStatus }>
+): GoogleFormBatchStatus {
+  if (submissions.length === 0) return "COMPLETED";
+  let ok = 0;
+  let failed = 0;
+  let unknown = 0;
+  let cancelled = 0;
+  for (const s of submissions) {
+    if (s.status === "SUCCESS" || s.status === "DRY_RUN_OK" || s.status === "SIMULATED") {
+      ok += 1;
+    } else if (s.status === "FAILED") {
+      failed += 1;
+    } else if (s.status === "UNKNOWN") {
+      unknown += 1;
+    } else if (s.status === "CANCELLED_NOT_STARTED") {
+      cancelled += 1;
+    }
+  }
+  if (ok === submissions.length) return "COMPLETED";
+  if (cancelled > 0 && ok === 0 && failed === 0 && unknown === 0) return "CANCELLED";
+  if (failed === submissions.length) return "FAILED";
+  return "PARTIAL";
+}
+
 export const googleFormRepo = {
   // ------------------------------------------
   // Profiles & Mappings
@@ -18031,6 +18056,194 @@ export const googleFormRepo = {
       return db
         .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
         .get(cleanUuid) as GoogleFormSubmissionRecord;
+    });
+  },
+
+  /**
+   * Recovers orphaned `SUBMITTING` rows (left behind after a process crash/restart)
+   * by transitioning them atomically to `UNKNOWN` while preserving the partial unique
+   * duplicate lock and `outbound_dispatch_guard` watermarks. Also cancels leftover `PENDING`
+   * siblings and finalizes parent batches that are no longer actively executing.
+   */
+  recoverOrphanedSubmittingSubmissions(opts?: {
+    excludeSubmissionUuids?: string[];
+    excludeBatchIds?: string[];
+    submissionUuid?: string;
+    note?: string;
+    nowIso?: string;
+  }): {
+    recoveredSubmissions: GoogleFormSubmissionRecord[];
+    cancelledPendingCount: number;
+    updatedBatchIds: string[];
+  } {
+    const db = getDb();
+    const targetUuid =
+      typeof opts?.submissionUuid === "string" ? opts.submissionUuid.trim() : "";
+
+    // Fast read-only short-circuit: 0 write locks / 0 SQLite writes when no SUBMITTING rows exist.
+    const anySubmitting = targetUuid
+      ? db
+          .prepare(
+            `SELECT 1 FROM google_form_submissions WHERE submissionUuid = ? AND status = 'SUBMITTING' LIMIT 1`
+          )
+          .get(targetUuid)
+      : db
+          .prepare(`SELECT 1 FROM google_form_submissions WHERE status = 'SUBMITTING' LIMIT 1`)
+          .get();
+    if (!anySubmitting) {
+      return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
+    }
+
+    const excludeUuidSet = new Set(
+      (opts?.excludeSubmissionUuids ?? []).map((u) => String(u || "").trim()).filter(Boolean)
+    );
+    const excludeBatchSet = new Set(
+      (opts?.excludeBatchIds ?? []).map((b) => String(b || "").trim()).filter(Boolean)
+    );
+    const nowIso =
+      typeof opts?.nowIso === "string" && opts.nowIso.trim()
+        ? opts.nowIso.trim()
+        : new Date().toISOString();
+    const extraNote =
+      typeof opts?.note === "string" && opts.note.trim()
+        ? sanitizeGoogleFormText(opts.note, 500)
+        : "";
+
+    return runImmediateTransaction(db, () => {
+      const candidates = (
+        targetUuid
+          ? db
+              .prepare(
+                `SELECT * FROM google_form_submissions WHERE submissionUuid = ? AND status = 'SUBMITTING' ORDER BY id ASC`
+              )
+              .all(targetUuid)
+          : db
+              .prepare(
+                `SELECT * FROM google_form_submissions WHERE status = 'SUBMITTING' ORDER BY id ASC`
+              )
+              .all()
+      ) as GoogleFormSubmissionRecord[];
+
+      const orphaned = candidates.filter(
+        (row) => !excludeUuidSet.has(row.submissionUuid) && !excludeBatchSet.has(row.batchId)
+      );
+      if (orphaned.length === 0) {
+        return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
+      }
+
+      const baseRecoveryMsg =
+        "[RECOVERY_ORPHANED_SUBMITTING] Tiến trình gửi Form trước đó đã dừng đột ngột khi đang gửi. Đã tự động chuyển sang UNKNOWN và giữ khóa chống nộp trùng để giáo viên đối chiếu thủ công.";
+      const recoveryLine = extraNote
+        ? `${baseRecoveryMsg} [Ghi chú]: ${extraNote}`
+        : baseRecoveryMsg;
+
+      const recoveredUuids: string[] = [];
+      const affectedBatchIds = new Set<string>();
+
+      const updateRowStmt = db.prepare(`
+        UPDATE google_form_submissions
+        SET status = 'UNKNOWN',
+            message = ?,
+            updatedAt = datetime('now','localtime')
+        WHERE submissionUuid = ?
+          AND status = 'SUBMITTING'
+      `);
+
+      for (const row of orphaned) {
+        const nextMessage = row.message
+          ? `${row.message}\n${recoveryLine}`.slice(0, 1500)
+          : recoveryLine.slice(0, 1500);
+        const res = updateRowStmt.run(nextMessage, row.submissionUuid);
+        if (res.changes === 1) {
+          recoveredUuids.push(row.submissionUuid);
+          affectedBatchIds.add(row.batchId);
+        }
+      }
+
+      if (recoveredUuids.length === 0) {
+        return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
+      }
+
+      let cancelledPendingCount = 0;
+      const updatedBatchIds: string[] = [];
+      const cancelPendingReason =
+        "[RECOVERY_ORPHANED_BATCH] Lô nộp Form trước đó đã dừng đột ngột trước khi bắt đầu dòng này.";
+
+      for (const batchId of affectedBatchIds) {
+        const remainingSubmitting = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM google_form_submissions WHERE batchId = ? AND status = 'SUBMITTING'`
+          )
+          .get(batchId) as { cnt?: number } | undefined;
+        const stillHasSubmitting = Number(remainingSubmitting?.cnt ?? 0) > 0;
+
+        if (!stillHasSubmitting && !excludeBatchSet.has(batchId)) {
+          const cancelRes = db
+            .prepare(`
+              UPDATE google_form_submissions
+              SET status = 'CANCELLED_NOT_STARTED',
+                  message = ?,
+                  updatedAt = datetime('now','localtime')
+              WHERE batchId = ?
+                AND status = 'PENDING'
+            `)
+            .run(cancelPendingReason, batchId);
+          cancelledPendingCount += cancelRes.changes;
+        }
+
+        const batchSubs = db
+          .prepare(`SELECT status FROM google_form_submissions WHERE batchId = ? ORDER BY id ASC`)
+          .all(batchId) as Array<{ status: GoogleFormSubmissionStatus }>;
+        const completedRows = batchSubs.filter(
+          (s) => s.status !== "PENDING" && s.status !== "SUBMITTING"
+        ).length;
+
+        const batchRecord = db
+          .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+          .get(batchId) as GoogleFormBatchRecord | undefined;
+
+        if (batchRecord) {
+          if (
+            !stillHasSubmitting &&
+            !excludeBatchSet.has(batchId) &&
+            (batchRecord.status === "RUNNING" || batchRecord.status === "APPROVED")
+          ) {
+            const nextStatus = computeGoogleFormBatchStatusFromRows(batchSubs);
+            db.prepare(`
+              UPDATE google_form_batches
+              SET status = ?,
+                  completedRows = ?,
+                  finishedAt = COALESCE(finishedAt, ?),
+                  updatedAt = datetime('now','localtime')
+              WHERE batchId = ?
+            `).run(nextStatus, completedRows, nowIso, batchId);
+            updatedBatchIds.push(batchId);
+          } else {
+            db.prepare(`
+              UPDATE google_form_batches
+              SET completedRows = ?,
+                  updatedAt = datetime('now','localtime')
+              WHERE batchId = ?
+            `).run(completedRows, batchId);
+            updatedBatchIds.push(batchId);
+          }
+        }
+      }
+
+      const recoveredSubmissions = recoveredUuids
+        .map(
+          (u) =>
+            db
+              .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+              .get(u) as GoogleFormSubmissionRecord | undefined
+        )
+        .filter((r): r is GoogleFormSubmissionRecord => r !== undefined);
+
+      return {
+        recoveredSubmissions,
+        cancelledPendingCount,
+        updatedBatchIds,
+      };
     });
   },
 };

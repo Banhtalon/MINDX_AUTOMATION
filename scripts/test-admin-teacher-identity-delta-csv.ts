@@ -1588,8 +1588,11 @@ async function main() {
       assert.equal(i3Confirmed.canSendEmail, true);
       assert.equal(i3Confirmed.lmsTeacherId, "tid_3");
 
-      // Directory resync with incomplete directory -> preserves directory rows AND blocks email!
+      // Directory resync with incomplete directory -> preserves directory rows, forces PARTIAL, keeps snapshot & blocks email!
       resetAdminScanProgressForTest();
+      const snapIdBeforeIncompleteTidc07 =
+        adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId;
+      assert.ok(snapIdBeforeIncompleteTidc07);
       const scanDirIncomplete = await scanAdminCenterClasses({
         scope: "ALL",
         centerCode: "205ALHP",
@@ -1602,6 +1605,12 @@ async function main() {
           error: "Truncated page 2",
         },
       });
+      assert.equal(scanDirIncomplete.status, "PARTIAL");
+      assert.equal(
+        adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId,
+        snapIdBeforeIncompleteTidc07,
+        "Incomplete directory must NOT create a new snapshot"
+      );
       assert.equal(scanDirIncomplete.overview.directoryStatus?.directoryComplete, false);
       assert.equal(
         adminCenterRepo.listTeacherDirectory("205ALHP").length,
@@ -2358,6 +2367,73 @@ async function main() {
       );
       assert.equal(emptyDirRes.overview.directoryStatus?.directoryComplete, false);
       assert.notEqual(emptyDirRes.status, "COMPLETED");
+
+      // 9f-2 (BUG #6): Incomplete teacher directory (`directoryComplete=false`, 0 teachers + error)
+      // when classes succeed 100% MUST mark run PARTIAL (never COMPLETED), keep latest snapshot UNCHANGED,
+      // preserve cached teacher directory, and NEVER prune classes!
+      resetAdminScanProgressForTest();
+      const baselineSnapBeforeBug6 = adminCenterRepo.getLatestScanSnapshot("205ALHP");
+      assert.ok(baselineSnapBeforeBug6, "Precondition: valid previous snapshot baseline exists");
+      const snapCountBeforeBug6 = adminCenterRepo.listScanSnapshots("205ALHP").length;
+      assert.ok(
+        adminCenterRepo.findClass("VT-STALE-P28"),
+        "Precondition: VT-STALE-P28 exists before incomplete-directory scan"
+      );
+
+      const incompleteDirBug6Res = await scanAdminCenterClasses({
+        scope: "ALL",
+        centerCode: "205ALHP",
+        isBackgroundAutoSync: false,
+        teachingDeps: verifiedEmptyDeps as any,
+        lmsBundleOverride: {
+          discoveredClasses: [
+            { lmsClassId: "lms_act_p28", classCode: "VT-ACT-P28", courseName: "JSB", status: "RUNNING", startDate: "", endDate: "", mainTeacher: "GV A", assistantTeacher: "" },
+          ],
+          perClass: new Map([
+            ["VT-ACT-P28", { classByIdData: activePayloadP28, submissionGqlData: { lessons: [], students: [], submissions: [] }, studentWorks: [] }],
+          ]),
+          stoppedEarly: false,
+          discoveryComplete: true,
+        },
+        lmsDirectoryOverride: {
+          teachers: [],
+          directoryComplete: false,
+          pagesFetched: 0,
+          error: "LMS_TEACHER_DIRECTORY_503_TRUNCATED",
+        },
+      });
+      assert.equal(
+        incompleteDirBug6Res.status,
+        "PARTIAL",
+        `BUG #6: directoryComplete=false MUST force PARTIAL (not COMPLETED), got ${incompleteDirBug6Res.status}`
+      );
+      assert.equal(incompleteDirBug6Res.success, false);
+      assert.ok(
+        (incompleteDirBug6Res.warnings || []).some((w) =>
+          w.includes("LMS_TEACHER_DIRECTORY_503_TRUNCATED")
+        ),
+        "BUG #6: directoryComplete=false error MUST be pushed into runWarnings"
+      );
+      assert.equal(
+        adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId,
+        baselineSnapBeforeBug6.snapshotId,
+        "BUG #6: directoryComplete=false MUST NOT create a new snapshot (previous baseline stays intact)"
+      );
+      assert.equal(
+        adminCenterRepo.listScanSnapshots("205ALHP").length,
+        snapCountBeforeBug6,
+        "BUG #6: snapshot count must remain unchanged when directoryComplete=false"
+      );
+      assert.equal(
+        adminCenterRepo.listTeacherDirectory("205ALHP").length,
+        1,
+        "BUG #6: cached teacher directory must remain intact"
+      );
+      assert.equal(incompleteDirBug6Res.overview.directoryStatus?.directoryComplete, false);
+      assert.ok(
+        adminCenterRepo.findClass("VT-STALE-P28"),
+        "BUG #6: directoryComplete=false MUST NOT prune existing classes"
+      );
 
       // 9g. P3 polish: NFD "Có mặt" -> PRESENT, id+username same-teacher dedup != MULTI_TEACHER, 0-row TEACHING_ONLY -> PARTIAL
       const p3Rec = computeAdminClassAudits({

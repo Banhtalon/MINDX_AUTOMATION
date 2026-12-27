@@ -4,7 +4,10 @@ import {
   toGoogleFormBatchDto,
   toGoogleFormSubmissionDto,
 } from "@/lib/db/sqlite";
-import { submitGoogleFormBatch } from "@/lib/google-form/form-submitter";
+import {
+  recoverOrphanedGoogleFormSubmittingRowsIfIdle,
+  submitGoogleFormBatch,
+} from "@/lib/google-form/form-submitter";
 import {
   isGoogleFormExecutionMode,
   MAX_GOOGLE_FORM_STUDENTS_PER_BATCH,
@@ -31,6 +34,7 @@ export async function GET(req: Request) {
   }
 
   try {
+    recoverOrphanedGoogleFormSubmittingRowsIfIdle();
     const url = new URL(req.url);
     const batchId = url.searchParams.get("batchId")?.trim() || "";
     if (!batchId) {
@@ -137,6 +141,7 @@ export async function POST(req: Request) {
       );
     }
 
+    recoverOrphanedGoogleFormSubmittingRowsIfIdle();
     const result = await submitGoogleFormBatch({
       executionMode: body.executionMode,
       profileId,

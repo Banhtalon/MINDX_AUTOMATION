@@ -38,6 +38,11 @@ function buildMultiPageFormHtml(opts: {
     | "normal_custom_confirm"
     | "bare_disappear"
     | "post_submit_login_redirect"
+    | "post_submit_captcha"
+    | "scroll_stop"
+    | "scroll_guard_lock"
+    | "scroll_fail"
+    | "slow_confirm"
     | "network_drop"
     | "duplicate_question"
     | "missing_option"
@@ -112,7 +117,7 @@ function buildMultiPageFormHtml(opts: {
         <div role="heading" class="M7eMe">Hình thức học hôm nay *</div>
         ${radioOptionHtml}
       </div>
-      <div role="button" tabindex="0" onclick="submitMockForm()">Gửi</div>
+      <div role="button" id="submitBtn" tabindex="0" onclick="submitMockForm()">Gửi</div>
     </div>
   </div>
 
@@ -121,6 +126,7 @@ function buildMultiPageFormHtml(opts: {
   <script>
     let selectedCampus = "";
     let selectedRadio = "";
+    const formMode = "${mode}";
 
     function toggleCampusMenu() {
       const menu = document.getElementById("campusMenu");
@@ -142,6 +148,29 @@ function buildMultiPageFormHtml(opts: {
       });
       el.setAttribute("aria-checked", "true");
       selectedRadio = el.getAttribute("aria-label") || el.textContent.trim();
+
+      if (formMode === "scroll_stop" || formMode === "scroll_guard_lock") {
+        const btn = document.getElementById("submitBtn");
+        const parent = btn && btn.parentNode;
+        if (btn && parent) {
+          setTimeout(() => {
+            if (btn.parentNode) btn.parentNode.removeChild(btn);
+          }, 300);
+          setTimeout(async () => {
+            try {
+              await fetch("/forms/d/e/${formId}/scroll-trigger", { method: "POST" });
+            } catch {}
+            parent.appendChild(btn);
+          }, 900);
+        }
+      } else if (formMode === "scroll_fail") {
+        const btn = document.getElementById("submitBtn");
+        if (btn) {
+          setTimeout(() => {
+            if (btn.parentNode) btn.parentNode.removeChild(btn);
+          }, 300);
+        }
+      }
     }
 
     function goPage2() {
@@ -161,13 +190,19 @@ function buildMultiPageFormHtml(opts: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const mode = "${mode}";
-      if (mode === "bare_disappear") {
+      if (formMode === "bare_disappear") {
         document.getElementById("form-wrapper").innerHTML = "";
         return;
       }
-      if (mode === "post_submit_login_redirect") {
+      if (formMode === "post_submit_login_redirect") {
         window.location.href = "/ServiceLogin?continue=after_submit";
+        return;
+      }
+      if (formMode === "post_submit_captcha") {
+        const fw = document.getElementById("form-wrapper");
+        if (fw) fw.style.display = "none";
+        document.getElementById("confirm-slot").innerHTML =
+          '<div data-captcha-blocked="true"><iframe src="https://www.google.com/recaptcha/api2/anchor?k=post-submit" title="reCAPTCHA"></iframe></div>';
         return;
       }
       if (res.ok) {
@@ -283,9 +318,16 @@ function startMockGoogleFormServer(): Promise<{
   submissions: RecordedSubmission[];
   requestCount: () => number;
   resetCounts: () => void;
+  setScrollTriggerHandler: (formId: string, handler: (() => void) | null) => void;
+  armSlowFormResponseGate: () => { arrived: Promise<void>; release: () => void };
 }> {
   const submissions: RecordedSubmission[] = [];
   let totalRequests = 0;
+  const scrollTriggerHandlers = new Map<string, () => void>();
+  let slowResponseGate: {
+    notifyArrived: () => void;
+    waitRelease: Promise<void>;
+  } | null = null;
 
   const server = http.createServer((req, res) => {
     totalRequests += 1;
@@ -300,6 +342,18 @@ function startMockGoogleFormServer(): Promise<{
           <input type="email" name="identifier" placeholder="Email Google" />
         </div>
       </body></html>`);
+      return;
+    }
+
+    const scrollTriggerMatch = pathname.match(/^\/forms\/d\/e\/([A-Za-z0-9_-]+)\/scroll-trigger\/?$/);
+    if (req.method === "POST" && scrollTriggerMatch) {
+      const formId = scrollTriggerMatch[1];
+      const handler = scrollTriggerHandlers.get(formId);
+      if (handler) {
+        handler();
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -330,6 +384,11 @@ function startMockGoogleFormServer(): Promise<{
         form_multi_ok: "normal_custom_confirm",
         form_bare_disappear: "bare_disappear",
         form_post_submit_login_redirect: "post_submit_login_redirect",
+        form_post_submit_captcha: "post_submit_captcha",
+        form_scroll_stop: "scroll_stop",
+        form_scroll_guard_lock: "scroll_guard_lock",
+        form_scroll_fail: "scroll_fail",
+        form_slow_confirm: "slow_confirm",
         form_network_drop: "network_drop",
         form_duplicate_question: "duplicate_question",
         form_missing_option: "missing_option",
@@ -362,9 +421,19 @@ function startMockGoogleFormServer(): Promise<{
         } catch {
           bodyObj = {};
         }
-        submissions.push({ formId, body: bodyObj });
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ recorded: true, formId }));
+        const finish = () => {
+          submissions.push({ formId, body: bodyObj });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ recorded: true, formId }));
+        };
+        if (formId === "form_slow_confirm" && slowResponseGate) {
+          const gate = slowResponseGate;
+          slowResponseGate = null;
+          gate.notifyArrived();
+          void gate.waitRelease.then(finish);
+          return;
+        }
+        finish();
       });
       return;
     }
@@ -388,6 +457,22 @@ function startMockGoogleFormServer(): Promise<{
         requestCount: () => totalRequests,
         resetCounts: () => {
           totalRequests = 0;
+        },
+        setScrollTriggerHandler: (formId, handler) => {
+          if (handler) scrollTriggerHandlers.set(formId, handler);
+          else scrollTriggerHandlers.delete(formId);
+        },
+        armSlowFormResponseGate: () => {
+          let notifyArrived!: () => void;
+          let release!: () => void;
+          const arrived = new Promise<void>((r) => {
+            notifyArrived = r;
+          });
+          const waitRelease = new Promise<void>((r) => {
+            release = r;
+          });
+          slowResponseGate = { notifyArrived, waitRelease };
+          return { arrived, release };
         },
       });
     });
@@ -423,6 +508,8 @@ async function run() {
     const {
       simulateGoogleFormBatch,
       submitGoogleFormBatch,
+      isGoogleFormSubmissionActiveInProcess,
+      recoverOrphanedGoogleFormSubmittingRowsIfIdle,
       GOOGLE_FORM_SCREENSHOT_UUID_REGEX,
       isValidPngBuffer,
     } = await import("../src/lib/google-form/form-submitter");
@@ -433,6 +520,7 @@ async function run() {
       lockOutboundDispatchForRestore,
       readDbOutboundWatermarksReadOnly,
       reconcileAndUnlockOutboundDispatch,
+      recordOutboundDispatchWatermark,
     } = await import("../src/lib/db/sqlite-backup");
     const { hashRequestIdempotencyKey } = await import("../src/lib/google-form/idempotency");
     const { taskQueue } = await import("../src/lib/queue/task-queue");
@@ -2000,6 +2088,665 @@ async function run() {
     assert.equal(googleFormRepo.listMappings(secondarySaved.profile.id).length, 0);
     check("T15 (P3-1): Hidden-Page-1 visible-Page-2 confirmation guard & profile-scoped DELETE /api/google-form/mappings");
 
+    // =========================================================================
+    // T16 (BUG #2): Post-submit CAPTCHA immediately stops batch (row 1 UNKNOWN [CAPTCHA_BLOCKED], row 2 CANCELLED_NOT_STARTED, only 1 POST!)
+    // =========================================================================
+    await setMockForm("form_post_submit_captcha");
+    const stuCapPost1 = {
+      lmsStudentId: "stu_b2_cap_1",
+      studentName: "Nguyễn Hải Đăng",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const stuCapPost2 = {
+      lmsStudentId: "stu_b2_cap_2",
+      studentName: "Nguyễn Ngọc Diệp",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const simB2 = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuCapPost1, stuCapPost2],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simB2.ok, true);
+    assert.ok(simB2.approvedSnapshotHash);
+
+    const postsBeforeB2 = mockServer.submissions.filter(
+      (s) => s.formId === "form_post_submit_captcha"
+    ).length;
+    const b2Res = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuCapPost1, stuCapPost2],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-bug2-post-captcha",
+      expectedApprovedSnapshotHash: simB2.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      confirmationTimeoutMs: 2500,
+      waitForCompletion: true,
+    });
+    assert.equal(b2Res.ok, true);
+    const postsAfterB2 = mockServer.submissions.filter(
+      (s) => s.formId === "form_post_submit_captcha"
+    ).length;
+    assert.equal(
+      postsAfterB2 - postsBeforeB2,
+      1,
+      "BUG #2: Post-submit CAPTCHA MUST abort batch immediately so mock server receives ONLY 1 submit POST!"
+    );
+    assert.equal(b2Res.submissions[0].status, "UNKNOWN");
+    assert.match(b2Res.submissions[0].message, /\[CAPTCHA_BLOCKED\]/);
+    assert.equal(
+      b2Res.submissions[1].status,
+      "CANCELLED_NOT_STARTED",
+      "BUG #2: Remaining students MUST be marked CANCELLED_NOT_STARTED!"
+    );
+    assert.match(b2Res.submissions[1].message, /\[CAPTCHA_BLOCKED\]/);
+    check("T16 (BUG #2): Post-submit CAPTCHA breaks wait immediately, locks row 1 UNKNOWN [CAPTCHA_BLOCKED] & cancels row 2 with only 1 POST");
+
+    // =========================================================================
+    // T17 (BUG #3): Scroll-before-SUBMITTING + re-check stop/guard after scroll + no WATERMARK_LAG on scroll timeout
+    // =========================================================================
+    // 17a-1: Emergency stop fired DURING submitBtn.scrollIntoViewIfNeeded -> 0 POSTs, CANCELLED_NOT_STARTED, guard stays ALLOWED!
+    await setMockForm("form_scroll_stop");
+    const stuB3Stop = {
+      lmsStudentId: "stu_b3_scroll_stop",
+      studentName: "Phạm Minh Quân",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const simB3Stop = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuB3Stop],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simB3Stop.ok, true);
+    assert.ok(simB3Stop.approvedSnapshotHash);
+
+    mockServer.setScrollTriggerHandler("form_scroll_stop", () => {
+      taskQueue.stopQueue();
+    });
+    const postsBeforeB3Stop = mockServer.submissions.filter(
+      (s) => s.formId === "form_scroll_stop"
+    ).length;
+    const b3StopRes = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuB3Stop],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-bug3a-scroll-stop",
+      expectedApprovedSnapshotHash: simB3Stop.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      preSubmitDelayMsForTest: 550,
+      waitForCompletion: true,
+    });
+    mockServer.setScrollTriggerHandler("form_scroll_stop", null);
+    taskQueue.resumeQueue();
+    assert.equal(b3StopRes.ok, true);
+    const postsAfterB3Stop = mockServer.submissions.filter(
+      (s) => s.formId === "form_scroll_stop"
+    ).length;
+    assert.equal(
+      postsAfterB3Stop - postsBeforeB3Stop,
+      0,
+      "BUG #3a: Emergency stop during scroll MUST result in 0 POST submits!"
+    );
+    assert.equal(
+      b3StopRes.submissions[0].status,
+      "CANCELLED_NOT_STARTED",
+      "BUG #3a: Row stopped during scroll MUST be CANCELLED_NOT_STARTED!"
+    );
+    assert.equal(
+      checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status,
+      "ALLOWED",
+      "BUG #3a: Guard MUST stay ALLOWED (no premature watermark bump before scroll)!"
+    );
+
+    // 17a-2: Guard lock triggered DURING submitBtn.scrollIntoViewIfNeeded -> 0 POSTs, CANCELLED_NOT_STARTED!
+    await setMockForm("form_scroll_guard_lock");
+    const stuB3Guard = {
+      lmsStudentId: "stu_b3_scroll_guard",
+      studentName: "Vũ Khánh Linh",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const simB3Guard = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuB3Guard],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simB3Guard.ok, true);
+    assert.ok(simB3Guard.approvedSnapshotHash);
+
+    mockServer.setScrollTriggerHandler("form_scroll_guard_lock", () => {
+      lockOutboundDispatchForRestore(
+        { reason: "Guard locked during scrollIntoViewIfNeeded test" },
+        { dataDir: tempRoot }
+      );
+    });
+    const postsBeforeB3Guard = mockServer.submissions.filter(
+      (s) => s.formId === "form_scroll_guard_lock"
+    ).length;
+    const b3GuardRes = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuB3Guard],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-bug3a-scroll-guard",
+      expectedApprovedSnapshotHash: simB3Guard.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      preSubmitDelayMsForTest: 550,
+      waitForCompletion: true,
+    });
+    mockServer.setScrollTriggerHandler("form_scroll_guard_lock", null);
+    assert.equal(b3GuardRes.ok, true);
+    assert.equal(
+      mockServer.submissions.filter((s) => s.formId === "form_scroll_guard_lock").length -
+        postsBeforeB3Guard,
+      0,
+      "BUG #3a (guard): Guard lock during scroll MUST result in 0 POST submits!"
+    );
+    assert.equal(b3GuardRes.submissions[0].status, "CANCELLED_NOT_STARTED");
+    assert.match(b3GuardRes.submissions[0].message, /\[OUTBOUND_DISPATCH_LOCKED\]/);
+    assert.equal(checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status, "LOCKED");
+    reconcileAndUnlockOutboundDispatch(
+      {
+        reconciledBy: "test-operator",
+        confirmReconciled: true,
+        watermarks: readDbOutboundWatermarksReadOnly({ dataDir: tempRoot }),
+      },
+      { dataDir: tempRoot }
+    );
+    assert.equal(checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status, "ALLOWED");
+
+    // 17b: Scroll timeout/failure before click -> 0 POSTs, row FAILED, guard MUST STAY ALLOWED (NOT WATERMARK_LAG!)
+    await setMockForm("form_scroll_fail");
+    const stuB3Fail = {
+      lmsStudentId: "stu_b3_scroll_fail",
+      studentName: "Đinh Tuấn Kiệt",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const simB3Fail = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuB3Fail],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simB3Fail.ok, true);
+    assert.ok(simB3Fail.approvedSnapshotHash);
+
+    const postsBeforeB3Fail = mockServer.submissions.filter(
+      (s) => s.formId === "form_scroll_fail"
+    ).length;
+    const b3FailRes = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuB3Fail],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-bug3b-scroll-fail",
+      expectedApprovedSnapshotHash: simB3Fail.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      preSubmitDelayMsForTest: 550,
+      submitScrollTimeoutMsForTest: 1500,
+      waitForCompletion: true,
+    });
+    assert.equal(b3FailRes.ok, true);
+    assert.equal(
+      mockServer.submissions.filter((s) => s.formId === "form_scroll_fail").length -
+        postsBeforeB3Fail,
+      0,
+      "BUG #3b: Scroll timeout MUST result in 0 POST submits!"
+    );
+    assert.equal(b3FailRes.submissions[0].status, "FAILED");
+    assert.equal(
+      checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status,
+      "ALLOWED",
+      "BUG #3b: Scroll timeout before click MUST NOT trigger WATERMARK_LAG!"
+    );
+    check(
+      "T17 (BUG #3): Scroll precedes SUBMITTING/watermark bump; stop & guard re-checked post-scroll; scroll failure keeps guard ALLOWED"
+    );
+
+    // =========================================================================
+    // T18 (BUG #4): Orphaned SUBMITTING recovery (history/simulate + direct reconcile) & active in-flight 409 guard
+    // =========================================================================
+    await setMockForm("form_multi_ok");
+    const activeProf = googleFormRepo.getActiveProfile()!;
+    const makeCrashedSubmittingBatch = (
+      students: Array<typeof studentA>,
+      suffix: string
+    ) => {
+      const created = googleFormRepo.createBatchWithRows({
+        batch: {
+          profileId: activeProf.id,
+          formId: "form_multi_ok",
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+          configVersion: activeProf.configVersion,
+          periodKey: "2026-W52",
+          executionMode: "production",
+          approvedSnapshotHash: `crashed-hash-${suffix}`,
+          approvedPayloadJson: "{}",
+          status: "RUNNING",
+        },
+        rows: students.map((s) => ({
+          actualClassId: s.actualClassId,
+          actualClassCode: s.actualClassCode,
+          obligationClassId: s.obligationClassId,
+          lmsStudentId: s.lmsStudentId,
+          studentName: s.studentName,
+        })),
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) throw new Error("Failed to seed crashed batch");
+      const trans = googleFormRepo.transitionSubmissionToSubmitting(
+        created.submissions[0].submissionUuid
+      );
+      assert.equal(trans.ok, true);
+      const wm = readDbOutboundWatermarksReadOnly({ dataDir: tempRoot });
+      recordOutboundDispatchWatermark(
+        {
+          formSubmissionMaxId: wm.formSubmissionMaxId,
+          formSubmissionCount: wm.formSubmissionCount,
+          formLastSubmittedAt: new Date().toISOString(),
+        },
+        { dataDir: tempRoot }
+      );
+      return created;
+    };
+
+    // 18a: Crash recovery via GET /history -> SUBMITTING becomes UNKNOWN, sibling PENDING -> CANCELLED_NOT_STARTED,
+    //      duplicate lock stays active, reconcile succeeds (200) & resyncs watermark + unlocks re-approval!
+    const stuOrphanA1 = {
+      ...studentA,
+      lmsStudentId: "stu_b4_orphan_a1",
+      studentName: "Lê Minh Triết",
+    };
+    const stuOrphanA2 = {
+      ...studentA,
+      lmsStudentId: "stu_b4_orphan_a2",
+      studentName: "Lê Bảo Hân",
+    };
+    const crashedA = makeCrashedSubmittingBatch([stuOrphanA1, stuOrphanA2], "a");
+
+    const histAfterCrashA = await (
+      await historyRoute.GET(makeLocalRequest("/api/google-form/history"))
+    ).json();
+    assert.equal(histAfterCrashA.success, true);
+    assert.ok(
+      histAfterCrashA.unresolvedUnknowns.some(
+        (u: any) =>
+          u.submissionUuid === crashedA.submissions[0].submissionUuid && u.status === "UNKNOWN"
+      ),
+      "BUG #4a: GET /history MUST recover orphaned SUBMITTING row to UNKNOWN!"
+    );
+    const crashedARow2 = googleFormRepo.getSubmissionByUuid(
+      crashedA.submissions[1].submissionUuid
+    );
+    assert.equal(
+      crashedARow2?.status,
+      "CANCELLED_NOT_STARTED",
+      "BUG #4a: Leftover PENDING sibling of crashed batch MUST become CANCELLED_NOT_STARTED!"
+    );
+    const crashedABatchAfter = googleFormRepo.getBatch(crashedA.batch.batchId);
+    assert.equal(crashedABatchAfter?.status, "PARTIAL");
+    assert.ok(crashedABatchAfter?.finishedAt);
+
+    // Duplicate lock MUST still block re-approval while UNKNOWN!
+    const simOrphanA1Locked = await (
+      await simulateRoute.POST(
+        makeLocalRequest("/api/google-form/simulate", {
+          method: "POST",
+          body: JSON.stringify({
+            executionMode: "production",
+            periodKey: "2026-W52",
+            students: [stuOrphanA1],
+          }),
+        })
+      )
+    ).json();
+    assert.equal(simOrphanA1Locked.canApprove, false);
+    assert.ok(
+      simOrphanA1Locked.conflicts.some((c: any) => c.kind === "ALREADY_LOCKED_SUBMISSION")
+    );
+
+    // Reconcile recovered UNKNOWN row as NOT_SUBMITTED -> 200, watermark resynced, re-approval unlocked!
+    const recOrphanA1 = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: crashedA.submissions[0].submissionUuid,
+          resolvedStatus: "RECONCILED_NOT_SUBMITTED",
+          note: "Kiểm tra Google Sheet không có phản hồi sau sự cố tắt máy đột ngột.",
+        }),
+      })
+    );
+    assert.equal(recOrphanA1.status, 200);
+    assert.equal(
+      checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status,
+      "ALLOWED",
+      "BUG #4a: Watermark MUST resync to ALLOWED after manual reconcile to CANCELLED_NOT_STARTED!"
+    );
+    const simOrphanA1Unlocked = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuOrphanA1],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simOrphanA1Unlocked.ok, true);
+    if (simOrphanA1Unlocked.ok) assert.equal(simOrphanA1Unlocked.canApprove, true);
+
+    // 18b: Direct POST /api/google-form/reconcile on an orphaned SUBMITTING row right after crash (no prior history call!)
+    const stuOrphanB1 = {
+      ...studentA,
+      lmsStudentId: "stu_b4_orphan_b1",
+      studentName: "Trần Quốc Bảo",
+    };
+    const crashedB1 = makeCrashedSubmittingBatch([stuOrphanB1], "b1");
+    const directRecB1 = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: crashedB1.submissions[0].submissionUuid,
+          resolvedStatus: "FAILED",
+          note: "Xác nhận trực tiếp bản ghi SUBMITTING mồ côi chưa vào Google Form.",
+        }),
+      })
+    );
+    assert.equal(
+      directRecB1.status,
+      200,
+      "BUG #4b: Direct POST /reconcile on orphaned SUBMITTING row MUST return 200 (not 409 deadlock)!"
+    );
+    const directRecB1Json = await directRecB1.json();
+    assert.equal(directRecB1Json.submission.status, "FAILED");
+    assert.equal(checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status, "ALLOWED");
+
+    // 18b-2: Explicit recovery SUBMITTING -> UNKNOWN via POST /reconcile, while UNKNOWN -> UNKNOWN is rejected!
+    const stuOrphanB2 = {
+      ...studentA,
+      lmsStudentId: "stu_b4_orphan_b2",
+      studentName: "Trần Bảo Châu",
+    };
+    const crashedB2 = makeCrashedSubmittingBatch([stuOrphanB2], "b2");
+    const recoverOnlyB2 = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: crashedB2.submissions[0].submissionUuid,
+          resolvedStatus: "UNKNOWN",
+          note: "Khôi phục dòng treo sau khởi động lại máy chủ để đối chiếu.",
+        }),
+      })
+    );
+    assert.equal(recoverOnlyB2.status, 200);
+    const recoverOnlyB2Json = await recoverOnlyB2.json();
+    assert.equal(recoverOnlyB2Json.submission.status, "UNKNOWN");
+    const rejectUnknownToUnknown = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: crashedB2.submissions[0].submissionUuid,
+          resolvedStatus: "UNKNOWN",
+          note: "Thử giữ nguyên UNKNOWN phải bị từ chối.",
+        }),
+      })
+    );
+    assert.ok(
+      rejectUnknownToUnknown.status === 400 || rejectUnknownToUnknown.status === 409,
+      "UNKNOWN -> UNKNOWN must be rejected with 400 or 409"
+    );
+    const finishB2 = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: crashedB2.submissions[0].submissionUuid,
+          resolvedStatus: "SUCCESS",
+          note: "Đã thấy dòng nộp trên Google Sheet.",
+        }),
+      })
+    );
+    assert.equal(finishB2.status, 200);
+
+    // 18c: Actively in-flight SUBMITTING row MUST STILL return 409 on reconcile & MUST NOT be touched by recovery!
+    await setMockForm("form_slow_confirm");
+    const stuInFlight = {
+      ...studentA,
+      lmsStudentId: "stu_b4_inflight_c1",
+      studentName: "Hoàng Gia Minh",
+    };
+    const simInFlight = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuInFlight],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simInFlight.ok, true);
+    assert.ok(simInFlight.approvedSnapshotHash);
+
+    const slowGate = mockServer.armSlowFormResponseGate();
+    const inFlightPromise = submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuInFlight],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-bug4c-inflight",
+      expectedApprovedSnapshotHash: simInFlight.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: true,
+    });
+
+    await slowGate.arrived;
+    // At this exact instant, stuInFlight is actively SUBMITTING in-process!
+    const activeSubs = googleFormRepo.listSubmissions({
+      formId: "form_slow_confirm",
+      status: "SUBMITTING",
+      includeHidden: true,
+      limit: 10,
+    });
+    assert.equal(activeSubs.length, 1, "Expected 1 actively in-flight SUBMITTING row");
+    const activeUuid = activeSubs[0].submissionUuid;
+    assert.equal(
+      isGoogleFormSubmissionActiveInProcess(activeUuid),
+      true,
+      "BUG #4c: Active in-flight submissionUuid MUST be reported active in process!"
+    );
+
+    // Direct recovery call & GET /history MUST NOT recover active SUBMITTING row!
+    const activeRecoveryRes = recoverOrphanedGoogleFormSubmittingRowsIfIdle();
+    assert.equal(
+      activeRecoveryRes.recoveredSubmissions.some((s) => s.submissionUuid === activeUuid),
+      false,
+      "BUG #4c: recoverOrphanedGoogleFormSubmittingRowsIfIdle MUST NOT touch active SUBMITTING row!"
+    );
+    const histWhileActive = await (
+      await historyRoute.GET(makeLocalRequest("/api/google-form/history?formId=form_slow_confirm"))
+    ).json();
+    assert.equal(histWhileActive.success, true);
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(activeUuid)?.status,
+      "SUBMITTING",
+      "BUG #4c: Active in-flight SUBMITTING row MUST NOT be recovered by GET /history!"
+    );
+
+    // Calling POST /reconcile while actively SUBMITTING MUST return 409 (both manual status and UNKNOWN)!
+    const recWhileActive = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: activeUuid,
+          resolvedStatus: "CANCELLED_NOT_STARTED",
+          note: "Không được phép đối chiếu khi đang gửi!",
+        }),
+      })
+    );
+    assert.equal(
+      recWhileActive.status,
+      409,
+      "BUG #4c: POST /reconcile on actively in-flight SUBMITTING row MUST return 409!"
+    );
+    const recUnknownWhileActive = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: activeUuid,
+          resolvedStatus: "UNKNOWN",
+          note: "Không được phép khôi phục khi đang gửi!",
+        }),
+      })
+    );
+    assert.equal(recUnknownWhileActive.status, 409);
+
+    slowGate.release();
+    const inFlightDone = await inFlightPromise;
+    assert.equal(inFlightDone.ok, true);
+    assert.equal(inFlightDone.submissions[0].status, "SUCCESS");
+    assert.equal(
+      isGoogleFormSubmissionActiveInProcess(activeUuid),
+      false,
+      "BUG #4c: Active submissionUuid MUST be cleared in finally after completion!"
+    );
+    check(
+      "T18 (BUG #4): Orphaned SUBMITTING recovers cleanly via history/simulate/direct-reconcile while active in-flight row stays protected (409)"
+    );
+
+    // =========================================================================
+    // T19 (BUG #5): Repeated LMS `listClasses` page MUST fail-closed with PAGINATION_INCOMPLETE!
+    // =========================================================================
+    const repeatedPageRes = await fetchLmsActiveStudentsForGoogleForm({
+      classCodes: ["VT-C4K-JSB16"],
+      role: "TEACHER",
+      itemsPerPage: 1,
+      lmsClientOverride: {
+        async listClasses() {
+          // Simulates broken pagination: total = 2, page 0 = [id1], page 1 = [id1] (repeated!)
+          return {
+            total: 2,
+            data: [
+              {
+                id: "cls_rep_same_id",
+                name: "VT-C4K-JSB16",
+                status: "Running",
+              },
+            ],
+          };
+        },
+        async getClassById() {
+          throw new Error("BUG #5: Must fail-closed before calling getClassById on repeated page!");
+        },
+      },
+    });
+    assert.equal(
+      repeatedPageRes.ok,
+      false,
+      "BUG #5: Repeated page (total: 2, page 0=[id1], page 1=[id1]) MUST NOT return ok: true!"
+    );
+    if (!repeatedPageRes.ok) {
+      assert.equal(repeatedPageRes.code, "PAGINATION_INCOMPLETE");
+    }
+
+    // Same ID repeated within page 0 when total > unique count -> MUST fail-closed PAGINATION_INCOMPLETE!
+    const intraPageDupRes = await fetchLmsActiveStudentsForGoogleForm({
+      classCodes: ["VT-C4K-JSB16"],
+      role: "TEACHER",
+      itemsPerPage: 2,
+      lmsClientOverride: {
+        async listClasses() {
+          return {
+            total: 2,
+            data: [
+              { id: "cls_intra_1", name: "VT-C4K-JSB16", status: "Running" },
+              { id: "cls_intra_1", name: "VT-C4K-JSB16", status: "Running" },
+            ],
+          };
+        },
+        async getClassById() {
+          throw new Error("Must fail-closed when unique count < total!");
+        },
+      },
+    });
+    assert.equal(intraPageDupRes.ok, false);
+    if (!intraPageDupRes.ok) {
+      assert.equal(intraPageDupRes.code, "PAGINATION_INCOMPLETE");
+    }
+
+    // Normal multi-page unique pagination MUST still succeed!
+    const normalMultiPageRes = await fetchLmsActiveStudentsForGoogleForm({
+      classCodes: ["VT-C4K-JSB16"],
+      role: "TEACHER",
+      itemsPerPage: 2,
+      lmsClientOverride: {
+        async listClasses(_role, payload) {
+          const p = Number(payload.pageIndex || 0);
+          if (p === 0) {
+            return {
+              total: 3,
+              data: [
+                { id: "cls_mp_other1", name: "VT-C4K-JSB160", status: "Running" },
+                { id: "cls_mp_other2", name: "VT-C4K-JSB161", status: "Running" },
+              ],
+            };
+          }
+          return {
+            total: 3,
+            data: [{ id: "cls_mp_target", name: "VT-C4K-JSB16", status: "Running" }],
+          };
+        },
+        async getClassById(_role, id) {
+          assert.equal(id, "cls_mp_target");
+          return {
+            clsPayload: {
+              id: "cls_mp_target",
+              name: "VT-C4K-JSB16",
+              status: "Running",
+              course: { id: "course_jsb", name: "JS Basic" },
+              students: [
+                { activeInClass: true, student: { id: "stu_mp_1", fullName: "Nguyễn Minh Khôi" } },
+              ],
+            },
+          };
+        },
+      },
+    });
+    assert.equal(normalMultiPageRes.ok, true);
+    if (normalMultiPageRes.ok) {
+      assert.equal(normalMultiPageRes.students.length, 1);
+      assert.equal(normalMultiPageRes.classSummaries[0].pagesScanned, 2);
+    }
+    check(
+      "T19 (BUG #5): Repeated LMS listClasses page fails-closed with PAGINATION_INCOMPLETE while normal multi-page unique pagination succeeds"
+    );
+
     // Final invariant: playwright-auth was NEVER created or touched!
     assert.equal(
       fs.existsSync(tempPwAuthDir),
@@ -2008,7 +2755,7 @@ async function run() {
     );
 
     console.log(
-      `\n🎉 ALL ${passed}/15 GOOGLE FORM BACKEND + REAL PLAYWRIGHT CHROMIUM TESTS PASSED (isolated in ${tempRoot})!`
+      `\n🎉 ALL ${passed}/19 GOOGLE FORM BACKEND + REAL PLAYWRIGHT CHROMIUM TESTS PASSED (isolated in ${tempRoot})!`
     );
   } finally {
     await new Promise<void>((resolve) => mockServer.server.close(() => resolve()));

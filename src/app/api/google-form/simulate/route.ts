@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { simulateGoogleFormBatch } from "@/lib/google-form/form-submitter";
+import {
+  recoverOrphanedGoogleFormSubmittingRowsIfIdle,
+  simulateGoogleFormBatch,
+} from "@/lib/google-form/form-submitter";
 import {
   isGoogleFormExecutionMode,
   type GoogleFormExecutionMode,
@@ -77,6 +80,7 @@ export async function POST(req: Request) {
       );
     }
 
+    recoverOrphanedGoogleFormSubmittingRowsIfIdle();
     const sim = simulateGoogleFormBatch({
       profileId,
       executionMode,

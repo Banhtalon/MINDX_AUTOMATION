@@ -297,7 +297,8 @@ async function searchExactClassAcrossAllPages(params: {
   } = params;
 
   const matchesById = new Map<string, any>();
-  let fetchedCount = 0;
+  const seenClassIds = new Set<string>();
+  let observedTotal: number | null = null;
   let pagesScanned = 0;
 
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
@@ -340,18 +341,50 @@ async function searchExactClassAcrossAllPages(params: {
       };
     }
 
+    if (
+      res.total !== null &&
+      res.total !== undefined &&
+      (typeof res.total !== "number" || !Number.isFinite(res.total) || res.total < 0)
+    ) {
+      return {
+        ok: false,
+        code: "PAGINATION_ERROR",
+        error: `Giá trị total phân trang LMS không hợp lệ khi tìm '${targetClassCode}' tại trang ${pageIndex + 1}.`,
+      };
+    }
+
+    if (typeof res.total === "number") {
+      observedTotal = observedTotal === null ? res.total : Math.max(observedTotal, res.total);
+    }
+
     pagesScanned += 1;
     const pageItems = res.data;
-    fetchedCount += pageItems.length;
+    let newUniqueCountOnPage = 0;
+    let repeatedIdsOnPage = 0;
 
     for (const item of pageItems) {
+      const itemId = String(item?.id || "").trim();
+      if (!itemId) {
+        return {
+          ok: false,
+          code: "PAGINATION_INCOMPLETE",
+          error: `Bản ghi lớp LMS thiếu mã định danh (id) khi tìm '${targetClassCode}' tại trang ${pageIndex + 1} — dừng an toàn để tránh bỏ sót lớp trùng.`,
+        };
+      }
+
+      if (seenClassIds.has(itemId)) {
+        repeatedIdsOnPage += 1;
+      } else {
+        seenClassIds.add(itemId);
+        newUniqueCountOnPage += 1;
+      }
+
       const itemName = String(item?.name || item?.code || "")
         .normalize("NFKC")
         .trim()
         .toUpperCase();
-      const itemId = String(item?.id || "").trim();
       // Exact match preserving `-HB` suffix — NEVER collapse `-HB` to base class!
-      if (itemName === targetClassCode && itemId) {
+      if (itemName === targetClassCode) {
         if (!matchesById.has(itemId)) {
           matchesById.set(itemId, item);
         }
@@ -368,34 +401,50 @@ async function searchExactClassAcrossAllPages(params: {
       };
     }
 
+    if (pageItems.length > 0 && newUniqueCountOnPage === 0) {
+      return {
+        ok: false,
+        code: "PAGINATION_INCOMPLETE",
+        error: `Phân trang LMS cho lớp '${targetClassCode}' bị lặp trang tại trang ${pageIndex + 1} (0 mã lớp mới, ${repeatedIdsOnPage} bản ghi trùng lặp, duy nhất ${seenClassIds.size}/${observedTotal ?? "?"}).`,
+      };
+    }
+
+    if (repeatedIdsOnPage > 0 && observedTotal !== null && seenClassIds.size < observedTotal) {
+      return {
+        ok: false,
+        code: "PAGINATION_INCOMPLETE",
+        error: `Phân trang LMS cho lớp '${targetClassCode}' có bản ghi trùng lặp (${repeatedIdsOnPage}) tại trang ${pageIndex + 1} khi chưa đủ tổng số lớp duy nhất (${seenClassIds.size}/${observedTotal}).`,
+      };
+    }
+
     if (pageItems.length === 0) {
-      if (res.total !== null && fetchedCount < res.total) {
+      if (observedTotal !== null && seenClassIds.size < observedTotal) {
         return {
           ok: false,
           code: "PAGINATION_INCOMPLETE",
-          error: `Phân trang LMS cho lớp '${targetClassCode}' bị thiếu dữ liệu (${fetchedCount}/${res.total}).`,
+          error: `Phân trang LMS cho lớp '${targetClassCode}' bị thiếu dữ liệu (${seenClassIds.size}/${observedTotal} lớp duy nhất).`,
         };
       }
       break;
     }
 
-    if (res.total !== null && fetchedCount >= res.total) {
+    if (observedTotal !== null && seenClassIds.size >= observedTotal) {
       break;
     }
 
-    if (res.total === null && pageItems.length < itemsPerPage) {
+    if (observedTotal === null && pageItems.length < itemsPerPage) {
       break;
     }
 
     if (pageIndex === maxPages - 1) {
       const stillMore =
-        (res.total !== null && fetchedCount < res.total) ||
-        (res.total === null && pageItems.length >= itemsPerPage);
+        (observedTotal !== null && seenClassIds.size < observedTotal) ||
+        (observedTotal === null && pageItems.length >= itemsPerPage);
       if (stillMore) {
         return {
           ok: false,
           code: "PAGINATION_INCOMPLETE",
-          error: `Kết quả tìm lớp '${targetClassCode}' vượt quá giới hạn ${maxPages} trang (${fetchedCount}/${res.total ?? "?"}), không thể đảm bảo không trùng ID.`,
+          error: `Kết quả tìm lớp '${targetClassCode}' vượt quá giới hạn ${maxPages} trang (${seenClassIds.size}/${observedTotal ?? "?"} lớp duy nhất), không thể đảm bảo không trùng ID.`,
         };
       }
     }

@@ -10016,6 +10016,7 @@ export async function scanAdminCenterClasses(options?: {
           bcnbPrevWeekVerified: bcnbVerif ? Boolean(bcnbVerif.prevWeekVerified) : false,
         };
         let teacherDirectoryCompleteForRun = false;
+        let teacherDirectoryFailedForRun = false;
 
         if (
           scope === "ALL" &&
@@ -10041,6 +10042,14 @@ export async function scanAdminCenterClasses(options?: {
                 dirRes = await lmsHttpClient.fetchTeachersDirectory("ADMIN", dirCentres, {
                   noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
                 });
+              } else {
+                dirRes = {
+                  teachers: [],
+                  directoryComplete: false,
+                  pagesFetched: 0,
+                  error:
+                    "Không xác định được mã cơ sở LMS (centreIds) để đồng bộ danh bạ giáo viên.",
+                };
               }
             } catch (dirErr: any) {
               if (isQueueStoppedError(dirErr)) throw dirErr;
@@ -10080,10 +10089,20 @@ export async function scanAdminCenterClasses(options?: {
               runSummaryObj.teacherDirectorySyncedAt = dirSyncedAt;
               runSummaryObj.teacherDirectoryCount = replaceRes.replacedCount;
               runSummaryObj.invalidatedTeacherLinksCount = replaceRes.invalidatedLinksCount;
+              if (!teacherDirectoryCompleteForRun) {
+                teacherDirectoryFailedForRun = true;
+                const zeroReplacedMsg =
+                  "Danh bạ giáo viên LMS không lưu được bản ghi hợp lệ nào — giữ nguyên mốc trước đó.";
+                runSummaryObj.teacherDirectoryError = zeroReplacedMsg;
+                if (!runWarnings.includes(zeroReplacedMsg)) {
+                  runWarnings.push(zeroReplacedMsg);
+                }
+              }
             } else {
-              // P2-9 fail closed: empty or incomplete directory MUST NOT wipe cached teacher rows;
-              // mark directoryComplete=false so automated email remains blocked!
+              // P2-9 / BUG #6 fail closed: empty or incomplete directory MUST NOT wipe cached teacher rows;
+              // mark directoryComplete=false, record warning, block COMPLETED / new snapshot / pruning!
               teacherDirectoryCompleteForRun = false;
+              teacherDirectoryFailedForRun = true;
               runSummaryObj.teacherDirectoryComplete = false;
               const rawDirErrMsg = redactSecrets(
                 dirRes.error ||
@@ -10098,10 +10117,8 @@ export async function scanAdminCenterClasses(options?: {
                   ? `HTTP_ONLY_SESSION_REQUIRED: ${rawDirErrMsg}`
                   : rawDirErrMsg;
               runSummaryObj.teacherDirectoryError = dirErrMsg;
-              if (dirRes.directoryComplete === true && validTeachers.length === 0) {
-                if (!runWarnings.includes(dirErrMsg)) {
-                  runWarnings.push(dirErrMsg);
-                }
+              if (!runWarnings.includes(dirErrMsg)) {
+                runWarnings.push(dirErrMsg);
               }
             }
           } else {
@@ -10145,6 +10162,7 @@ export async function scanAdminCenterClasses(options?: {
         } else if (
           failedClasses.length > 0 ||
           runWarnings.length > 0 ||
+          teacherDirectoryFailedForRun ||
           !allDiscoveredReconciled ||
           lmsBundle.discoveryComplete === false ||
           Boolean(lmsBundle.discoveryError)
@@ -10156,6 +10174,7 @@ export async function scanAdminCenterClasses(options?: {
         const canMarkCompleted =
           finalRunStatus === "COMPLETED" &&
           allDiscoveredReconciled &&
+          !teacherDirectoryFailedForRun &&
           lmsBundle.discoveryComplete !== false &&
           !lmsBundle.discoveryError &&
           duplicateClassCodes.length === 0 &&

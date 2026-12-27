@@ -24,6 +24,10 @@ import {
   recordOutboundDispatchWatermark,
   type OutboundDispatchGuardCheckResult,
 } from "../db/sqlite-backup";
+import {
+  getQueueStopEpoch,
+  isQueueEmergencyStopped,
+} from "../queue/task-queue";
 import { sanitizeEmailErrorMessage } from "../security/secret-redactor";
 import {
   ADMIN_REPORT_RULE_VERSION,
@@ -87,7 +91,36 @@ const WEEKLY_URGENT_CHANNELS = new Set<AdminReportIssueChannel>([
   "NX_LMS",
 ]);
 
-const activeStoppedBatchUuids = new Set<string>();
+const STOP_BATCH_UUID_TTL_MS = 15 * 60 * 1000;
+const MAX_STOPPED_BATCH_UUIDS = 500;
+
+const globalForStoppedEmailBatches = globalThis as unknown as {
+  __mindxAdminEmailStoppedBatchUuids?: Map<string, number>;
+};
+
+function getStoppedBatchMap(): Map<string, number> {
+  if (!globalForStoppedEmailBatches.__mindxAdminEmailStoppedBatchUuids) {
+    globalForStoppedEmailBatches.__mindxAdminEmailStoppedBatchUuids = new Map<
+      string,
+      number
+    >();
+  }
+  return globalForStoppedEmailBatches.__mindxAdminEmailStoppedBatchUuids;
+}
+
+function pruneExpiredStoppedBatches(nowMs: number = Date.now()): void {
+  const map = getStoppedBatchMap();
+  for (const [key, requestedAtMs] of map.entries()) {
+    if (nowMs - requestedAtMs > STOP_BATCH_UUID_TTL_MS) {
+      map.delete(key);
+    }
+  }
+  while (map.size > MAX_STOPPED_BATCH_UUIDS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 export class AdminEmailServiceError extends Error {
   public readonly code: string;
@@ -393,18 +426,31 @@ export function getDeliveryStatusLabel(status: string): string {
 
 export function requestStopAdminEmailBatch(batchUuid: string): void {
   const clean = String(batchUuid || "").trim();
-  if (clean) activeStoppedBatchUuids.add(clean);
+  if (!clean) return;
+  const nowMs = Date.now();
+  pruneExpiredStoppedBatches(nowMs);
+  const map = getStoppedBatchMap();
+  // Re-insert so recency ordering stays accurate for LRU cap eviction
+  map.delete(clean);
+  map.set(clean, nowMs);
 }
 
 export function clearStopAdminEmailBatch(batchUuid: string): void {
   const clean = String(batchUuid || "").trim();
-  if (clean) activeStoppedBatchUuids.delete(clean);
+  if (clean) getStoppedBatchMap().delete(clean);
 }
 
 export function isAdminEmailBatchStopRequested(batchUuid?: string | null): boolean {
   const clean = String(batchUuid || "").trim();
   if (!clean) return false;
-  return activeStoppedBatchUuids.has(clean);
+  const map = getStoppedBatchMap();
+  const requestedAtMs = map.get(clean);
+  if (requestedAtMs === undefined) return false;
+  if (Date.now() - requestedAtMs > STOP_BATCH_UUID_TTL_MS) {
+    map.delete(clean);
+    return false;
+  }
+  return true;
 }
 
 function cleanSingleLine(raw: unknown, fallback = ""): string {
@@ -3081,6 +3127,7 @@ export async function sendBatchTeacherReminderEmails(
     });
   }
 
+  const startStopEpoch = getQueueStopEpoch();
   const batchUuid =
     String(params.batchUuid || "").trim() || `batch_${crypto.randomUUID()}`;
   const itemResults: AdminEmailSendItemResultDto[] = [];
@@ -3096,7 +3143,8 @@ export async function sendBatchTeacherReminderEmails(
     Boolean(
       params.shouldStop?.() ||
         params.abortSignal?.aborted ||
-        isAdminEmailBatchStopRequested(batchUuid)
+        isAdminEmailBatchStopRequested(batchUuid) ||
+        isQueueEmergencyStopped(startStopEpoch)
     );
 
   try {

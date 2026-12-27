@@ -4,6 +4,7 @@ import {
   toGoogleFormBatchDto,
   toGoogleFormSubmissionDto,
 } from "@/lib/db/sqlite";
+import { recoverOrphanedGoogleFormSubmittingRowsIfIdle } from "@/lib/google-form/form-submitter";
 import {
   isGoogleFormExecutionMode,
   isGoogleFormSubmissionStatus,
@@ -27,6 +28,7 @@ export async function GET(req: Request) {
   }
 
   try {
+    recoverOrphanedGoogleFormSubmittingRowsIfIdle();
     const url = new URL(req.url);
     const rawLimit = url.searchParams.get("limit")?.trim();
     let limit = 200;
