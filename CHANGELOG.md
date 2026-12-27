@@ -1,5 +1,12 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## 2026-12-27 — Nộp Form một lần theo lớp
+
+- Thêm màn hình chọn lớp cho hồ sơ khảo sát Zalo. Mặc định chưa chọn lớp, có thể xem trước đáp án chung, theo dõi kết quả và mở lịch sử. Giữ luồng nâng cao và các hồ sơ khác.
+- Thêm `POST /api/google-form/quick` để lấy danh sách đang học bằng quyền giáo viên, kiểm tra phiên bản mẫu, tuần, khóa gửi và xung đột, sau đó duyệt bản chụp và đưa vào hàng đợi chạy nền. Chỉ dùng các nút và tùy chọn đang hiển thị trên biểu mẫu nhiều trang.
+- Đã chuyển mẫu cục bộ và nhập mã đối chiếu cho các lượt Zalo thành công hoặc thiếu xác nhận ngày 26/12. Không tạo bản ghi thành công giả trong MindX. Khi trùng cả tên và lớp, lượt nộp nhanh được giữ lại để giáo viên đối chiếu.
+- Kiểm thử `node --import tsx scripts/test-google-form-quick.ts` với dữ liệu giả, 3 trang và 12 trường trên localhost. Kiểm tra hiển thị ở 390 px và chặn yêu cầu nộp trong kiểm thử giao diện. Không gửi phản hồi Google thật.
+
 ## [3.9.69] - 2026-12-27
 > **Gia Cố Toàn Diện 12 Hạng Mục Kiểm Định (`#1`–`#12`: `4` P1, `4` P2, `4` P3) Trên Admin Center, `/google-form` & Cổng Phát Hành `GATE-06` Live Read-Only — Đạt Kiểm Định Đối Kháng Độc Lập `Claude Opus 5.5 (High)` (`#26 VERDICT: GO`, `0` Lỗi P0/P1/P2 Mở) & FULL LIVE RELEASE GATE `release-gate-verify.ts --scope all --live --rule-evidence` ĐẠT `VERDICT: GO` (EXIT 0 — PASS TRỌN `10/10` GATES `GATE-00..07` GỒM LIVE READ-ONLY `GATE-06` `0` PLAYWRIGHT / `0` GHI); `tsc --noEmit --incremental false` `0` Lỗi, Isolated `next build --webpack` PASS (`68/68` Trang Tĩnh + `83` API Routes), `test-neo-brutalism-ui-v390.ts` PASS (`10/10` Trang Sáng/Tối/Responsive `<1280px`/Interactive), `test-local-qr-and-version-v3930.ts` PASS (`v3.9.69`), `GATE-02C` PASS `6/6` Bộ Cô Lập + `3/3` Bộ Admin (`v350`/`v389`/`v3923`) + `test-release-gate-v3948.ts` (`6/6`), `GATE-03` `83` API Routes `0` Non-Route Export / `45` Client Files `0` Rò Rỉ Bí Mật, Bảo Toàn `100%` SHA-256 Dữ Liệu Thật & Làm Mới Đồ Thị Offline `graphify update .`.**
 

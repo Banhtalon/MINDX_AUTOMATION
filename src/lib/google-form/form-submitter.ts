@@ -1145,7 +1145,7 @@ async function fillSingleFormField(params: {
   for (let pageHop = 0; pageHop < MAX_PAGE_TRANSITIONS && matchedContainers.length === 0; pageHop++) {
     assertNotStopped();
     const nextBtn = page
-      .locator("div[role='button'], button")
+      .locator("div[role='button']:visible, button:visible")
       .filter({ hasText: /^\s*(Tiếp|Next)\s*$/i })
       .first();
 
@@ -1207,7 +1207,7 @@ async function fillSingleFormField(params: {
         await listbox.scrollIntoViewIfNeeded();
         await listbox.click();
 
-        const exactOptions = page.getByRole("option", { name: field.value, exact: true });
+        const exactOptions = page.getByRole("option", { name: field.value, exact: true }).filter({ visible: true });
         try {
           await exactOptions.first().waitFor({
             state: "visible",
@@ -1364,7 +1364,7 @@ async function advanceToSubmitButton(params: {
 }): Promise<Locator> {
   const { page, capturedScreenshots, startEpoch } = params;
   const submitBtn = page
-    .locator("div[role='button'], button")
+    .locator("div[role='button']:visible, button:visible")
     .filter({ hasText: /^\s*(Gửi|Submit|Gửi|Hoàn thành)\s*$/i })
     .first();
 
@@ -1383,7 +1383,7 @@ async function advanceToSubmitButton(params: {
     }
 
     const nextBtn = page
-      .locator("div[role='button'], button")
+      .locator("div[role='button']:visible, button:visible")
       .filter({ hasText: /^\s*(Tiếp|Next)\s*$/i })
       .first();
 
@@ -1475,7 +1475,7 @@ async function checkGenuineConfirmationScreen(params: {
 
   // Disqualify if the submit button or active form question inputs are still visible
   const submitBtn = page
-    .locator("div[role='button'], button")
+    .locator("div[role='button']:visible, button:visible")
     .filter({ hasText: /^\s*(Gửi|Submit|Gửi|Hoàn thành)\s*$/i })
     .first();
   if ((await submitBtn.count()) > 0 && (await submitBtn.isVisible().catch(() => false))) {

@@ -32,6 +32,8 @@ import {
 } from "@/lib/google-form/types";
 import { EvidencePreviewModal } from "./EvidencePreviewModal";
 import { MappingConfigModal } from "./MappingConfigModal";
+import { QuickClassForm } from "./QuickClassForm";
+import { currentFormWeek, ZALO_SURVEY_KEY } from "@/lib/google-form/quick-form";
 
 export interface GoogleFormWorkspaceProps {
   initialStudents?: GoogleFormRosterStudent[];
@@ -120,22 +122,6 @@ async function readApiJson(res: Response): Promise<{
     status: res.status,
     data: obj,
   };
-}
-
-/**
- * Computes current ISO week period key (e.g. "2026-W52") in Asia/Ho_Chi_Minh (UTC+7)
- * deterministically across SSR and client renders.
- */
-function computeDefaultIsoWeekPeriodKey(nowMs: number = Date.now()): string {
-  const vnDate = new Date(nowMs + 7 * 60 * 60 * 1000);
-  const utc = new Date(
-    Date.UTC(vnDate.getUTCFullYear(), vnDate.getUTCMonth(), vnDate.getUTCDate())
-  );
-  const dayNum = utc.getUTCDay() || 7;
-  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
-  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
-  return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
 }
 
 function createClientUuid(): string {
@@ -322,10 +308,14 @@ export function GoogleFormWorkspace({
   initialHistoryOpen = false,
   initialEvidenceSubmission = null,
 }: GoogleFormWorkspaceProps) {
+  const [advanced, setAdvanced] = useState(Boolean(
+    initialStudents || initialOpenConfigModal || initialHistoryOpen || initialEvidenceSubmission
+  ));
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [executionMode, setExecutionMode] =
     useState<GoogleFormExecutionMode>("local_simulation");
   const [periodKey, setPeriodKey] = useState<string>(() =>
-    computeDefaultIsoWeekPeriodKey()
+    currentFormWeek()
   );
 
   // Config & Outbound Guard state
@@ -436,6 +426,8 @@ export function GoogleFormWorkspace({
       );
     } catch {
       // keep empty graceful state when offline/isolated
+    } finally {
+      setConfigLoaded(true);
     }
   }, []);
 
@@ -486,7 +478,11 @@ export function GoogleFormWorkspace({
             { cache: "no-store" }
           );
           const { ok, data } = await readApiJson(res);
-          if (!ok || !isPlainObject(data.batch)) return;
+          if (!ok || !isPlainObject(data.batch)) {
+            if (res.status >= 500) pollBatchStatus(batchId, idemScopeKey);
+            else setBannerError("Không tìm thấy đợt nộp. Kiểm tra lịch sử.");
+            return;
+          }
           const nextBatch = data.batch as unknown as GoogleFormBatchDto;
           setActiveBatch(nextBatch);
           if (Array.isArray(data.submissions)) {
@@ -502,7 +498,7 @@ export function GoogleFormWorkspace({
             void loadConfig();
           }
         } catch {
-          // stop polling on disconnect
+          pollBatchStatus(batchId, idemScopeKey);
         }
       }, 1500);
     },
@@ -1258,6 +1254,29 @@ export function GoogleFormWorkspace({
     }
   };
 
+  if (!configLoaded && !advanced) return <div role="status">Đang tải mẫu…</div>;
+  if (profile?.profileKey === ZALO_SURVEY_KEY && !advanced) {
+    return (
+      <QuickClassForm
+        profile={profile} mappings={mappings} classes={suggestedClasses}
+        week={currentFormWeek()} locked={outboundGuardLocked}
+        batch={activeBatch} submissions={activeBatchSubmissions}
+        onBatch={(batch, submissions) => {
+          setActiveBatch(batch);
+          setActiveBatchSubmissions(submissions);
+          pollBatchStatus(batch.batchId);
+        }}
+        onAdvanced={(history) => {
+          setAdvanced(true);
+          if (history) {
+            setHistoryOpen(true);
+            void loadHistory();
+          }
+        }}
+      />
+    );
+  }
+
   const missingFormUrl = !profile?.formUrl?.trim();
   const canExecuteSubmit =
     !submitting &&
@@ -1275,6 +1294,10 @@ export function GoogleFormWorkspace({
 
   return (
     <div className="space-y-3 min-w-0 max-w-full">
+      {profile?.profileKey === ZALO_SURVEY_KEY && (
+        <button type="button" className="neo-btn-neutral px-3 py-2 rounded-lg text-sm font-bold"
+          onClick={() => setAdvanced(false)}>← Nộp theo lớp</button>
+      )}
       {/* TOP COMPACT HERO BAR */}
       <section className="mindx-hero rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
         <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
