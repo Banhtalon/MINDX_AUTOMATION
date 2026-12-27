@@ -1,9 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright";
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Locator,
+  type Page,
+  type Route,
+} from "playwright";
 import { config } from "../config";
 import {
+  computeGoogleFormBatchStatusFromRows,
   googleFormRepo,
   toGoogleFormBatchDto,
   toGoogleFormMappingDto,
@@ -17,6 +25,8 @@ import {
 import {
   checkOutboundDispatchGuard,
   readDbOutboundWatermarksReadOnly,
+  readOutboundDispatchGuard,
+  reconcileAndUnlockOutboundDispatch,
   recordOutboundDispatchWatermark,
   resolveActiveDataDir,
   type OutboundDispatchCheckStatus,
@@ -92,6 +102,8 @@ const RADIO_MAX_CLICK_ATTEMPTS = 2;
 const DROPDOWN_MAX_RETRIES = 3;
 const DROPDOWN_OPTION_TIMEOUT_MS = 4000;
 const DEFAULT_CONFIRMATION_TIMEOUT_MS = 12000;
+const GOOGLE_FORM_BATCH_LEASE_MS = 90_000;
+const GOOGLE_FORM_BATCH_HEARTBEAT_MS = 20_000;
 
 const globalForGoogleFormActive = globalThis as unknown as {
   __mindxActiveGoogleFormSubmissionUuids?: Set<string>;
@@ -228,12 +240,16 @@ export function recoverOrphanedGoogleFormSubmittingRowsIfIdle(opts?: {
     nowIso: opts?.nowIso,
   });
 
-  if (res.recoveredSubmissions.length > 0) {
+  if (
+    res.recoveredSubmissions.length > 0 ||
+    res.cancelledPendingCount > 0 ||
+    res.updatedBatchIds.length > 0
+  ) {
     taskQueue.log({
       jobId: "gf-recovery",
       jobType: "GOOGLE_FORM_SUBMIT",
       level: "WARN",
-      message: `Khôi phục ${res.recoveredSubmissions.length} dòng SUBMITTING mồ côi sang UNKNOWN (lô: ${res.updatedBatchIds.join(", ") || "n/a"}, hủy ${res.cancelledPendingCount} dòng PENDING còn lại).`,
+      message: `Khôi phục phiên Google Form mồ côi: ${res.recoveredSubmissions.length} dòng SUBMITTING -> UNKNOWN, hủy ${res.cancelledPendingCount} dòng PENDING (lô: ${res.updatedBatchIds.join(", ") || "n/a"}).`,
     });
   }
 
@@ -1589,6 +1605,7 @@ export interface SubmitGoogleFormBatchParams {
   screenshotFailureInjectForTest?: boolean;
   preSubmitDelayMsForTest?: number;
   submitScrollTimeoutMsForTest?: number;
+  injectGuardWriteFailureForTest?: boolean;
   onBeforeStudentForTest?: (index: number, submissionUuid: string) => Promise<void> | void;
 }
 
@@ -1610,37 +1627,132 @@ export type SubmitGoogleFormBatchResult =
       existingBatchId?: string;
     };
 
-function computeFinalBatchStatus(
-  submissions: GoogleFormSubmissionRecord[]
-): GoogleFormBatchStatus {
-  if (submissions.length === 0) return "COMPLETED";
-  const counts = {
-    ok: 0,
-    failed: 0,
-    unknown: 0,
-    cancelled: 0,
-    pending: 0,
-  };
-  for (const s of submissions) {
-    if (s.status === "SUCCESS" || s.status === "DRY_RUN_OK" || s.status === "SIMULATED") {
-      counts.ok += 1;
-    } else if (s.status === "FAILED") {
-      counts.failed += 1;
-    } else if (s.status === "UNKNOWN") {
-      counts.unknown += 1;
-    } else if (s.status === "CANCELLED_NOT_STARTED") {
-      counts.cancelled += 1;
-    } else {
-      counts.pending += 1;
-    }
+async function runStopAwareAction<T>(params: {
+  startEpoch: number;
+  pollIntervalMs?: number;
+  stopMessage: string;
+  action: () => Promise<T>;
+}): Promise<T> {
+  const { startEpoch, stopMessage, action } = params;
+  const pollMs = params.pollIntervalMs ?? 50;
+  if (isQueueEmergencyStopped(startEpoch)) {
+    throw new FormPreSubmitBlockError("QUEUE_STOPPED", stopMessage, true);
   }
+  let settled = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const actionPromise = Promise.resolve().then(action);
+  // Prevent unhandledRejection if stop wins the race and Playwright rejects later on context close/timeout
+  actionPromise.catch(() => {});
 
-  if (counts.ok === submissions.length) return "COMPLETED";
-  if (counts.cancelled > 0 && counts.ok === 0 && counts.failed === 0 && counts.unknown === 0) {
-    return "CANCELLED";
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      settled = true;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    timer = setInterval(() => {
+      if (settled) return;
+      if (isQueueEmergencyStopped(startEpoch)) {
+        cleanup();
+        reject(new FormPreSubmitBlockError("QUEUE_STOPPED", stopMessage, true));
+      }
+    }, pollMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+
+    actionPromise.then(
+      (val) => {
+        if (settled) return;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
+function advanceProductionGuardWatermarkOrThrow(params: {
+  dataDirOverride?: string;
+  injectFailureForTest?: boolean;
+}): void {
+  const opts = params.dataDirOverride ? { dataDir: params.dataDirOverride } : undefined;
+  if (params.injectFailureForTest) {
+    throw new Error("Simulated outbound_dispatch_guard write failure (test injection)");
   }
-  if (counts.failed === submissions.length) return "FAILED";
-  return "PARTIAL";
+  const guard = checkOutboundDispatchGuard(undefined, opts);
+  if (!guard.allowed || !guard.state || guard.state.locked) {
+    throw new Error(
+      `outbound_dispatch_guard không ở trạng thái ALLOWED trước khi ghi mốc (${guard.status}: ${guard.reason}).`
+    );
+  }
+  const liveWm = readDbOutboundWatermarksReadOnly(opts);
+  recordOutboundDispatchWatermark(
+    {
+      formSubmissionMaxId: liveWm.formSubmissionMaxId,
+      formSubmissionCount: liveWm.formSubmissionCount,
+      formLastSubmittedAt: new Date().toISOString(),
+    },
+    opts
+  );
+  // Read-after-write verification: guarantee guard file on disk actually advanced before clicking Submit!
+  const verifyRead = readOutboundDispatchGuard(opts);
+  if (verifyRead.status !== "OK" || !verifyRead.state || verifyRead.state.locked) {
+    throw new Error(
+      `Không xác minh được outbound_dispatch_guard sau khi ghi mốc (status=${verifyRead.status}).`
+    );
+  }
+  if (
+    verifyRead.state.watermarks.formSubmissionCount < liveWm.formSubmissionCount ||
+    verifyRead.state.watermarks.formSubmissionMaxId < liveWm.formSubmissionMaxId
+  ) {
+    throw new Error(
+      `Mốc outbound_dispatch_guard đọc lại chưa đạt mốc DB thực tế (guard=${verifyRead.state.watermarks.formSubmissionCount}/${verifyRead.state.watermarks.formSubmissionMaxId}, live=${liveWm.formSubmissionCount}/${liveWm.formSubmissionMaxId}).`
+    );
+  }
+}
+
+function resyncFormWatermarkAfterPreDispatchAbort(params: {
+  wasGuardAllowedBeforeSubmitting: boolean;
+  submissionUuid: string;
+  dataDirOverride?: string;
+}): void {
+  if (!params.wasGuardAllowedBeforeSubmitting) return;
+  try {
+    const opts = params.dataDirOverride ? { dataDir: params.dataDirOverride } : undefined;
+    const guardAfter = checkOutboundDispatchGuard(undefined, opts);
+    // NEVER unlock a pre-existing or newly-applied LOCKED / CORRUPT / MISSING guard!
+    if (
+      guardAfter.status === "WATERMARK_LAG" &&
+      guardAfter.state !== null &&
+      !guardAfter.state.locked
+    ) {
+      const liveWm = readDbOutboundWatermarksReadOnly(opts);
+      reconcileAndUnlockOutboundDispatch(
+        {
+          reconciledBy: "google-form-pre-dispatch-abort",
+          confirmReconciled: true,
+          watermarks: {
+            formSubmissionMaxId: liveWm.formSubmissionMaxId,
+            formSubmissionCount: liveWm.formSubmissionCount,
+          },
+          allowWatermarkRegressionReset: true,
+          confirmDbWatermarkReconciliation: true,
+          regressionResetReason: `Pre-dispatch route abort CANCELLED_NOT_STARTED (${params.submissionUuid})`,
+        },
+        opts
+      );
+    }
+  } catch {
+    // Fail-closed: if resync fails, guard remains locked for manual reconciliation.
+  }
 }
 
 function bumpProductionGuardWatermarkBestEffort(dataDirOverride?: string): void {
@@ -1661,7 +1773,7 @@ function bumpProductionGuardWatermarkBestEffort(dataDirOverride?: string): void 
       opts
     );
   } catch {
-    // Non-fatal if guard cannot be updated; production always checks guard before every dispatch.
+    // Non-fatal ONLY for post-batch timestamp sync after submits have already completed.
   }
 }
 
@@ -2136,6 +2248,40 @@ export async function submitGoogleFormBatch(
   }
 
   // MODE 2 & 3 (`form_dry_run` & `production`):
+  // Acquire cross-process DB lease immediately before enqueueing so another Node process cannot
+  // prematurely recover this queued/running batch, with lightweight `.unref()` heartbeat timer.
+  const leaseOwnerId = `gf-worker-${process.pid}-${crypto.randomUUID()}`;
+  googleFormRepo.acquireGoogleFormBatchLease(batchId, {
+    ownerId: leaseOwnerId,
+    ownerPid: process.pid,
+    leaseMs: GOOGLE_FORM_BATCH_LEASE_MS,
+  });
+  let leaseHeartbeatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    try {
+      googleFormRepo.renewGoogleFormBatchLease(batchId, {
+        ownerId: leaseOwnerId,
+        ownerPid: process.pid,
+        leaseMs: GOOGLE_FORM_BATCH_LEASE_MS,
+      });
+    } catch {
+      // ignore transient heartbeat failure
+    }
+  }, GOOGLE_FORM_BATCH_HEARTBEAT_MS);
+  if (typeof leaseHeartbeatTimer.unref === "function") {
+    leaseHeartbeatTimer.unref();
+  }
+  const stopAndReleaseBatchLease = () => {
+    if (leaseHeartbeatTimer) {
+      clearInterval(leaseHeartbeatTimer);
+      leaseHeartbeatTimer = null;
+    }
+    try {
+      googleFormRepo.releaseGoogleFormBatchLease(batchId, leaseOwnerId);
+    } catch {
+      // ignore release failure
+    }
+  };
+
   // Enqueue EXACTLY 1 batch task into SequentialTaskQueue (`jobType: "GOOGLE_FORM_SUBMIT"`)
   // running Option A ephemeral `chromium.launch()` -> fresh `browser.newContext()` per student (NEVER touches `./playwright-auth`).
   const executionPromise = taskQueue.enqueue<{
@@ -2147,6 +2293,11 @@ export async function submitGoogleFormBatch(
     description: `Nộp Google Form (${executionMode}, ${createdSubmissions.length} HV, kỳ ${periodKey})`,
     execute: async () => {
       markGoogleFormBatchActiveInProcess(batchId, true);
+      googleFormRepo.renewGoogleFormBatchLease(batchId, {
+        ownerId: leaseOwnerId,
+        ownerPid: process.pid,
+        leaseMs: GOOGLE_FORM_BATCH_LEASE_MS,
+      });
       try {
       const startEpoch = getQueueStopEpoch();
       const startedAt = new Date().toISOString();
@@ -2199,6 +2350,12 @@ export async function submitGoogleFormBatch(
             const sub = createdSubmissions[i];
             const planned = plannedByRowIndex[i];
 
+            googleFormRepo.renewGoogleFormBatchLease(batchId, {
+              ownerId: leaseOwnerId,
+              ownerPid: process.pid,
+              leaseMs: GOOGLE_FORM_BATCH_LEASE_MS,
+            });
+
             if (params.onBeforeStudentForTest) {
               await params.onBeforeStudentForTest(i, sub.submissionUuid);
             }
@@ -2234,11 +2391,15 @@ export async function submitGoogleFormBatch(
             let context: BrowserContext | null = null;
             let submitClicked = false;
             let markedSubmissionActive = false;
+            let wasGuardAllowedBeforeSubmitting = false;
+            let formResponseObserved = false;
+            let abortedBeforeNetworkDispatch = false;
+            let abortBeforeNetworkDispatchReason = "";
             let abortBatchAfterRow = false;
             let abortReasonForRemaining = "";
             const capturedScreenshots: Buffer[] = [];
 
-            try {
+            rowScope: try {
               context = await browser.newContext({
                 viewport: { width: 1440, height: 960 },
               });
@@ -2257,7 +2418,7 @@ export async function submitGoogleFormBatch(
                 });
                 abortBatchAfterRow = true;
                 abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
-                continue;
+                break rowScope;
               }
 
               // Pre-fill safety: login wall, CAPTCHA, and redirected URL verification
@@ -2326,7 +2487,7 @@ export async function submitGoogleFormBatch(
                   level: "INFO",
                   message: `[${i + 1}/${createdSubmissions.length}] Lớp ${sub.actualClassCode}: DRY_RUN_OK.`,
                 });
-                continue;
+                break rowScope;
               }
 
               // MODE 3: `production`
@@ -2343,7 +2504,7 @@ export async function submitGoogleFormBatch(
                 });
                 abortBatchAfterRow = true;
                 abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
-                continue;
+                break rowScope;
               }
 
               const preScrollGuard = checkOutboundDispatchGuard(undefined, guardPathOpts);
@@ -2363,20 +2524,66 @@ export async function submitGoogleFormBatch(
                 });
                 abortBatchAfterRow = true;
                 abortReasonForRemaining = lockMsg;
-                continue;
+                break rowScope;
               }
 
-              // BUG #3 fix: Scroll Submit button into view & check login/CAPTCHA STRICTLY BEFORE
-              // transitioning to SUBMITTING or bumping outbound_dispatch_guard watermark!
+              // BUG #3 + #2 fix: Scroll Submit button into view AND verify actionability (visible + stable +
+              // receivesEvents + enabled via `click({ trial: true })`) with 50ms stop polling STRICTLY BEFORE
+              // transitioning to SUBMITTING or advancing outbound_dispatch_guard watermark!
               const submitScrollTimeoutMs =
                 typeof params.submitScrollTimeoutMsForTest === "number" &&
                 params.submitScrollTimeoutMsForTest >= 200
                   ? params.submitScrollTimeoutMsForTest
                   : 10000;
-              await submitBtn.scrollIntoViewIfNeeded({ timeout: submitScrollTimeoutMs });
+              await runStopAwareAction({
+                startEpoch,
+                stopMessage: "Đã dừng khẩn cấp bởi giáo viên trong lúc cuộn tới nút Gửi.",
+                action: () => submitBtn.scrollIntoViewIfNeeded({ timeout: submitScrollTimeoutMs }),
+              });
+              await runStopAwareAction({
+                startEpoch,
+                stopMessage: "Đã dừng khẩn cấp bởi giáo viên trong lúc chờ nút Gửi sẵn sàng.",
+                action: () =>
+                  submitBtn.click({ trial: true, timeout: submitScrollTimeoutMs }),
+              });
               await assertNoLoginOrCaptcha(page);
 
-              // Final stop check IMMEDIATELY after scroll completes (with ZERO awaits before click!)
+              // Pre-dispatch route interceptor registered BEFORE SUBMITTING so zero awaits sit between
+              // watermark advance and submitBtn.click(), and any late stop/guard lock before POST leaves
+              // the browser aborts cleanly!
+              const formResponseUrlMatcher = (url: URL) =>
+                isMatchingFormResponseUrl(url.href, formId, allowLocalTestOrigin);
+              const formResponseRouteHandler = async (route: Route) => {
+                try {
+                  const req = route.request();
+                  if (
+                    req.method().toUpperCase() === "POST" &&
+                    isMatchingFormResponseUrl(req.url(), formId, allowLocalTestOrigin)
+                  ) {
+                    if (isQueueEmergencyStopped(startEpoch)) {
+                      abortedBeforeNetworkDispatch = true;
+                      abortBeforeNetworkDispatchReason =
+                        "Đã dừng khẩn cấp bởi giáo viên ngay trước khi gói tin formResponse rời trình duyệt.";
+                      await route.abort("aborted");
+                      return;
+                    }
+                    const liveGuard = checkOutboundDispatchGuard(undefined, guardPathOpts);
+                    if (!liveGuard.allowed) {
+                      abortedBeforeNetworkDispatch = true;
+                      abortBeforeNetworkDispatchReason = `[OUTBOUND_DISPATCH_LOCKED] ${liveGuard.reason}`;
+                      await route.abort("aborted");
+                      return;
+                    }
+                  }
+                  await route.continue();
+                } catch {
+                  // ignore route handler errors if page closed
+                }
+              };
+              await page.route(formResponseUrlMatcher, formResponseRouteHandler);
+
+              try {
+              // Final stop check IMMEDIATELY before atomic SUBMITTING + watermark advance + click (ZERO awaits after this!)
               if (isQueueEmergencyStopped(startEpoch)) {
                 googleFormRepo.finalizeSubmission({
                   submissionUuid: sub.submissionUuid,
@@ -2385,10 +2592,10 @@ export async function submitGoogleFormBatch(
                 });
                 abortBatchAfterRow = true;
                 abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
-                continue;
+                break rowScope;
               }
 
-              // Final outbound_dispatch_guard check IMMEDIATELY after scroll completes!
+              // Final outbound_dispatch_guard check IMMEDIATELY before atomic SUBMITTING + watermark advance + click!
               const preSubmitGuard = checkOutboundDispatchGuard(undefined, guardPathOpts);
               if (!preSubmitGuard.allowed) {
                 const lockMsg = `[OUTBOUND_DISPATCH_LOCKED] ${preSubmitGuard.reason}`;
@@ -2406,8 +2613,13 @@ export async function submitGoogleFormBatch(
                 });
                 abortBatchAfterRow = true;
                 abortReasonForRemaining = lockMsg;
-                continue;
+                break rowScope;
               }
+              wasGuardAllowedBeforeSubmitting =
+                preSubmitGuard.allowed &&
+                preSubmitGuard.status === "ALLOWED" &&
+                preSubmitGuard.state !== null &&
+                !preSubmitGuard.state.locked;
 
               // Register in-process active tracker & perform atomic Tier-3 `SUBMITTING` transition BEFORE clicking Submit
               markGoogleFormSubmissionActiveInProcess(sub.submissionUuid, true);
@@ -2433,14 +2645,39 @@ export async function submitGoogleFormBatch(
                   level: "WARN",
                   message: `[${i + 1}/${createdSubmissions.length}] Lớp ${sub.actualClassCode}: bỏ qua trước khi bấm Gửi (${trans.code}).`,
                 });
-                continue;
+                break rowScope;
               }
 
-              // Advance outbound_dispatch_guard watermark monotonically as soon as production row enters SUBMITTING
-              bumpProductionGuardWatermarkBestEffort(params.dataDirOverride);
+              // ITEM #4 (P1): Strict fail-closed outbound_dispatch_guard watermark write + read-back BEFORE clicking Submit!
+              try {
+                advanceProductionGuardWatermarkOrThrow({
+                  dataDirOverride: params.dataDirOverride,
+                  injectFailureForTest: params.injectGuardWriteFailureForTest,
+                });
+              } catch (guardWriteErr) {
+                const guardFailMsg = `[OUTBOUND_GUARD_WRITE_FAILED] Không thể lưu/xác minh mốc bảo vệ outbound_dispatch_guard.json trước khi bấm Gửi (${sanitizeErrorMessage(guardWriteErr)}). Đã dừng an toàn (0 lần nộp).`;
+                googleFormRepo.finalizeSubmission({
+                  submissionUuid: sub.submissionUuid,
+                  status: "FAILED",
+                  httpStatus: null,
+                  confirmationMatched: false,
+                  message: guardFailMsg,
+                  screenshotPath: null,
+                });
+                taskQueue.log({
+                  jobId: `gf-batch-${batchId}`,
+                  jobType: "GOOGLE_FORM_SUBMIT",
+                  classId: sub.actualClassCode,
+                  level: "ERROR",
+                  message: `[${i + 1}/${createdSubmissions.length}] Lớp ${sub.actualClassCode}: FAILED (OUTBOUND_GUARD_WRITE_FAILED trước khi bấm Gửi).`,
+                });
+                abortBatchAfterRow = true;
+                abortReasonForRemaining = guardFailMsg;
+                break rowScope;
+              }
 
               // Intercept exact `formResponse` HTTP response for approved `formId`
-              let formResponseObserved = false;
+              formResponseObserved = false;
               let formResponseHttpStatus: number | null = null;
               let networkFailedAfterSubmit = false;
 
@@ -2460,7 +2697,9 @@ export async function submitGoogleFormBatch(
                 try {
                   if (request.method().toUpperCase() !== "POST") return;
                   if (isMatchingFormResponseUrl(request.url(), formId, allowLocalTestOrigin)) {
-                    networkFailedAfterSubmit = true;
+                    if (!abortedBeforeNetworkDispatch) {
+                      networkFailedAfterSubmit = true;
+                    }
                   }
                 } catch {
                   // ignore listener errors
@@ -2472,7 +2711,7 @@ export async function submitGoogleFormBatch(
 
               try {
                 submitClicked = true;
-                await submitBtn.click({ timeout: 10000 });
+                await submitBtn.click({ force: true, timeout: 10000 });
 
                 // Wait for BOTH Proof A (HTTP 2xx formResponse) AND Proof B (genuine confirmation screen)
                 const confirmTimeoutMs =
@@ -2493,6 +2732,10 @@ export async function submitGoogleFormBatch(
                 };
 
                 while (Date.now() < deadlineMs) {
+                  if (abortedBeforeNetworkDispatch && !formResponseObserved) {
+                    break;
+                  }
+
                   domConfirmation = await checkGenuineConfirmationScreen({
                     page,
                     approvedFormId: formId,
@@ -2512,12 +2755,45 @@ export async function submitGoogleFormBatch(
                   if (domConfirmation.loginRedirect || domConfirmation.captchaDetected) {
                     break;
                   }
+                  if (abortedBeforeNetworkDispatch && !formResponseObserved) {
+                    break;
+                  }
                   if (networkFailedAfterSubmit) {
                     // Brief grace wait in case browser errored immediately
                     await sleep(200);
                     break;
                   }
                   await sleep(120);
+                }
+
+                // ITEM #2c: Pre-dispatch route abort with 0 formResponse observed -> CANCELLED_NOT_STARTED + safe watermark resync
+                if (abortedBeforeNetworkDispatch && !formResponseObserved) {
+                  const cancelReason =
+                    abortBeforeNetworkDispatchReason ||
+                    "Đã chặn gói tin formResponse trước khi rời trình duyệt.";
+                  googleFormRepo.finalizeSubmission({
+                    submissionUuid: sub.submissionUuid,
+                    status: "CANCELLED_NOT_STARTED",
+                    httpStatus: null,
+                    confirmationMatched: false,
+                    message: cancelReason,
+                    screenshotPath: null,
+                  });
+                  resyncFormWatermarkAfterPreDispatchAbort({
+                    wasGuardAllowedBeforeSubmitting,
+                    submissionUuid: sub.submissionUuid,
+                    dataDirOverride: params.dataDirOverride,
+                  });
+                  taskQueue.log({
+                    jobId: `gf-batch-${batchId}`,
+                    jobType: "GOOGLE_FORM_SUBMIT",
+                    classId: sub.actualClassCode,
+                    level: "WARN",
+                    message: `[${i + 1}/${createdSubmissions.length}] Lớp ${sub.actualClassCode}: CANCELLED_NOT_STARTED (đã chặn gói tin trước khi rời trình duyệt).`,
+                  });
+                  abortBatchAfterRow = true;
+                  abortReasonForRemaining = cancelReason;
+                  break rowScope;
                 }
 
                 // Capture post-submit screen evidence (non-fatal)
@@ -2612,8 +2888,30 @@ export async function submitGoogleFormBatch(
                 page.off("response", onResponse);
                 page.off("requestfailed", onRequestFailed);
               }
+              } finally {
+                await page.unroute(formResponseUrlMatcher, formResponseRouteHandler).catch(() => {});
+              }
             } catch (err) {
-              if (submitClicked) {
+              if (abortedBeforeNetworkDispatch && !formResponseObserved) {
+                const cancelReason =
+                  abortBeforeNetworkDispatchReason ||
+                  "Đã chặn gói tin formResponse trước khi rời trình duyệt.";
+                googleFormRepo.finalizeSubmission({
+                  submissionUuid: sub.submissionUuid,
+                  status: "CANCELLED_NOT_STARTED",
+                  httpStatus: null,
+                  confirmationMatched: false,
+                  message: cancelReason,
+                  screenshotPath: null,
+                });
+                resyncFormWatermarkAfterPreDispatchAbort({
+                  wasGuardAllowedBeforeSubmitting,
+                  submissionUuid: sub.submissionUuid,
+                  dataDirOverride: params.dataDirOverride,
+                });
+                abortBatchAfterRow = true;
+                abortReasonForRemaining = cancelReason;
+              } else if (submitClicked) {
                 // Submit was ALREADY clicked -> MUST record UNKNOWN and stay locked!
                 googleFormRepo.finalizeSubmission({
                   submissionUuid: sub.submissionUuid,
@@ -2726,7 +3024,7 @@ export async function submitGoogleFormBatch(
         limit: MAX_GOOGLE_FORM_STUDENTS_PER_BATCH + 10,
         order: "asc",
       });
-      const finalBatchStatus = computeFinalBatchStatus(finalSubs);
+      const finalBatchStatus = computeGoogleFormBatchStatusFromRows(finalSubs);
       const completedCount = finalSubs.filter(
         (s) => s.status !== "PENDING" && s.status !== "SUBMITTING"
       ).length;
@@ -2756,6 +3054,7 @@ export async function submitGoogleFormBatch(
 
       return { batch: updatedBatch, submissions: finalSubs };
       } finally {
+        stopAndReleaseBatchLease();
         markGoogleFormBatchActiveInProcess(batchId, false);
       }
     },
@@ -2766,6 +3065,7 @@ export async function submitGoogleFormBatch(
   const finalizeRejectedQueuedBatch = (
     err: unknown
   ): { batch: GoogleFormBatchRecord; submissions: GoogleFormSubmissionRecord[] } => {
+    stopAndReleaseBatchLease();
     const cleanReason = sanitizeErrorMessage(err);
     googleFormRepo.markPendingRowsCancelledNotStarted(batchId, cleanReason);
     const finalSubs = googleFormRepo.listSubmissions({
@@ -2774,7 +3074,7 @@ export async function submitGoogleFormBatch(
       limit: MAX_GOOGLE_FORM_STUDENTS_PER_BATCH + 10,
       order: "asc",
     });
-    const finalBatchStatus = computeFinalBatchStatus(finalSubs);
+    const finalBatchStatus = computeGoogleFormBatchStatusFromRows(finalSubs);
     const completedCount = finalSubs.filter(
       (s) => s.status !== "PENDING" && s.status !== "SUBMITTING"
     ).length;

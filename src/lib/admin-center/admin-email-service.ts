@@ -96,7 +96,23 @@ const MAX_STOPPED_BATCH_UUIDS = 500;
 
 const globalForStoppedEmailBatches = globalThis as unknown as {
   __mindxAdminEmailStoppedBatchUuids?: Map<string, number>;
+  __mindxActiveEmailSendingAuditUuids?: Set<string>;
 };
+
+function getActiveEmailSendingSet(): Set<string> {
+  if (!globalForStoppedEmailBatches.__mindxActiveEmailSendingAuditUuids) {
+    globalForStoppedEmailBatches.__mindxActiveEmailSendingAuditUuids = new Set<string>();
+  }
+  return globalForStoppedEmailBatches.__mindxActiveEmailSendingAuditUuids;
+}
+
+export function isEmailAuditActivelySendingInProcess(
+  auditUuid?: string | null
+): boolean {
+  const clean = String(auditUuid || "").trim();
+  if (!clean) return false;
+  return getActiveEmailSendingSet().has(clean);
+}
 
 function getStoppedBatchMap(): Map<string, number> {
   if (!globalForStoppedEmailBatches.__mindxAdminEmailStoppedBatchUuids) {
@@ -657,6 +673,9 @@ export function toAdminEmailAuditSummaryDto(
     reconciledAt: row.reconciledAt ?? null,
     reconciledBy: row.reconciledBy ?? null,
     reconcileNote: row.reconcileNote ?? null,
+    activelySending:
+      row.deliveryStatus === "SENDING" &&
+      isEmailAuditActivelySendingInProcess(row.auditUuid),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -2067,179 +2086,204 @@ async function dispatchSingleAuditedEmail(
   }
 
   const auditUuid = reserved.auditUuid;
-
-  // 5. Dry-run short-circuit (0 network / 0 SMTP)
-  if (params.mode === "dry_run") {
-    adminCenterRepo.finalizeEmailSendAudit({
-      auditUuid,
-      deliveryStatus: "DRY_RUN",
-      acceptedCount: 0,
-      rejectedCount: 0,
-      errorMessage: null,
-      nowIso,
-    });
-    return {
-      success: true,
-      auditUuid,
-      deliveryStatus: "DRY_RUN",
-      deliveryStatusLabel: getDeliveryStatusLabel("DRY_RUN"),
-      acceptedCount: 0,
-      rejectedCount: 0,
-      errorCode: null,
-      errorMessage: null,
-    };
-  }
-
-  const extraSecrets = [
-    params.smtpConfig.rawPassword,
-    params.smtpConfig.password,
-    params.smtpConfig.username,
-    params.smtpConfig.fromAddress,
-    params.smtpConfig.trialRecipient,
-    ...params.smtpConfig.managerAllowlist,
-    ...cleanRecipients,
-  ].filter(Boolean);
-
-  // 6. Advance monotonic outbound guard watermark BEFORE calling SMTP (fail-closed if guard vanishes/corrupts)
-  try {
-    const dbWm = readDbOutboundWatermarksReadOnly();
-    recordOutboundDispatchWatermark({
-      emailAuditMaxId: Math.max(Number(reserved.record.id || 0), dbWm.emailAuditMaxId),
-      emailAuditCount: Math.max(1, dbWm.emailAuditCount),
-    });
-  } catch (guardErr) {
-    const latestGuard = checkOutboundDispatchGuard();
-    const safeGuardErr = sanitizeEmailErrorMessage(guardErr, extraSecrets);
-    adminCenterRepo.finalizeEmailSendAudit({
-      auditUuid,
-      deliveryStatus: "FAILED_BEFORE_SEND",
-      acceptedCount: 0,
-      rejectedCount: 0,
-      errorMessage: safeGuardErr,
-      nowIso,
-    });
-    throw new AdminEmailServiceError(
-      `Không thể ghi mốc bảo vệ outbound_dispatch_guard trước khi gửi: ${safeGuardErr}`,
-      {
-        code: "OUTBOUND_DISPATCH_GUARD_LOCKED",
-        statusCode: 423,
-        extra: {
-          auditUuid,
-          guardStatus: latestGuard.status,
-          lagDetails: latestGuard.lagDetails,
-        },
-      }
-    );
-  }
-
-  // 7. Call SMTP outside SQLite transaction
-  const fromHeader = cleanSingleLine(
-    params.smtpConfig.from || params.smtpConfig.username || "mindx-ops@localhost"
-  );
-
-  const transport =
-    params.transportOverride ?? createNodemailerSmtpTransport(params.smtpConfig);
-  const shouldCloseTransport =
-    !params.transportOverride && typeof transport.close === "function";
-
-  let deliveryStatus: AdminEmailDeliveryStatus;
-  let acceptedCount = 0;
-  let rejectedCount = 0;
-  let errorCode: string | null = null;
-  let errorMessage: string | null = null;
+  const activeSendingSet = getActiveEmailSendingSet();
+  activeSendingSet.add(auditUuid);
 
   try {
-    const sendResult = await transport.sendMail({
-      from: fromHeader,
-      to: cleanRecipients,
-      subject: cleanSubject,
-      text: params.text,
-      html: params.html,
-      attachments: params.attachments,
-    });
-    const classified = classifySmtpResult(cleanRecipients, sendResult);
-    deliveryStatus = classified.deliveryStatus;
-    acceptedCount = classified.acceptedCount;
-    rejectedCount = classified.rejectedCount;
-    errorCode = classified.errorCode;
-    errorMessage = classified.errorMessage
-      ? sanitizeEmailErrorMessage(classified.errorMessage, extraSecrets)
-      : null;
-  } catch (smtpErr) {
-    const classifiedErr = classifySmtpThrownError(smtpErr);
-    deliveryStatus = classifiedErr.status;
-    acceptedCount = 0;
-    rejectedCount = deliveryStatus === "REJECTED" ? cleanRecipients.length : 0;
-    errorCode = classifiedErr.errorCode;
-    const safeDetail = sanitizeEmailErrorMessage(smtpErr, extraSecrets);
-    errorMessage =
-      deliveryStatus === "UNKNOWN"
-        ? `Mất kết nối hoặc hết thời gian chờ sau khi bắt đầu gửi SMTP (chưa rõ đã gửi hay chưa — cần đối chiếu thủ công): ${safeDetail}`
-        : `Máy chủ SMTP từ chối gửi email: ${safeDetail}`;
-  } finally {
-    if (shouldCloseTransport) {
-      try {
-        transport.close?.();
-      } catch {
-        // ignore close errors
-      }
+    // 5. Dry-run short-circuit (0 network / 0 SMTP)
+    if (params.mode === "dry_run") {
+      adminCenterRepo.finalizeEmailSendAudit({
+        auditUuid,
+        deliveryStatus: "DRY_RUN",
+        acceptedCount: 0,
+        rejectedCount: 0,
+        errorMessage: null,
+        nowIso,
+      });
+      return {
+        success: true,
+        auditUuid,
+        deliveryStatus: "DRY_RUN",
+        deliveryStatusLabel: getDeliveryStatusLabel("DRY_RUN"),
+        acceptedCount: 0,
+        rejectedCount: 0,
+        errorCode: null,
+        errorMessage: null,
+      };
     }
-  }
 
-  const finishedNowIso = params.nowIso ? nowIso : new Date().toISOString();
+    const extraSecrets = [
+      params.smtpConfig.rawPassword,
+      params.smtpConfig.password,
+      params.smtpConfig.username,
+      params.smtpConfig.fromAddress,
+      params.smtpConfig.trialRecipient,
+      ...params.smtpConfig.managerAllowlist,
+      ...cleanRecipients,
+    ].filter(Boolean);
 
-  // 8. Finalize audit record durably in SQLite (P2-1: never overwrites an already-reconciled row!)
-  const finalizedRow = adminCenterRepo.finalizeEmailSendAudit({
-    auditUuid,
-    deliveryStatus,
-    acceptedCount,
-    rejectedCount,
-    errorMessage,
-    nowIso: finishedNowIso,
-  });
-
-  if (finalizedRow && finalizedRow.reconciledAt !== null) {
-    const reconciledStatus = finalizedRow.deliveryStatus as AdminEmailDeliveryStatus;
-    return {
-      success: reconciledStatus === "RECONCILED_CONFIRMED_SENT",
-      auditUuid,
-      deliveryStatus: reconciledStatus,
-      deliveryStatusLabel: getDeliveryStatusLabel(reconciledStatus),
-      acceptedCount: Number(finalizedRow.acceptedCount || 0),
-      rejectedCount: Number(finalizedRow.rejectedCount || 0),
-      errorCode: null,
-      errorMessage: finalizedRow.errorMessage ?? null,
-    };
-  }
-
-  // 9. Update outbound dispatch guard timestamp monotonically for any sent/partial/unknown dispatch
-  if (
-    deliveryStatus === "SENT_SMTP" ||
-    deliveryStatus === "PARTIAL" ||
-    deliveryStatus === "UNKNOWN"
-  ) {
+    // 6. Advance monotonic outbound guard watermark BEFORE calling SMTP (fail-closed if guard vanishes/corrupts)
     try {
       const dbWm = readDbOutboundWatermarksReadOnly();
       recordOutboundDispatchWatermark({
         emailAuditMaxId: Math.max(Number(reserved.record.id || 0), dbWm.emailAuditMaxId),
         emailAuditCount: Math.max(1, dbWm.emailAuditCount),
-        emailLastDispatchedAt: finishedNowIso,
       });
-    } catch {
-      // Never mask the actual SMTP delivery outcome after SMTP already completed
+    } catch (guardErr) {
+      const latestGuard = checkOutboundDispatchGuard();
+      const safeGuardErr = sanitizeEmailErrorMessage(guardErr, extraSecrets);
+      adminCenterRepo.finalizeEmailSendAudit({
+        auditUuid,
+        deliveryStatus: "FAILED_BEFORE_SEND",
+        acceptedCount: 0,
+        rejectedCount: 0,
+        errorMessage: safeGuardErr,
+        nowIso,
+      });
+      throw new AdminEmailServiceError(
+        `Không thể ghi mốc bảo vệ outbound_dispatch_guard trước khi gửi: ${safeGuardErr}`,
+        {
+          code: "OUTBOUND_DISPATCH_GUARD_LOCKED",
+          statusCode: 423,
+          extra: {
+            auditUuid,
+            guardStatus: latestGuard.status,
+            lagDetails: latestGuard.lagDetails,
+          },
+        }
+      );
     }
-  }
 
-  return {
-    success: deliveryStatus === "SENT_SMTP",
-    auditUuid,
-    deliveryStatus,
-    deliveryStatusLabel: getDeliveryStatusLabel(deliveryStatus),
-    acceptedCount,
-    rejectedCount,
-    errorCode,
-    errorMessage,
-  };
+    // 7. Call SMTP outside SQLite transaction
+    const fromHeader = cleanSingleLine(
+      params.smtpConfig.from || params.smtpConfig.username || "mindx-ops@localhost"
+    );
+
+    const transport =
+      params.transportOverride ?? createNodemailerSmtpTransport(params.smtpConfig);
+    const shouldCloseTransport =
+      !params.transportOverride && typeof transport.close === "function";
+
+    let deliveryStatus: AdminEmailDeliveryStatus;
+    let acceptedCount = 0;
+    let rejectedCount = 0;
+    let errorCode: string | null = null;
+    let errorMessage: string | null = null;
+
+    try {
+      const sendResult = await transport.sendMail({
+        from: fromHeader,
+        to: cleanRecipients,
+        subject: cleanSubject,
+        text: params.text,
+        html: params.html,
+        attachments: params.attachments,
+      });
+      const classified = classifySmtpResult(cleanRecipients, sendResult);
+      deliveryStatus = classified.deliveryStatus;
+      acceptedCount = classified.acceptedCount;
+      rejectedCount = classified.rejectedCount;
+      errorCode = classified.errorCode;
+      errorMessage = classified.errorMessage
+        ? sanitizeEmailErrorMessage(classified.errorMessage, extraSecrets)
+        : null;
+    } catch (smtpErr) {
+      const classifiedErr = classifySmtpThrownError(smtpErr);
+      deliveryStatus = classifiedErr.status;
+      acceptedCount = 0;
+      rejectedCount = deliveryStatus === "REJECTED" ? cleanRecipients.length : 0;
+      errorCode = classifiedErr.errorCode;
+      const safeDetail = sanitizeEmailErrorMessage(smtpErr, extraSecrets);
+      errorMessage =
+        deliveryStatus === "UNKNOWN"
+          ? `Mất kết nối hoặc hết thời gian chờ sau khi bắt đầu gửi SMTP (chưa rõ đã gửi hay chưa — cần đối chiếu thủ công): ${safeDetail}`
+          : `Máy chủ SMTP từ chối gửi email: ${safeDetail}`;
+    } finally {
+      if (shouldCloseTransport) {
+        try {
+          transport.close?.();
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
+
+    const finishedNowIso = params.nowIso ? nowIso : new Date().toISOString();
+
+    // 8. Finalize audit record durably in SQLite (P2-1: preserves RECONCILED_CONFIRMED_SENT;
+    //    Item #3: reopens RECONCILED_CONFIRMED_NOT_SENT + late SENT_SMTP/PARTIAL as UNKNOWN conflict!)
+    const finalizedRow = adminCenterRepo.finalizeEmailSendAudit({
+      auditUuid,
+      deliveryStatus,
+      acceptedCount,
+      rejectedCount,
+      errorMessage,
+      nowIso: finishedNowIso,
+    });
+
+    if (finalizedRow && finalizedRow.reconciledAt !== null) {
+      const reconciledStatus = finalizedRow.deliveryStatus as AdminEmailDeliveryStatus;
+      return {
+        success: reconciledStatus === "RECONCILED_CONFIRMED_SENT",
+        auditUuid,
+        deliveryStatus: reconciledStatus,
+        deliveryStatusLabel: getDeliveryStatusLabel(reconciledStatus),
+        acceptedCount: Number(finalizedRow.acceptedCount || 0),
+        rejectedCount: Number(finalizedRow.rejectedCount || 0),
+        errorCode: null,
+        errorMessage: finalizedRow.errorMessage ?? null,
+      };
+    }
+
+    const effectiveStatus = (finalizedRow?.deliveryStatus ||
+      deliveryStatus) as AdminEmailDeliveryStatus;
+    const effectiveAccepted = finalizedRow
+      ? Number(finalizedRow.acceptedCount || 0)
+      : acceptedCount;
+    const effectiveRejected = finalizedRow
+      ? Number(finalizedRow.rejectedCount || 0)
+      : rejectedCount;
+    const isReopenedConflict =
+      Boolean(finalizedRow) &&
+      effectiveStatus === "UNKNOWN" &&
+      effectiveStatus !== deliveryStatus &&
+      String(finalizedRow?.errorMessage || "").includes("[LATE_SMTP_CONFLICT]");
+    const effectiveErrorMessage = isReopenedConflict
+      ? finalizedRow?.errorMessage ?? errorMessage
+      : errorMessage;
+    const effectiveErrorCode = isReopenedConflict ? "LATE_SMTP_CONFLICT" : errorCode;
+
+    // 9. Update outbound dispatch guard timestamp monotonically for any sent/partial/unknown dispatch
+    if (
+      effectiveStatus === "SENT_SMTP" ||
+      effectiveStatus === "PARTIAL" ||
+      effectiveStatus === "UNKNOWN"
+    ) {
+      try {
+        const dbWm = readDbOutboundWatermarksReadOnly();
+        recordOutboundDispatchWatermark({
+          emailAuditMaxId: Math.max(Number(reserved.record.id || 0), dbWm.emailAuditMaxId),
+          emailAuditCount: Math.max(1, dbWm.emailAuditCount),
+          emailLastDispatchedAt: finishedNowIso,
+        });
+      } catch {
+        // Never mask the actual SMTP delivery outcome after SMTP already completed
+      }
+    }
+
+    return {
+      success: effectiveStatus === "SENT_SMTP",
+      auditUuid,
+      deliveryStatus: effectiveStatus,
+      deliveryStatusLabel: getDeliveryStatusLabel(effectiveStatus),
+      acceptedCount: effectiveAccepted,
+      rejectedCount: effectiveRejected,
+      errorCode: effectiveErrorCode,
+      errorMessage: effectiveErrorMessage,
+    };
+  } finally {
+    activeSendingSet.delete(auditUuid);
+  }
 }
 
 // ============================================================================
@@ -4610,6 +4654,19 @@ export function reconcileAdminEmailAudit(
       {
         code: "EMAIL_AUDIT_NOT_UNRESOLVED",
         statusCode: 409,
+      }
+    );
+  }
+  if (
+    existing.deliveryStatus === "SENDING" &&
+    isEmailAuditActivelySendingInProcess(auditUuid)
+  ) {
+    throw new AdminEmailServiceError(
+      "Email này đang được gửi trực tiếp tới máy chủ SMTP trong tiến trình hiện tại — vui lòng chờ hoàn tất trước khi đối chiếu.",
+      {
+        code: "EMAIL_AUDIT_STILL_SENDING",
+        statusCode: 409,
+        extra: { auditUuid, activelySending: true },
       }
     );
   }

@@ -90,9 +90,11 @@ import {
   isTaRoleNameStrict,
   isTeacherPlaceholderName,
   resolveTeacherIdentity3Tier,
+  sanitizeWorkEmailStrict,
 } from "./admin-teacher-identity";
 import { buildInstructorSummariesAndCampusText } from "./admin-zalo-reminder";
 import { getAdminAutoSyncStatus } from "./admin-auto-sync-scheduler";
+import { isEmailAuditActivelySendingInProcess } from "./admin-email-service";
 import type {
   AdminBlockType,
   AdminBtvnCodingSummary,
@@ -4212,6 +4214,9 @@ export function buildAdminOverviewResponse(options?: {
       reconcileNote: row.reconcileNote
         ? redactEmailAddresses(redactSecrets(row.reconcileNote))
         : null,
+      activelySending:
+        row.deliveryStatus === "SENDING" &&
+        isEmailAuditActivelySendingInProcess(row.auditUuid),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     })
@@ -5402,6 +5407,362 @@ export interface AdminLmsFetchedBundle {
   expectedTotal?: number | null;
   duplicateClassCodes?: string[];
   resolvedCentreIds?: string[];
+  teacherDirectoryResult?: LmsTeachersDirectoryResult;
+}
+
+const BROWSER_TEACHERS_DIRECTORY_QUERY_WITH_CENTRES = `
+  query LmsTeachersDirectory($centres: [String], $pageIndex: Int) {
+    teachers(payload: { centres_in: $centres, pageIndex: $pageIndex, itemsPerPage: 100 }) {
+      data {
+        id
+        fullName
+        username
+        email
+        isActive
+      }
+      pagination {
+        total
+      }
+    }
+  }
+`;
+
+const BROWSER_TEACHERS_DIRECTORY_QUERY_WITH_CENTRES_NO_PAG = `
+  query LmsTeachersDirectory($centres: [String], $pageIndex: Int) {
+    teachers(payload: { centres_in: $centres, pageIndex: $pageIndex, itemsPerPage: 100 }) {
+      data {
+        id
+        fullName
+        username
+        email
+        isActive
+      }
+    }
+  }
+`;
+
+const BROWSER_TEACHERS_DIRECTORY_QUERY_ALL = `
+  query LmsTeachersDirectory($pageIndex: Int) {
+    teachers(payload: { pageIndex: $pageIndex, itemsPerPage: 100 }) {
+      data {
+        id
+        fullName
+        username
+        email
+        isActive
+      }
+      pagination {
+        total
+      }
+    }
+  }
+`;
+
+const BROWSER_TEACHERS_DIRECTORY_QUERY_ALL_NO_PAG = `
+  query LmsTeachersDirectory($pageIndex: Int) {
+    teachers(payload: { pageIndex: $pageIndex, itemsPerPage: 100 }) {
+      data {
+        id
+        fullName
+        username
+        email
+        isActive
+      }
+    }
+  }
+`;
+
+async function fetchTeachersDirectoryInAdminBrowserSession(
+  page: Page,
+  hdrs: Record<string, string>,
+  centreIds: string[],
+  centreFilterDisabled: boolean
+): Promise<LmsTeachersDirectoryResult> {
+  const cleanCentres = Array.from(
+    new Set((centreIds || []).map((c) => String(c || "").trim()).filter(Boolean))
+  );
+  if (cleanCentres.length === 0 && !centreFilterDisabled) {
+    return {
+      teachers: [],
+      directoryComplete: false,
+      pagesFetched: 0,
+      error:
+        "Không xác định được mã cơ sở LMS (centreIds) để đồng bộ danh bạ giáo viên trong chế độ trình duyệt.",
+    };
+  }
+
+  try {
+    const rawResult = await page.evaluate(
+      async ({
+        hdrs: inHdrs,
+        centres,
+        useCentres,
+        queryWithPag,
+        queryNoPag,
+      }: any) => {
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+        };
+        for (const [k, v] of Object.entries(inHdrs || {})) {
+          const kl = k.toLowerCase();
+          if (
+            kl === "authorization" ||
+            kl === "token" ||
+            kl.startsWith("x-") ||
+            kl.startsWith("apollo-")
+          ) {
+            headers[k] = String(v);
+          }
+        }
+        const gql = async (query: string, variables: any) => {
+          const r = await fetch("https://lms-api.mindx.edu.vn/", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              operationName: "LmsTeachersDirectory",
+              query,
+              variables,
+            }),
+          });
+          const parsed =
+            typeof r?.json === "function" ? await r.json().catch(() => null) : null;
+          if (!r || !r.ok) {
+            const gqlMsg =
+              Array.isArray(parsed?.errors) && parsed.errors.length > 0
+                ? String(parsed.errors[0]?.message || "")
+                : "";
+            return {
+              status: Number(r?.status || 0),
+              errors: [{ message: gqlMsg || `HTTP ${r?.status ?? "ERR"} khi tải danh bạ giáo viên LMS.` }],
+              data: null,
+            };
+          }
+          if (!parsed || typeof parsed !== "object") {
+            return {
+              status: Number(r.status || 0),
+              errors: [{ message: `Phản hồi danh bạ giáo viên LMS không hợp lệ (HTTP ${r.status}).` }],
+              data: null,
+            };
+          }
+          return {
+            status: Number(r.status || 200),
+            errors: Array.isArray(parsed.errors) ? parsed.errors : [],
+            data: parsed.data ?? null,
+          };
+        };
+
+        const isSchemaErr = (errors: any[]) => {
+          if (!Array.isArray(errors) || errors.length === 0) return false;
+          const combined = errors.map((e) => String(e?.message || "")).join(" | ");
+          return /cannot query field|unknown field|unknown argument|did you mean|field .* doesn'?t exist|not defined by type|graphql_validation_failed/i.test(
+            combined
+          );
+        };
+
+        const ITEMS_PER_PAGE = 100;
+        const MAX_PAGES = 10;
+        const queryVariants = [queryWithPag, queryNoPag];
+        let activeVariantIdx = 0;
+        const collected: Array<{
+          id: string;
+          fullName: string;
+          username: string;
+          rawEmail: string;
+          isActive: boolean;
+        }> = [];
+        const seenIds = new Set<string>();
+        let pagesFetched = 0;
+        let totalReported: number | null = null;
+
+        for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
+          const variables = useCentres
+            ? { centres, pageIndex }
+            : { pageIndex };
+          let res = await gql(queryVariants[activeVariantIdx], variables);
+          while (
+            pageIndex === 0 &&
+            activeVariantIdx + 1 < queryVariants.length &&
+            res.errors.length > 0 &&
+            isSchemaErr(res.errors)
+          ) {
+            activeVariantIdx++;
+            res = await gql(queryVariants[activeVariantIdx], variables);
+          }
+
+          if (res.errors.length > 0) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              error: String(res.errors[0]?.message || "GraphQL teachers directory error"),
+            };
+          }
+          if (res.status < 200 || res.status >= 300) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              error: `HTTP ${res.status} khi tải danh bạ giáo viên LMS (teachers).`,
+            };
+          }
+          const conn = res.data?.teachers;
+          const pageList = conn?.data;
+          if (!conn || typeof conn !== "object" || !Array.isArray(pageList)) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              error: "Phản hồi danh bạ giáo viên LMS (teachers.data) không hợp lệ.",
+            };
+          }
+
+          pagesFetched++;
+          const rawTotal = conn?.pagination?.total;
+          if (
+            rawTotal !== null &&
+            rawTotal !== undefined &&
+            typeof rawTotal !== "boolean" &&
+            rawTotal !== ""
+          ) {
+            const parsedTotal = Number(rawTotal);
+            if (Number.isInteger(parsedTotal) && parsedTotal >= 0) {
+              totalReported =
+                totalReported === null
+                  ? parsedTotal
+                  : Math.max(totalReported, parsedTotal);
+            }
+          }
+
+          let missingIdCount = 0;
+          let addedOnThisPage = 0;
+          for (const item of pageList) {
+            if (!item || typeof item !== "object") {
+              missingIdCount++;
+              continue;
+            }
+            const id = String((item as any).id ?? "").trim();
+            if (!id) {
+              missingIdCount++;
+              continue;
+            }
+            if (seenIds.has(id)) continue;
+            seenIds.add(id);
+            collected.push({
+              id,
+              fullName: String((item as any).fullName ?? "").trim(),
+              username: String((item as any).username ?? "").trim(),
+              rawEmail: String((item as any).email ?? "").trim(),
+              isActive:
+                (item as any).isActive !== false &&
+                (item as any).isActive !== 0 &&
+                String((item as any).isActive ?? "").trim().toLowerCase() !== "false",
+            });
+            addedOnThisPage++;
+          }
+
+          if (missingIdCount > 0) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              error: `Danh bạ giáo viên LMS có ${missingIdCount} bản ghi thiếu mã giáo viên (id).`,
+            };
+          }
+          if (pageList.length === 0) {
+            if (totalReported !== null && collected.length < totalReported) {
+              return {
+                teachers: collected,
+                directoryComplete: false,
+                pagesFetched,
+                error: `Danh bạ giáo viên LMS thiếu bản ghi (${collected.length}/${totalReported}).`,
+              };
+            }
+            return {
+              teachers: collected,
+              directoryComplete: true,
+              pagesFetched,
+            };
+          }
+          if (addedOnThisPage === 0) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              error: `Danh bạ giáo viên LMS lặp lại trang ${pageIndex + 1} (0 bản ghi mới).`,
+            };
+          }
+          if (totalReported !== null) {
+            if (collected.length >= totalReported) {
+              return {
+                teachers: collected,
+                directoryComplete: true,
+                pagesFetched,
+              };
+            }
+          } else if (pageList.length < ITEMS_PER_PAGE) {
+            return {
+              teachers: collected,
+              directoryComplete: true,
+              pagesFetched,
+            };
+          }
+          if (pageIndex === MAX_PAGES - 1) {
+            return {
+              teachers: collected,
+              directoryComplete: false,
+              pagesFetched,
+              error: `Danh bạ giáo viên LMS vượt quá giới hạn ${MAX_PAGES} trang (${collected.length}/${totalReported ?? "?"}).`,
+            };
+          }
+        }
+
+        return {
+          teachers: collected,
+          directoryComplete: false,
+          pagesFetched,
+          error: "Không hoàn tất đồng bộ danh bạ giáo viên LMS.",
+        };
+      },
+      {
+        hdrs,
+        centres: cleanCentres,
+        useCentres: cleanCentres.length > 0,
+        queryWithPag:
+          cleanCentres.length > 0
+            ? BROWSER_TEACHERS_DIRECTORY_QUERY_WITH_CENTRES
+            : BROWSER_TEACHERS_DIRECTORY_QUERY_ALL,
+        queryNoPag:
+          cleanCentres.length > 0
+            ? BROWSER_TEACHERS_DIRECTORY_QUERY_WITH_CENTRES_NO_PAG
+            : BROWSER_TEACHERS_DIRECTORY_QUERY_ALL_NO_PAG,
+      }
+    );
+
+    const normalizedTeachers = Array.isArray(rawResult?.teachers)
+      ? rawResult.teachers.map((t: any) => ({
+          id: String(t?.id || "").trim(),
+          fullName: String(t?.fullName || "").normalize("NFC").trim(),
+          username: String(t?.username || "").trim(),
+          workEmail: sanitizeWorkEmailStrict(t?.rawEmail),
+          isActive: Boolean(t?.isActive),
+        }))
+      : [];
+
+    return {
+      teachers: normalizedTeachers,
+      directoryComplete: rawResult?.directoryComplete === true,
+      pagesFetched: Number(rawResult?.pagesFetched || 0),
+      ...(rawResult?.error ? { error: redactSecrets(String(rawResult.error)) } : {}),
+    };
+  } catch (err: any) {
+    if (isQueueStoppedError(err)) throw err;
+    return {
+      teachers: [],
+      directoryComplete: false,
+      pagesFetched: 0,
+      error: sanitizeErrorMessage(err),
+    };
+  }
 }
 
 export async function fetchSingleLmsClassGqlInAdminSession(
@@ -6243,7 +6604,8 @@ async function findSingleClassViaAdminApi(
 
   for (const cand of candList) {
     const matchedById = new Map<string, any>();
-    let fetchedCount = 0;
+    const seenCandIds = new Set<string>();
+    let observedCandTotal: number | null = null;
     let candComplete = true;
     let candAnyOk = false;
 
@@ -6268,11 +6630,24 @@ async function findSingleClassViaAdminApi(
       candAnyOk = true;
       anyOk = true;
       const pageItems = Array.isArray(res.data) ? res.data : [];
-      fetchedCount += pageItems.length;
+      if (res.total !== null && Number.isFinite(res.total) && res.total >= 0) {
+        observedCandTotal =
+          observedCandTotal === null ? res.total : Math.max(observedCandTotal, res.total);
+      }
+      let missingIdOnPage = 0;
+      let newUniqueOnPage = 0;
       for (const c of pageItems) {
         const nm = String(c?.name || "").trim().toUpperCase();
         const cid = String(c?.id || "").trim();
-        if (nm === normTarget && cid && !matchedById.has(cid)) {
+        if (!cid) {
+          missingIdOnPage++;
+          continue;
+        }
+        if (!seenCandIds.has(cid)) {
+          seenCandIds.add(cid);
+          newUniqueOnPage++;
+        }
+        if (nm === normTarget && !matchedById.has(cid)) {
           matchedById.set(cid, c);
         }
       }
@@ -6285,25 +6660,39 @@ async function findSingleClassViaAdminApi(
           error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
         };
       }
+      if (missingIdOnPage > 0) {
+        candComplete = false;
+        if (!lastErr) {
+          lastErr = `Danh sách tìm lớp ${normTarget} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+        }
+        break;
+      }
       if (pageItems.length === 0) {
-        if (res.total !== null && fetchedCount < res.total) {
+        if (observedCandTotal !== null && seenCandIds.size < observedCandTotal) {
           candComplete = false;
           if (!lastErr) {
-            lastErr = `Danh sách tìm lớp ${normTarget} bị thiếu trang (${fetchedCount}/${res.total}).`;
+            lastErr = `Danh sách tìm lớp ${normTarget} bị thiếu trang (${seenCandIds.size}/${observedCandTotal}).`;
           }
         }
         break;
       }
-      if (res.total !== null && fetchedCount >= res.total) {
+      if (newUniqueOnPage === 0) {
+        candComplete = false;
+        if (!lastErr) {
+          lastErr = `Danh sách tìm lớp ${normTarget} lặp lại hoàn toàn ở trang ${pageIdx + 1} (${seenCandIds.size}/${observedCandTotal ?? "?"}).`;
+        }
         break;
       }
-      if (res.total === null && pageItems.length < PAGE_SIZE) {
+      if (observedCandTotal !== null && seenCandIds.size >= observedCandTotal) {
+        break;
+      }
+      if (observedCandTotal === null && pageItems.length < PAGE_SIZE) {
         break;
       }
       if (pageIdx === MAX_PAGES - 1) {
         candComplete = false;
         if (!lastErr) {
-          lastErr = `Kết quả tìm lớp ${normTarget} vượt quá giới hạn phân trang (${fetchedCount}/${res.total ?? "?"}).`;
+          lastErr = `Kết quả tìm lớp ${normTarget} vượt quá giới hạn phân trang (${seenCandIds.size}/${observedCandTotal ?? "?"}).`;
         }
       }
     }
@@ -6341,6 +6730,7 @@ async function findSingleClassViaAdminApi(
       ];
       for (const baseVars of missAttempts) {
         const matchedById = new Map<string, any>();
+        const seenMissIds = new Set<string>();
         let attemptComplete = true;
         let attemptAnyOk = false;
 
@@ -6363,10 +6753,20 @@ async function findSingleClassViaAdminApi(
           attemptAnyOk = true;
           anyOk = true;
           const pageItems = Array.isArray(mRes.data) ? mRes.data : [];
+          let missingIdOnPage = 0;
+          let newUniqueOnPage = 0;
           for (const c of pageItems) {
             const nm = String(c?.name || "").trim().toUpperCase();
             const cid = String(c?.id || "").trim();
-            if (nm === normTarget && cid && !matchedById.has(cid)) {
+            if (!cid) {
+              missingIdOnPage++;
+              continue;
+            }
+            if (!seenMissIds.has(cid)) {
+              seenMissIds.add(cid);
+              newUniqueOnPage++;
+            }
+            if (nm === normTarget && !matchedById.has(cid)) {
               matchedById.set(cid, c);
             }
           }
@@ -6378,6 +6778,23 @@ async function findSingleClassViaAdminApi(
               duplicateIds: distinctIds,
               error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
             };
+          }
+          if (missingIdOnPage > 0) {
+            attemptComplete = false;
+            if (!lastErr) {
+              lastErr = `Kết quả tìm lớp ${normTarget} (missAttend) có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+            }
+            break;
+          }
+          if (pageItems.length === 0) {
+            break;
+          }
+          if (newUniqueOnPage === 0) {
+            attemptComplete = false;
+            if (!lastErr) {
+              lastErr = `Kết quả tìm lớp ${normTarget} (missAttend) lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+            }
+            break;
           }
           if (pageItems.length < PAGE_SIZE) {
             break;
@@ -6647,13 +7064,15 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
   } else {
     let tier1Complete = false;
     let tier1Err = "";
+    let tier1ExpectedRunningTotal: number | null = null;
 
     // Tier 1: Query classes by centre_in for RUNNING and recent FINISHED
     if (hasCentres) {
       let schemaSupportsStatus = true;
       let runningComplete = true;
       let runningErr = "";
-      let runningCollectedCount = 0;
+      const seenRunningIds = new Set<string>();
+      let observedRunningTotal: number | null = null;
 
       for (let pageIdx = 0; pageIdx < 25; pageIdx++) {
         if (pageIdx > 0) await paceLmsBatchRequest(150);
@@ -6692,30 +7111,70 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           );
           break;
         }
-        pushUnique(res.data);
-        runningCollectedCount += res.data.length;
-        if (res.data.length === 0) {
-          if (res.total !== null && runningCollectedCount < res.total) {
+        const pageItems = Array.isArray(res.data) ? res.data : [];
+        if (res.total !== null && Number.isFinite(res.total) && res.total >= 0) {
+          observedRunningTotal =
+            observedRunningTotal === null
+              ? res.total
+              : Math.max(observedRunningTotal, res.total);
+          tier1ExpectedRunningTotal = observedRunningTotal;
+        }
+        let missingIdOnPage = 0;
+        let newUniqueOnPage = 0;
+        let duplicateOnPage = 0;
+        for (const item of pageItems) {
+          const cid = String(item?.id || "").trim();
+          if (!cid) {
+            missingIdOnPage++;
+            continue;
+          }
+          if (seenRunningIds.has(cid)) {
+            duplicateOnPage++;
+          } else {
+            seenRunningIds.add(cid);
+            newUniqueOnPage++;
+          }
+        }
+        pushUnique(pageItems);
+
+        if (missingIdOnPage > 0) {
+          runningComplete = false;
+          runningErr = `Danh sách lớp RUNNING trang ${pageIdx + 1} có ${missingIdOnPage} bản ghi thiếu LMS classId (id) — dừng fail-closed.`;
+          break;
+        }
+        if (pageItems.length === 0) {
+          if (observedRunningTotal !== null && seenRunningIds.size < observedRunningTotal) {
             runningComplete = false;
-            runningErr = `Danh sách lớp RUNNING thiếu: ${runningCollectedCount}/${res.total}`;
+            runningErr = `Danh sách lớp RUNNING thiếu bản ghi duy nhất: ${seenRunningIds.size}/${observedRunningTotal}`;
           }
           break;
         }
-        if (res.total !== null) {
-          if (runningCollectedCount >= res.total) break;
-        } else if (res.data.length < 100) {
+        if (newUniqueOnPage === 0) {
+          runningComplete = false;
+          runningErr = `Danh sách lớp RUNNING lặp lại hoàn toàn ở trang ${pageIdx + 1} (0 mã lớp mới, ${seenRunningIds.size}/${observedRunningTotal ?? "?"}) — dừng fail-closed.`;
+          break;
+        }
+        if (observedRunningTotal !== null) {
+          if (seenRunningIds.size >= observedRunningTotal) break;
+          if (duplicateOnPage > 0 && pageIdx === 24) {
+            runningComplete = false;
+            runningErr = `Danh sách lớp RUNNING có bản ghi trùng lặp và chưa đủ tổng số (${seenRunningIds.size}/${observedRunningTotal}).`;
+            break;
+          }
+        } else if (pageItems.length < 100) {
           break;
         }
         if (pageIdx === 24) {
           runningComplete = false;
-          runningErr = `Danh sách lớp RUNNING vượt quá 25 trang (${runningCollectedCount}).`;
+          runningErr = `Danh sách lớp RUNNING vượt quá 25 trang (${seenRunningIds.size}/${observedRunningTotal ?? "?"}).`;
         }
       }
 
       let finishedComplete = true;
       let finishedErr = "";
       if (runningComplete && schemaSupportsStatus) {
-        let finishedCollectedCount = 0;
+        const seenFinishedIds = new Set<string>();
+        let observedFinishedTotal: number | null = null;
         for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
           await paceLmsBatchRequest(150);
           ensureQueueNotStopped();
@@ -6736,13 +7195,53 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
             );
             break;
           }
-          pushUnique(resFin.data);
-          finishedCollectedCount += resFin.data.length;
-          if (resFin.data.length === 0) break;
-          if (isPageAllOlderFinished(resFin.data)) break;
-          if (resFin.total !== null) {
-            if (finishedCollectedCount >= resFin.total) break;
-          } else if (resFin.data.length < 100) {
+          const pageItemsFin = Array.isArray(resFin.data) ? resFin.data : [];
+          if (resFin.total !== null && Number.isFinite(resFin.total) && resFin.total >= 0) {
+            observedFinishedTotal =
+              observedFinishedTotal === null
+                ? resFin.total
+                : Math.max(observedFinishedTotal, resFin.total);
+          }
+          let missingIdFin = 0;
+          let newUniqueFin = 0;
+          for (const item of pageItemsFin) {
+            const cid = String(item?.id || "").trim();
+            if (!cid) {
+              missingIdFin++;
+              continue;
+            }
+            if (!seenFinishedIds.has(cid)) {
+              seenFinishedIds.add(cid);
+              newUniqueFin++;
+            }
+          }
+          pushUnique(pageItemsFin);
+
+          if (missingIdFin > 0) {
+            finishedComplete = false;
+            finishedErr = `Danh sách lớp FINISHED trang ${pageIdx + 1} có ${missingIdFin} bản ghi thiếu LMS classId (id).`;
+            break;
+          }
+          if (pageItemsFin.length === 0) {
+            if (observedFinishedTotal !== null && seenFinishedIds.size < observedFinishedTotal) {
+              finishedComplete = false;
+              finishedErr = `Danh sách lớp FINISHED thiếu bản ghi duy nhất: ${seenFinishedIds.size}/${observedFinishedTotal}`;
+            }
+            break;
+          }
+          if (newUniqueFin === 0) {
+            finishedComplete = false;
+            finishedErr = `Danh sách lớp FINISHED lặp lại hoàn toàn ở trang ${pageIdx + 1} (0 mã lớp mới).`;
+            break;
+          }
+          if (isPageAllOlderFinished(pageItemsFin)) break;
+          if (observedFinishedTotal !== null) {
+            if (seenFinishedIds.size >= observedFinishedTotal) break;
+            if (pageIdx === 2) {
+              finishedComplete = false;
+              finishedErr = `Danh sách lớp FINISHED chưa đủ tổng số trong 3 trang (${seenFinishedIds.size}/${observedFinishedTotal}).`;
+            }
+          } else if (pageItemsFin.length < 100) {
             break;
           }
         }
@@ -6763,6 +7262,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
     if (hasCentres && (!tier1Complete || collected.length === 0)) {
       let runOk = true;
       let runErr = "";
+      const seenTier2RunningIds = new Set<string>();
       for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
         if (pageIdx > 0) await paceLmsBatchRequest(150);
         ensureQueueNotStopped();
@@ -6783,9 +7283,34 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           runErr = r.error;
           break;
         }
-        tier2RawCount += r.data.length;
-        pushUnique(r.data);
-        if (r.data.length < 100) break;
+        const pageItems = Array.isArray(r.data) ? r.data : [];
+        let missingIdOnPage = 0;
+        let newUniqueOnPage = 0;
+        for (const item of pageItems) {
+          const cid = String(item?.id || "").trim();
+          if (!cid) {
+            missingIdOnPage++;
+            continue;
+          }
+          if (!seenTier2RunningIds.has(cid)) {
+            seenTier2RunningIds.add(cid);
+            newUniqueOnPage++;
+          }
+        }
+        tier2RawCount += pageItems.length;
+        pushUnique(pageItems);
+        if (missingIdOnPage > 0) {
+          runOk = false;
+          runErr = `Danh sách lớp classesMissAttendOrComment trang ${pageIdx + 1} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+          break;
+        }
+        if (pageItems.length === 0) break;
+        if (newUniqueOnPage === 0) {
+          runOk = false;
+          runErr = `Danh sách lớp classesMissAttendOrComment lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+          break;
+        }
+        if (pageItems.length < 100) break;
         if (pageIdx === 14) {
           runOk = false;
           runErr = "Danh sách lớp classesMissAttendOrComment vượt quá 15 trang.";
@@ -6795,6 +7320,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       let finOk = true;
       let finErr = "";
       if (runOk) {
+        const seenTier2FinIds = new Set<string>();
         for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
           await paceLmsBatchRequest(150);
           ensureQueueNotStopped();
@@ -6815,9 +7341,34 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
             finErr = rFin.error;
             break;
           }
-          tier2RawCount += rFin.data.length;
-          pushUnique(rFin.data);
-          if (rFin.data.length === 0 || isPageAllOlderFinished(rFin.data) || rFin.data.length < 100) {
+          const pageItemsFin = Array.isArray(rFin.data) ? rFin.data : [];
+          let missingIdFin = 0;
+          let newUniqueFin = 0;
+          for (const item of pageItemsFin) {
+            const cid = String(item?.id || "").trim();
+            if (!cid) {
+              missingIdFin++;
+              continue;
+            }
+            if (!seenTier2FinIds.has(cid)) {
+              seenTier2FinIds.add(cid);
+              newUniqueFin++;
+            }
+          }
+          tier2RawCount += pageItemsFin.length;
+          pushUnique(pageItemsFin);
+          if (missingIdFin > 0) {
+            finOk = false;
+            finErr = `Danh sách lớp classesMissAttendOrComment FINISHED trang ${pageIdx + 1} có ${missingIdFin} bản ghi thiếu LMS classId (id).`;
+            break;
+          }
+          if (pageItemsFin.length === 0) break;
+          if (newUniqueFin === 0) {
+            finOk = false;
+            finErr = `Danh sách lớp classesMissAttendOrComment FINISHED lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+            break;
+          }
+          if (isPageAllOlderFinished(pageItemsFin) || pageItemsFin.length < 100) {
             break;
           }
         }
@@ -6825,7 +7376,12 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
 
       tier2Complete = runOk && finOk;
       tier2Err = runErr || finErr;
-      if (tier2Complete && (tier2RawCount > 0 || !tier1Err)) {
+      if (
+        tier2Complete &&
+        (tier2RawCount > 0 || !tier1Err) &&
+        (tier1ExpectedRunningTotal === null ||
+          seenTier2RunningIds.size >= tier1ExpectedRunningTotal)
+      ) {
         discoveryComplete = true;
         discoveryError = "";
       } else if (!tier1Complete && !tier2Complete) {
@@ -6838,7 +7394,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       let legacyComplete = true;
       let legacyErr = "";
       let legacyExpected: number | null = null;
-      let legacyCount = 0;
+      const seenLegacyIds = new Set<string>();
       let tier3RawCount = 0;
 
       for (let pageIdx = 0; pageIdx < 25; pageIdx++) {
@@ -6858,22 +7414,49 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           legacyErr = String(r.errors[0]?.message || `GraphQL error ở trang ${pageIdx + 1}`);
           break;
         }
-        if (r.total !== null) legacyExpected = r.total;
-        tier3RawCount += r.data.length;
-        pushUnique(r.data);
-        legacyCount += r.data.length;
-        if (r.data.length === 0) {
-          if (legacyExpected !== null && legacyCount < legacyExpected) {
+        const pageItems = Array.isArray(r.data) ? r.data : [];
+        if (r.total !== null && Number.isFinite(r.total) && r.total >= 0) {
+          legacyExpected =
+            legacyExpected === null ? r.total : Math.max(legacyExpected, r.total);
+        }
+        let missingIdOnPage = 0;
+        let newUniqueOnPage = 0;
+        for (const item of pageItems) {
+          const cid = String(item?.id || "").trim();
+          if (!cid) {
+            missingIdOnPage++;
+            continue;
+          }
+          if (!seenLegacyIds.has(cid)) {
+            seenLegacyIds.add(cid);
+            newUniqueOnPage++;
+          }
+        }
+        tier3RawCount += pageItems.length;
+        pushUnique(pageItems);
+
+        if (missingIdOnPage > 0) {
+          legacyComplete = false;
+          legacyErr = `Danh sách lớp trang ${pageIdx + 1} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+          break;
+        }
+        if (pageItems.length === 0) {
+          if (legacyExpected !== null && seenLegacyIds.size < legacyExpected) {
             legacyComplete = false;
-            legacyErr = `Danh sách lớp thiếu: ${legacyCount}/${legacyExpected}`;
+            legacyErr = `Danh sách lớp thiếu bản ghi duy nhất: ${seenLegacyIds.size}/${legacyExpected}`;
           }
           break;
         }
-        if (legacyExpected !== null && legacyCount >= legacyExpected) break;
-        if (legacyExpected === null && r.data.length < 100) break;
-        if (pageIdx === 24 && (legacyExpected === null || legacyCount < legacyExpected)) {
+        if (newUniqueOnPage === 0) {
           legacyComplete = false;
-          legacyErr = `Danh sách lớp vượt quá 25 trang (${legacyCount}/${legacyExpected ?? "?"}).`;
+          legacyErr = `Danh sách lớp lặp lại hoàn toàn ở trang ${pageIdx + 1} (${seenLegacyIds.size}/${legacyExpected ?? "?"}).`;
+          break;
+        }
+        if (legacyExpected !== null && seenLegacyIds.size >= legacyExpected) break;
+        if (legacyExpected === null && pageItems.length < 100) break;
+        if (pageIdx === 24 && (legacyExpected === null || seenLegacyIds.size < legacyExpected)) {
+          legacyComplete = false;
+          legacyErr = `Danh sách lớp vượt quá 25 trang (${seenLegacyIds.size}/${legacyExpected ?? "?"}).`;
         }
       }
 
@@ -7865,7 +8448,8 @@ export async function scanAdminCenterClasses(options?: {
 
                     for (const cand of candidates) {
                       const matchedById = new Map<string, any>();
-                      let fetchedCount = 0;
+                      const seenCandIds = new Set<string>();
+                      let observedCandTotal: number | null = null;
                       let candComplete = true;
                       let candAnyOk = false;
                       let usedMinimalNoPagination = false;
@@ -7895,14 +8479,29 @@ export async function scanAdminCenterClasses(options?: {
                           const pageItems = r.data.classes.data;
                           const rawTotal = r?.data?.classes?.pagination?.total;
                           const total =
-                            typeof rawTotal === "number" && Number.isFinite(rawTotal)
+                            typeof rawTotal === "number" && Number.isFinite(rawTotal) && rawTotal >= 0
                               ? rawTotal
                               : null;
-                          fetchedCount += pageItems.length;
+                          if (total !== null) {
+                            observedCandTotal =
+                              observedCandTotal === null
+                                ? total
+                                : Math.max(observedCandTotal, total);
+                          }
+                          let missingIdOnPage = 0;
+                          let newUniqueOnPage = 0;
                           for (const c of pageItems) {
                             const nm = String(c?.name || "").trim().toUpperCase();
                             const cid = String(c?.id || "").trim();
-                            if (nm === normTarget && cid && !matchedById.has(cid)) {
+                            if (!cid) {
+                              missingIdOnPage++;
+                              continue;
+                            }
+                            if (!seenCandIds.has(cid)) {
+                              seenCandIds.add(cid);
+                              newUniqueOnPage++;
+                            }
+                            if (nm === normTarget && !matchedById.has(cid)) {
                               matchedById.set(cid, c);
                             }
                           }
@@ -7916,22 +8515,36 @@ export async function scanAdminCenterClasses(options?: {
                               error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
                             };
                           }
+                          if (missingIdOnPage > 0) {
+                            candComplete = false;
+                            if (!lastErr) {
+                              lastErr = `Danh sách tìm lớp ${normTarget} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+                            }
+                            break;
+                          }
                           if (usedMinimalNoPagination) break;
                           if (pageItems.length === 0) {
-                            if (total !== null && fetchedCount < total) {
+                            if (observedCandTotal !== null && seenCandIds.size < observedCandTotal) {
                               candComplete = false;
                               if (!lastErr) {
-                                lastErr = `Danh sách tìm lớp ${normTarget} bị thiếu trang (${fetchedCount}/${total}).`;
+                                lastErr = `Danh sách tìm lớp ${normTarget} bị thiếu trang (${seenCandIds.size}/${observedCandTotal}).`;
                               }
                             }
                             break;
                           }
-                          if (total !== null && fetchedCount >= total) break;
-                          if (total === null && pageItems.length < PAGE_SIZE) break;
+                          if (newUniqueOnPage === 0) {
+                            candComplete = false;
+                            if (!lastErr) {
+                              lastErr = `Danh sách tìm lớp ${normTarget} lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+                            }
+                            break;
+                          }
+                          if (observedCandTotal !== null && seenCandIds.size >= observedCandTotal) break;
+                          if (observedCandTotal === null && pageItems.length < PAGE_SIZE) break;
                           if (pageIdx === MAX_PAGES - 1) {
                             candComplete = false;
                             if (!lastErr) {
-                              lastErr = `Kết quả tìm lớp ${normTarget} vượt quá giới hạn phân trang (${fetchedCount}/${total ?? "?"}).`;
+                              lastErr = `Kết quả tìm lớp ${normTarget} vượt quá giới hạn phân trang (${seenCandIds.size}/${observedCandTotal ?? "?"}).`;
                             }
                           }
                         } else {
@@ -7973,6 +8586,7 @@ export async function scanAdminCenterClasses(options?: {
                     if (!sawTransportErr && Array.isArray(centreIds) && centreIds.length > 0 && missAttendQ) {
                       for (const cand of candidates) {
                         const matchedById = new Map<string, any>();
+                        const seenMissIds = new Set<string>();
                         let attemptComplete = true;
                         let attemptAnyOk = false;
 
@@ -8002,10 +8616,20 @@ export async function scanAdminCenterClasses(options?: {
                           ) {
                             attemptAnyOk = true;
                             anyOk = true;
+                            let missingIdOnPage = 0;
+                            let newUniqueOnPage = 0;
                             for (const c of mData) {
                               const nm = String(c?.name || "").trim().toUpperCase();
                               const cid = String(c?.id || "").trim();
-                              if (nm === normTarget && cid && !matchedById.has(cid)) {
+                              if (!cid) {
+                                missingIdOnPage++;
+                                continue;
+                              }
+                              if (!seenMissIds.has(cid)) {
+                                seenMissIds.add(cid);
+                                newUniqueOnPage++;
+                              }
+                              if (nm === normTarget && !matchedById.has(cid)) {
                                 matchedById.set(cid, c);
                               }
                             }
@@ -8018,6 +8642,21 @@ export async function scanAdminCenterClasses(options?: {
                                 duplicateIds: distinctIds,
                                 error: `[DUPLICATE_CLASS_CODE_ID_CONFLICT] Mã lớp ${normTarget} ánh xạ tới ${distinctIds.length} LMS classId khác nhau (${distinctIds.join(", ")}).`,
                               };
+                            }
+                            if (missingIdOnPage > 0) {
+                              attemptComplete = false;
+                              if (!lastErr) {
+                                lastErr = `Kết quả tìm lớp ${normTarget} (missAttend) có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+                              }
+                              break;
+                            }
+                            if (mData.length === 0) break;
+                            if (newUniqueOnPage === 0) {
+                              attemptComplete = false;
+                              if (!lastErr) {
+                                lastErr = `Kết quả tìm lớp ${normTarget} (missAttend) lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+                              }
+                              break;
                             }
                             if (mData.length < PAGE_SIZE) break;
                             if (pageIdx === MAX_PAGES - 1) {
@@ -8103,7 +8742,8 @@ export async function scanAdminCenterClasses(options?: {
                     let schemaSupportsStatus = true;
                     let runningComplete = true;
                     let runningErr = "";
-                    let runningCollectedCount = 0;
+                    const seenRunningIds = new Set<string>();
+                    let observedRunningTotal: number | null = null;
 
                     for (let pageIdx = 0; pageIdx < 25; pageIdx++) {
                       const activeQ = schemaSupportsStatus
@@ -8159,23 +8799,49 @@ export async function scanAdminCenterClasses(options?: {
                             ? Number(rawPageTotal)
                             : NaN;
                       if (Number.isFinite(pageTotal) && pageTotal >= 0) {
-                        tier1ExpectedRunningTotal = pageTotal;
+                        observedRunningTotal =
+                          observedRunningTotal === null
+                            ? pageTotal
+                            : Math.max(observedRunningTotal, pageTotal);
+                        tier1ExpectedRunningTotal = observedRunningTotal;
+                      }
+                      let missingIdOnPage = 0;
+                      let newUniqueOnPage = 0;
+                      for (const item of data) {
+                        const cid = String(item?.id || "").trim();
+                        if (!cid) {
+                          missingIdOnPage++;
+                          continue;
+                        }
+                        if (!seenRunningIds.has(cid)) {
+                          seenRunningIds.add(cid);
+                          newUniqueOnPage++;
+                        }
                       }
                       pushUnique(data);
-                      runningCollectedCount += data.length;
+
+                      if (missingIdOnPage > 0) {
+                        runningComplete = false;
+                        runningErr = `Danh sách lớp RUNNING trang ${pageIdx + 1} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+                        break;
+                      }
                       if (data.length === 0) {
                         if (
-                          Number.isFinite(pageTotal) &&
-                          pageTotal >= 0 &&
-                          runningCollectedCount < pageTotal
+                          observedRunningTotal !== null &&
+                          seenRunningIds.size < observedRunningTotal
                         ) {
                           runningComplete = false;
-                          runningErr = `Danh sách lớp RUNNING thiếu: ${runningCollectedCount}/${pageTotal}`;
+                          runningErr = `Danh sách lớp RUNNING thiếu bản ghi duy nhất: ${seenRunningIds.size}/${observedRunningTotal}`;
                         }
                         break;
                       }
-                      if (Number.isFinite(pageTotal) && pageTotal >= 0) {
-                        if (runningCollectedCount >= pageTotal) {
+                      if (newUniqueOnPage === 0) {
+                        runningComplete = false;
+                        runningErr = `Danh sách lớp RUNNING lặp lại hoàn toàn ở trang ${pageIdx + 1} (${seenRunningIds.size}/${observedRunningTotal ?? "?"}).`;
+                        break;
+                      }
+                      if (observedRunningTotal !== null) {
+                        if (seenRunningIds.size >= observedRunningTotal) {
                           break;
                         }
                       } else if (data.length < 100) {
@@ -8183,14 +8849,15 @@ export async function scanAdminCenterClasses(options?: {
                       }
                       if (pageIdx === 24) {
                         runningComplete = false;
-                        runningErr = `Danh sách lớp RUNNING vượt quá 25 trang (${runningCollectedCount}).`;
+                        runningErr = `Danh sách lớp RUNNING vượt quá 25 trang (${seenRunningIds.size}/${observedRunningTotal ?? "?"}).`;
                       }
                     }
 
                     let finishedComplete = true;
                     let finishedErr = "";
                     if (runningComplete && schemaSupportsStatus) {
-                      let finishedCollectedCount = 0;
+                      const seenFinishedIds = new Set<string>();
+                      let observedFinishedTotal: number | null = null;
                       for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
                         const rFin = await gql(campusClassesQ, {
                           centres: centreIds,
@@ -8219,13 +8886,55 @@ export async function scanAdminCenterClasses(options?: {
                             : typeof rawTotalFin === "string" && rawTotalFin.trim() !== ""
                               ? Number(rawTotalFin)
                               : NaN;
-                        pushUnique(dataFin);
-                        finishedCollectedCount += dataFin.length;
-                        if (dataFin.length === 0) break;
-                        if (isPageAllOlderFinished(dataFin)) break;
                         if (Number.isFinite(pageTotalFin) && pageTotalFin >= 0) {
-                          if (finishedCollectedCount >= pageTotalFin) {
+                          observedFinishedTotal =
+                            observedFinishedTotal === null
+                              ? pageTotalFin
+                              : Math.max(observedFinishedTotal, pageTotalFin);
+                        }
+                        let missingIdFin = 0;
+                        let newUniqueFin = 0;
+                        for (const item of dataFin) {
+                          const cid = String(item?.id || "").trim();
+                          if (!cid) {
+                            missingIdFin++;
+                            continue;
+                          }
+                          if (!seenFinishedIds.has(cid)) {
+                            seenFinishedIds.add(cid);
+                            newUniqueFin++;
+                          }
+                        }
+                        pushUnique(dataFin);
+
+                        if (missingIdFin > 0) {
+                          finishedComplete = false;
+                          finishedErr = `Danh sách lớp FINISHED trang ${pageIdx + 1} có ${missingIdFin} bản ghi thiếu LMS classId (id).`;
+                          break;
+                        }
+                        if (dataFin.length === 0) {
+                          if (
+                            observedFinishedTotal !== null &&
+                            seenFinishedIds.size < observedFinishedTotal
+                          ) {
+                            finishedComplete = false;
+                            finishedErr = `Danh sách lớp FINISHED thiếu bản ghi duy nhất: ${seenFinishedIds.size}/${observedFinishedTotal}`;
+                          }
+                          break;
+                        }
+                        if (newUniqueFin === 0) {
+                          finishedComplete = false;
+                          finishedErr = `Danh sách lớp FINISHED lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+                          break;
+                        }
+                        if (isPageAllOlderFinished(dataFin)) break;
+                        if (observedFinishedTotal !== null) {
+                          if (seenFinishedIds.size >= observedFinishedTotal) {
                             break;
+                          }
+                          if (pageIdx === 2) {
+                            finishedComplete = false;
+                            finishedErr = `Danh sách lớp FINISHED chưa đủ tổng số trong 3 trang (${seenFinishedIds.size}/${observedFinishedTotal}).`;
                           }
                         } else if (dataFin.length < 100) {
                           break;
@@ -8249,6 +8958,7 @@ export async function scanAdminCenterClasses(options?: {
                     let useMinimalMiss = false;
                     let runOk = true;
                     let runErr = "";
+                    const seenTier2RunningIds = new Set<string>();
 
                     for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
                       const vars = {
@@ -8288,8 +8998,32 @@ export async function scanAdminCenterClasses(options?: {
                         runErr = `Dữ liệu classesMissAttendOrComment trang ${pageIdx + 1} không hợp lệ.`;
                         break;
                       }
+                      let missingIdOnPage = 0;
+                      let newUniqueOnPage = 0;
+                      for (const item of data) {
+                        const cid = String(item?.id || "").trim();
+                        if (!cid) {
+                          missingIdOnPage++;
+                          continue;
+                        }
+                        if (!seenTier2RunningIds.has(cid)) {
+                          seenTier2RunningIds.add(cid);
+                          newUniqueOnPage++;
+                        }
+                      }
                       tier2RawCount += data.length;
                       pushUnique(data);
+                      if (missingIdOnPage > 0) {
+                        runOk = false;
+                        runErr = `Danh sách lớp classesMissAttendOrComment trang ${pageIdx + 1} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+                        break;
+                      }
+                      if (data.length === 0) break;
+                      if (newUniqueOnPage === 0) {
+                        runOk = false;
+                        runErr = `Danh sách lớp classesMissAttendOrComment lặp lại hoàn toàn ở trang ${pageIdx + 1}.`;
+                        break;
+                      }
                       if (data.length < 100) break;
                       if (pageIdx === 14) {
                         runOk = false;
@@ -8324,8 +9058,16 @@ export async function scanAdminCenterClasses(options?: {
                           finOk = false;
                           finErr = "Dữ liệu classesMissAttendOrComment FINISHED không hợp lệ.";
                         } else {
+                          let missingIdFin = 0;
+                          for (const item of finData) {
+                            if (!String(item?.id || "").trim()) missingIdFin++;
+                          }
                           tier2RawCount += finData.length;
                           pushUnique(finData);
+                          if (missingIdFin > 0) {
+                            finOk = false;
+                            finErr = `Dữ liệu classesMissAttendOrComment FINISHED có ${missingIdFin} bản ghi thiếu LMS classId (id).`;
+                          }
                         }
                       }
                     }
@@ -8336,7 +9078,7 @@ export async function scanAdminCenterClasses(options?: {
                       tier2Complete &&
                       (tier2RawCount > 0 || !tier1Err) &&
                       (tier1ExpectedRunningTotal === null ||
-                        collected.length >= tier1ExpectedRunningTotal)
+                        seenTier2RunningIds.size >= tier1ExpectedRunningTotal)
                     ) {
                       complete = true;
                       errorMsg = "";
@@ -8351,7 +9093,7 @@ export async function scanAdminCenterClasses(options?: {
                     let legacyComplete = true;
                     let legacyErr = "";
                     let legacyExpected: number | null = null;
-                    let legacyCount = 0;
+                    const seenLegacyIds = new Set<string>();
                     let tier3RawCount = 0;
 
                     for (let pageIdx = 0; pageIdx < 25; pageIdx++) {
@@ -8368,9 +9110,16 @@ export async function scanAdminCenterClasses(options?: {
                             (!Array.isArray(rMin?.errors) || rMin.errors.length === 0) &&
                             Array.isArray(minData)
                           ) {
+                            let missingMinId = 0;
+                            for (const item of minData) {
+                              if (!String(item?.id || "").trim()) missingMinId++;
+                            }
                             tier3RawCount += minData.length;
                             pushUnique(minData);
-                            if (minData.length >= 100) {
+                            if (missingMinId > 0) {
+                              legacyComplete = false;
+                              legacyErr = `Truy vấn tối giản có ${missingMinId} bản ghi thiếu LMS classId (id).`;
+                            } else if (minData.length >= 100) {
                               legacyComplete = false;
                               legacyErr =
                                 "Truy vấn tối giản chạm giới hạn 100 lớp nên chưa xác minh đủ.";
@@ -8397,29 +9146,61 @@ export async function scanAdminCenterClasses(options?: {
                         legacyErr = `Dữ liệu classes.data ở trang ${pageIdx + 1} không hợp lệ.`;
                         break;
                       }
-                      const pageTotal = Number(conn?.pagination?.total ?? NaN);
+                      const rawLegacyTotal = conn?.pagination?.total;
+                      const pageTotal =
+                        typeof rawLegacyTotal === "number"
+                          ? rawLegacyTotal
+                          : typeof rawLegacyTotal === "string" && rawLegacyTotal.trim() !== ""
+                            ? Number(rawLegacyTotal)
+                            : NaN;
                       if (Number.isFinite(pageTotal) && pageTotal >= 0) {
-                        legacyExpected = pageTotal;
+                        legacyExpected =
+                          legacyExpected === null
+                            ? pageTotal
+                            : Math.max(legacyExpected, pageTotal);
+                      }
+                      let missingIdOnPage = 0;
+                      let newUniqueOnPage = 0;
+                      for (const item of data) {
+                        const cid = String(item?.id || "").trim();
+                        if (!cid) {
+                          missingIdOnPage++;
+                          continue;
+                        }
+                        if (!seenLegacyIds.has(cid)) {
+                          seenLegacyIds.add(cid);
+                          newUniqueOnPage++;
+                        }
                       }
                       tier3RawCount += data.length;
                       pushUnique(data);
-                      legacyCount += data.length;
+
+                      if (missingIdOnPage > 0) {
+                        legacyComplete = false;
+                        legacyErr = `Danh sách lớp trang ${pageIdx + 1} có ${missingIdOnPage} bản ghi thiếu LMS classId (id).`;
+                        break;
+                      }
                       if (data.length === 0) {
-                        if (legacyExpected !== null && legacyCount < legacyExpected) {
+                        if (legacyExpected !== null && seenLegacyIds.size < legacyExpected) {
                           legacyComplete = false;
-                          legacyErr = `Danh sách lớp thiếu: ${legacyCount}/${legacyExpected}`;
+                          legacyErr = `Danh sách lớp thiếu bản ghi duy nhất: ${seenLegacyIds.size}/${legacyExpected}`;
                         }
                         break;
                       }
-                      if (legacyExpected !== null && legacyCount >= legacyExpected) {
+                      if (newUniqueOnPage === 0) {
+                        legacyComplete = false;
+                        legacyErr = `Danh sách lớp lặp lại hoàn toàn ở trang ${pageIdx + 1} (${seenLegacyIds.size}/${legacyExpected ?? "?"}).`;
+                        break;
+                      }
+                      if (legacyExpected !== null && seenLegacyIds.size >= legacyExpected) {
                         break;
                       }
                       if (legacyExpected === null && data.length < 100) {
                         break;
                       }
-                      if (pageIdx === 24 && (legacyExpected === null || legacyCount < legacyExpected)) {
+                      if (pageIdx === 24 && (legacyExpected === null || seenLegacyIds.size < legacyExpected)) {
                         legacyComplete = false;
-                        legacyErr = `Danh sách lớp vượt quá 25 trang (${legacyCount}/${legacyExpected ?? "?"}).`;
+                        legacyErr = `Danh sách lớp vượt quá 25 trang (${seenLegacyIds.size}/${legacyExpected ?? "?"}).`;
                       }
                     }
 
@@ -9493,6 +10274,23 @@ export async function scanAdminCenterClasses(options?: {
                 }
               }
 
+              // Item #5 (v3.9.69): Always verify teacher directory during browser-fallback ALL scan
+              // so MINDX_LMS_API_READ=false NEVER silently marks COMPLETED/snapshot/prune without verified directory!
+              let browserDirResult: LmsTeachersDirectoryResult | undefined;
+              if (
+                scope === "ALL" &&
+                !stoppedEarly &&
+                !progressState.stopAfterCurrentRequested &&
+                !options?.lmsDirectoryOverride
+              ) {
+                browserDirResult = await fetchTeachersDirectoryInAdminBrowserSession(
+                  page,
+                  discoveryHeaders,
+                  activeCentreIds,
+                  Boolean(adminCfg.adminLmsCentreFilterDisabled)
+                );
+              }
+
               return {
                 discoveredClasses: targetList.filter(
                   (c) => !skippedHistoricalClasses.has(c.classCode)
@@ -9507,6 +10305,7 @@ export async function scanAdminCenterClasses(options?: {
                   ? { duplicateClassCodes: pwDuplicateClassCodes }
                   : {}),
                 resolvedCentreIds: activeCentreIds,
+                ...(browserDirResult ? { teacherDirectoryResult: browserDirResult } : {}),
               };
             } finally {
               page.off("request", reqListener);
@@ -10026,45 +10825,56 @@ export async function scanAdminCenterClasses(options?: {
           let dirRes: LmsTeachersDirectoryResult | null = null;
           if (options?.lmsDirectoryOverride) {
             dirRes = options.lmsDirectoryOverride;
-          } else if (
-            !options?.lmsBundleOverride &&
-            (options?.httpOnlyNoPlaywright || isLmsApiReadEnabled())
-          ) {
-            try {
-              const dirCentres =
-                Array.isArray(lmsBundle.resolvedCentreIds) &&
-                lmsBundle.resolvedCentreIds.length > 0
-                  ? lmsBundle.resolvedCentreIds
-                  : await resolveAdminNodeCentreIds(adminCfg, {
-                      noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
-                    });
-              if (dirCentres.length > 0) {
-                dirRes = await lmsHttpClient.fetchTeachersDirectory("ADMIN", dirCentres, {
-                  noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
-                });
-              } else {
+          } else if (lmsBundle.teacherDirectoryResult) {
+            dirRes = lmsBundle.teacherDirectoryResult;
+          } else if (!options?.lmsBundleOverride) {
+            if (options?.httpOnlyNoPlaywright || isLmsApiReadEnabled()) {
+              try {
+                const dirCentres =
+                  Array.isArray(lmsBundle.resolvedCentreIds) &&
+                  lmsBundle.resolvedCentreIds.length > 0
+                    ? lmsBundle.resolvedCentreIds
+                    : await resolveAdminNodeCentreIds(adminCfg, {
+                        noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
+                      });
+                if (dirCentres.length > 0) {
+                  dirRes = await lmsHttpClient.fetchTeachersDirectory("ADMIN", dirCentres, {
+                    noPlaywrightBootstrap: Boolean(options?.httpOnlyNoPlaywright),
+                  });
+                } else {
+                  dirRes = {
+                    teachers: [],
+                    directoryComplete: false,
+                    pagesFetched: 0,
+                    error:
+                      "Không xác định được mã cơ sở LMS (centreIds) để đồng bộ danh bạ giáo viên.",
+                  };
+                }
+              } catch (dirErr: any) {
+                if (isQueueStoppedError(dirErr)) throw dirErr;
+                const rawDirErr = sanitizeErrorMessage(dirErr);
+                const formattedDirErr =
+                  options?.httpOnlyNoPlaywright && isLmsTokenBootstrapRequiredError(dirErr)
+                    ? rawDirErr.includes("HTTP_ONLY_SESSION_REQUIRED")
+                      ? rawDirErr
+                      : `HTTP_ONLY_SESSION_REQUIRED: ${rawDirErr}`
+                    : rawDirErr;
                 dirRes = {
                   teachers: [],
                   directoryComplete: false,
                   pagesFetched: 0,
-                  error:
-                    "Không xác định được mã cơ sở LMS (centreIds) để đồng bộ danh bạ giáo viên.",
+                  error: formattedDirErr,
                 };
               }
-            } catch (dirErr: any) {
-              if (isQueueStoppedError(dirErr)) throw dirErr;
-              const rawDirErr = sanitizeErrorMessage(dirErr);
-              const formattedDirErr =
-                options?.httpOnlyNoPlaywright && isLmsTokenBootstrapRequiredError(dirErr)
-                  ? rawDirErr.includes("HTTP_ONLY_SESSION_REQUIRED")
-                    ? rawDirErr
-                    : `HTTP_ONLY_SESSION_REQUIRED: ${rawDirErr}`
-                  : rawDirErr;
+            } else {
+              // Item #5 fail-closed: browser-fallback ALL scan MUST verify teacher directory;
+              // never reuse cached directory to silently mark COMPLETED, create snapshot, or prune!
               dirRes = {
                 teachers: [],
                 directoryComplete: false,
                 pagesFetched: 0,
-                error: formattedDirErr,
+                error:
+                  "Chưa xác minh được danh bạ giáo viên LMS trong chế độ quét trình duyệt — dừng fail-closed (không chốt COMPLETED, không lập mốc và không dọn lớp cũ).",
               };
             }
           }

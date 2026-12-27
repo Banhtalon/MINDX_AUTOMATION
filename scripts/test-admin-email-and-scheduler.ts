@@ -2683,12 +2683,30 @@ async function runTests() {
       );
       assert.ok(sendingRow, "Expected in-flight SENDING audit row in SQLite");
 
-      // Operator reconciles the hung SENDING audit as RECONCILED_CONFIRMED_SENT while SMTP is still hung!
-      const rec = reconcileAdminEmailAudit({
+      // Item #3: Reconcile via service/API while actively sending in THIS process MUST fail with 409 EMAIL_AUDIT_STILL_SENDING!
+      assert.throws(
+        () =>
+          reconcileAdminEmailAudit({
+            auditUuid: sendingRow.auditUuid,
+            resolvedStatus: "RECONCILED_CONFIRMED_SENT",
+            reconcileNote: "Thử đối chiếu trong khi đang gửi",
+            reconciledBy: "owner",
+            nowIso: tLateIso,
+          }),
+        (err: unknown) =>
+          err instanceof AdminEmailServiceError &&
+          err.statusCode === 409 &&
+          err.code === "EMAIL_AUDIT_STILL_SENDING",
+        "Item #3: Active in-flight SENDING audit must reject reconcile with 409 EMAIL_AUDIT_STILL_SENDING"
+      );
+
+      // P2-1: Simulate cross-process/direct DB reconcile as RECONCILED_CONFIRMED_SENT before the hung SMTP socket finally times out
+      const rec = adminCenterRepo.reconcileEmailAudit({
         auditUuid: sendingRow.auditUuid,
         resolvedStatus: "RECONCILED_CONFIRMED_SENT",
         reconcileNote: "Đã xác minh trong hộp thư Sent Gmail là đã gửi thành công",
         reconciledBy: "owner",
+        acceptedCount: 1,
         nowIso: tLateIso,
       });
       assert.equal(rec.deliveryStatus, "RECONCILED_CONFIRMED_SENT");
@@ -2717,6 +2735,194 @@ async function runTests() {
         tLateIso
       );
       assert.ok(recent24h["id:t-04"], "24h recent reminder status MUST be preserved");
+    }
+  );
+
+  // =========================================================================
+  // T17B (Item #3 v3.9.69): Active SENDING blocks reconcile (409) & prevents double send; late SENT_SMTP contradicts RECONCILED_CONFIRMED_NOT_SENT -> reopens UNKNOWN
+  // =========================================================================
+  await testCase(
+    "T17B (Item #3): Active in-flight SENDING returns 409 EMAIL_AUDIT_STILL_SENDING (1 SMTP delivery) & late SENT_SMTP after RECONCILED_CONFIRMED_NOT_SENT reopens UNKNOWN",
+    async () => {
+      const t3Iso = "2026-12-26T11:40:00.000Z";
+      const prevA = buildTeacherEmailPreview({
+        centerCode: CENTER,
+        teacherKey: "id:t-05",
+        nowIso: t3Iso,
+      });
+      const prevB = buildTeacherEmailPreview({
+        centerCode: CENTER,
+        teacherKey: "id:t-05",
+        nowIso: t3Iso,
+      });
+
+      let totalDeliveries = 0;
+      let startedResolve!: () => void;
+      const started = new Promise<void>((r) => {
+        startedResolve = r;
+      });
+      let finishResolve!: () => void;
+      const allowFinish = new Promise<void>((r) => {
+        finishResolve = r;
+      });
+
+      const delayedTransport: AdminEmailTransport = {
+        async sendMail(msg) {
+          totalDeliveries += 1;
+          startedResolve();
+          await allowFinish;
+          return { accepted: [...msg.to], rejected: [] };
+        },
+      };
+
+      const sendPromise1 = sendTeacherReminderEmail({
+        centerCode: CENTER,
+        teacherKey: "id:t-05",
+        previewToken: prevA.previewToken,
+        expectedPreviewDigest: prevA.previewDigest,
+        confirmSend: true,
+        confirmDuplicate: true,
+        nowIso: t3Iso,
+        transportOverride: delayedTransport,
+      });
+
+      await started;
+
+      // (a) GET /api/admin-center/email/reconcile marks row activelySending === true
+      const listDuringSend = await reconcileRoute.GET(
+        makeLocalGetRequest(`/api/admin-center/email/reconcile?centerCode=${CENTER}`)
+      );
+      assert.equal(listDuringSend.status, 200);
+      const listDuringJson = (await listDuringSend.json()) as {
+        unresolvedAudits: Array<{ auditUuid: string; targetKey: string; deliveryStatus: string; activelySending?: boolean }>;
+      };
+      const activeRow = listDuringJson.unresolvedAudits.find(
+        (a) => a.targetKey === "id:t-05" && a.deliveryStatus === "SENDING"
+      );
+      assert.ok(activeRow, "Expected active SENDING row in GET /reconcile");
+      assert.equal(activeRow.activelySending, true, "Item #3: activelySending must be true while SMTP in-flight");
+
+      // POST /reconcile while in-flight MUST reject with 409 EMAIL_AUDIT_STILL_SENDING!
+      const recInFlightRes = await reconcileRoute.POST(
+        makeLocalJsonRequest("/api/admin-center/email/reconcile", {
+          auditUuid: activeRow.auditUuid,
+          resolvedStatus: "RECONCILED_CONFIRMED_NOT_SENT",
+          reconcileNote: "Thử đánh chưa gửi khi đang gửi thật",
+        })
+      );
+      assert.equal(recInFlightRes.status, 409);
+      const recInFlightJson = (await recInFlightRes.json()) as Record<string, unknown>;
+      assert.equal(recInFlightJson.errorCode, "EMAIL_AUDIT_STILL_SENDING");
+
+      // Second concurrent send for same teacher MUST be blocked with 409 UNRESOLVED_EMAIL_PENDING_RECONCILE!
+      await assert.rejects(
+        () =>
+          sendTeacherReminderEmail({
+            centerCode: CENTER,
+            teacherKey: "id:t-05",
+            previewToken: prevB.previewToken,
+            expectedPreviewDigest: prevB.previewDigest,
+            confirmSend: true,
+            confirmDuplicate: true,
+            nowIso: t3Iso,
+            transportOverride: delayedTransport,
+          }),
+        (err: unknown) =>
+          err instanceof AdminEmailServiceError &&
+          err.statusCode === 409 &&
+          err.code === "UNRESOLVED_EMAIL_PENDING_RECONCILE"
+      );
+
+      // Let first SMTP send complete cleanly -> exactly 1 delivery!
+      finishResolve();
+      const firstOutcome = await sendPromise1;
+      assert.equal(firstOutcome.deliveryStatus, "SENT_SMTP");
+      assert.equal(firstOutcome.success, true);
+      assert.equal(totalDeliveries, 1, "Total SMTP deliveries MUST be exactly 1");
+
+      // (b) Defense-in-depth contradiction: DB row reconciled RECONCILED_CONFIRMED_NOT_SENT
+      //     followed by late SMTP SENT_SMTP MUST reopen row to UNKNOWN (reconciledAt === null) preserving BOTH evidences!
+      const prevContradict = buildTeacherEmailPreview({
+        centerCode: CENTER,
+        teacherKey: "id:t-05",
+        nowIso: t3Iso,
+      });
+      let contradictStartedResolve!: () => void;
+      const contradictStarted = new Promise<void>((r) => {
+        contradictStartedResolve = r;
+      });
+      let contradictFinishResolve!: () => void;
+      const contradictAllowFinish = new Promise<void>((r) => {
+        contradictFinishResolve = r;
+      });
+
+      const contradictPromise = sendTeacherReminderEmail({
+        centerCode: CENTER,
+        teacherKey: "id:t-05",
+        previewToken: prevContradict.previewToken,
+        expectedPreviewDigest: prevContradict.previewDigest,
+        confirmSend: true,
+        confirmDuplicate: true,
+        nowIso: t3Iso,
+        transportOverride: {
+          async sendMail(msg) {
+            contradictStartedResolve();
+            await contradictAllowFinish;
+            return { accepted: [...msg.to], rejected: [] };
+          },
+        },
+      });
+
+      await contradictStarted;
+      const contradictSending = adminCenterRepo
+        .listUnresolvedEmailAudits(CENTER)
+        .find((r) => r.targetKey === "id:t-05" && r.deliveryStatus === "SENDING")!;
+      assert.ok(contradictSending);
+
+      const priorManualNote = "Đã kiểm tra nhầm hộp thư Sent lúc 11:40 — ghi nhận chưa gửi";
+      // Simulate cross-process DB reconcile as RECONCILED_CONFIRMED_NOT_SENT before late SMTP 250 OK arrives!
+      adminCenterRepo.reconcileEmailAudit({
+        auditUuid: contradictSending.auditUuid,
+        resolvedStatus: "RECONCILED_CONFIRMED_NOT_SENT",
+        reconcileNote: priorManualNote,
+        reconciledBy: "other-process-operator",
+        acceptedCount: 0,
+        nowIso: t3Iso,
+      });
+
+      // Late SMTP 250 OK arrives!
+      contradictFinishResolve();
+      const contradictOutcome = await contradictPromise;
+      assert.equal(
+        contradictOutcome.deliveryStatus,
+        "UNKNOWN",
+        `Item #3b: Late SENT_SMTP after RECONCILED_CONFIRMED_NOT_SENT must reopen UNKNOWN, got ${contradictOutcome.deliveryStatus}`
+      );
+      assert.equal(contradictOutcome.success, false);
+      assert.equal(contradictOutcome.errorCode, "LATE_SMTP_CONFLICT");
+
+      const reopenedRow = adminCenterRepo.getEmailAuditLogByUuid(contradictSending.auditUuid)!;
+      assert.equal(reopenedRow.deliveryStatus, "UNKNOWN");
+      assert.equal(reopenedRow.reconciledAt, null, "reconciledAt MUST be cleared when reopened to UNKNOWN");
+      assert.equal(reopenedRow.reconciledBy, null);
+      assert.equal(reopenedRow.acceptedCount, 1);
+      assert.ok(
+        String(reopenedRow.errorMessage || "").includes("[LATE_SMTP_CONFLICT]"),
+        `Expected [LATE_SMTP_CONFLICT] in errorMessage, got: ${reopenedRow.errorMessage}`
+      );
+      assert.ok(
+        String(reopenedRow.errorMessage || "").includes(priorManualNote),
+        `Expected prior reconcileNote preserved in errorMessage, got: ${reopenedRow.errorMessage}`
+      );
+      // Cleanly re-reconcile the reopened conflict row so subsequent tests stay unblocked for t-05
+      const reReconciled = reconcileAdminEmailAudit({
+        auditUuid: contradictSending.auditUuid,
+        resolvedStatus: "RECONCILED_CONFIRMED_SENT",
+        reconcileNote: "Đã xác nhận lại trong Sent: máy chủ SMTP thực sự đã gửi thành công",
+        reconciledBy: "owner",
+        nowIso: t3Iso,
+      });
+      assert.equal(reReconciled.deliveryStatus, "RECONCILED_CONFIRMED_SENT");
     }
   );
 

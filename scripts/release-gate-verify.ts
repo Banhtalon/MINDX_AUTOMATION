@@ -1112,7 +1112,29 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
       const t0 = Date.now();
       const adminCfg = getDynamicAdminConfig();
 
-      // 1. LMS Teacher read-only listClasses
+      // 1. Bootstrap TEACHER & ADMIN Firebase tokens via Direct Auth API into isolated temp token dir
+      //    (Playwright remains strictly disabled by setLmsBootstrapHandlerForTest above — 0 browser launches!).
+      const teacherToken = await lmsHttpClient.getValidTokenRecord("TEACHER");
+      if (!teacherToken?.idToken) {
+        return {
+          id: "GATE-06",
+          name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+          status: "FAIL",
+          detail: "Live LMS Teacher Direct Auth returned empty token.",
+        };
+      }
+
+      const adminToken = await lmsHttpClient.getValidTokenRecord("ADMIN");
+      if (!adminToken?.idToken) {
+        return {
+          id: "GATE-06",
+          name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+          status: "FAIL",
+          detail: "Live LMS Admin Direct Auth returned empty token.",
+        };
+      }
+
+      // 2. LMS Teacher read-only listClasses (strictly noPlaywrightBootstrap now that temp token is seeded)
       const teacherList = await lmsHttpClient.listClasses(
         "TEACHER",
         {
@@ -1127,19 +1149,6 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
           name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
           status: "FAIL",
           detail: `Live LMS Teacher listClasses returned invalid payload (errors=${sanitizeCanaryMsg(JSON.stringify(teacherList?.errors || [])).slice(0, 120)}).`,
-        };
-      }
-
-      // 2. LMS Admin Direct Auth
-      const adminToken = await lmsHttpClient.getValidTokenRecord("ADMIN", {
-        noPlaywrightBootstrap: true,
-      });
-      if (!adminToken?.idToken) {
-        return {
-          id: "GATE-06",
-          name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
-          status: "FAIL",
-          detail: "Live LMS Admin Direct Auth returned empty token.",
         };
       }
 

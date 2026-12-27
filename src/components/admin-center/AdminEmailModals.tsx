@@ -2405,6 +2405,18 @@ function ReconcileEmailAuditsModal({
                   </div>
                 )}
 
+                {audit.activelySending && !resolvedState && (
+                  <div
+                    data-testid={`admin-reconcile-actively-sending-${audit.auditUuid}`}
+                    className="px-2.5 py-1.5 rounded-lg border-2 border-amber-700 dark:border-amber-400 bg-amber-100 dark:bg-amber-950 text-amber-950 dark:text-amber-100 text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>
+                      ⏳ Đang gửi tới máy chủ SMTP — chờ hoàn tất trước khi đối chiếu...
+                    </span>
+                  </div>
+                )}
+
                 {resolvedState ? (
                   <div className="text-xs font-bold text-emerald-800 dark:text-emerald-200">
                     ✓ Đã hoàn tất đối chiếu bản ghi này.
@@ -2415,7 +2427,7 @@ function ReconcileEmailAuditsModal({
                       type="text"
                       data-testid={`admin-reconcile-note-${audit.auditUuid}`}
                       value={noteVal}
-                      disabled={busyUuid !== null}
+                      disabled={busyUuid !== null || Boolean(audit.activelySending)}
                       onChange={(e) =>
                         setNotesByUuid((prev) => ({
                           ...prev,
@@ -2423,12 +2435,16 @@ function ReconcileEmailAuditsModal({
                         }))
                       }
                       placeholder="Ghi chú bắt buộc (VD: Đã kiểm tra hộp thư Sent...)"
-                      className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-500"
+                      className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-500 disabled:opacity-50"
                     />
                     <button
                       type="button"
                       data-testid={`admin-reconcile-sent-${audit.auditUuid}`}
-                      disabled={busyUuid !== null || !noteVal.trim()}
+                      disabled={
+                        busyUuid !== null ||
+                        Boolean(audit.activelySending) ||
+                        !noteVal.trim()
+                      }
                       onClick={() =>
                         void handleReconcile(
                           audit.auditUuid,
@@ -2443,7 +2459,11 @@ function ReconcileEmailAuditsModal({
                     <button
                       type="button"
                       data-testid={`admin-reconcile-not-sent-${audit.auditUuid}`}
-                      disabled={busyUuid !== null || !noteVal.trim()}
+                      disabled={
+                        busyUuid !== null ||
+                        Boolean(audit.activelySending) ||
+                        !noteVal.trim()
+                      }
                       onClick={() =>
                         void handleReconcile(
                           audit.auditUuid,

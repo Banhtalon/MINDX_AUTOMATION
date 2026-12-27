@@ -2488,8 +2488,343 @@ async function main() {
     }
     console.log("  -> PASS [TIDC-09]");
 
+    // =========================================================================
+    // [TIDC-10] Item #1 (v3.9.69): Unique class ID counting & repeated/intra-page duplicate fail-closed
+    // =========================================================================
+    console.log("\n[TIDC-10] Testing unique class ID pagination counting & repeated/intra-page duplicate fail-closed...");
+    {
+      clearAdminTables();
+      resetAdminScanProgressForTest();
+
+      const pagEmptyTeachingDeps = {
+        httpClient: {
+          getHtmlPage: async (rel: string) =>
+            rel.includes("check_nhanxet.php")
+              ? buildVerifiedBcnbHtml({ rel })
+              : "<table><thead><tr><th>STT</th></tr></thead><tbody></tbody></table>",
+        },
+        reportCardTransport: {
+          getStudents: async () => [],
+          getExercises: async () => [],
+          getScores: async () => [],
+        },
+        projectTransport: {
+          getProject: async () => null,
+          getTasks: async () => [],
+          getTaskProgress: async () => ({}),
+        },
+      };
+
+      const pagTeacher = { id: "t_pag_1", fullName: "GV Pag", username: "gvpag" };
+      const pagStu = [{ id: "st_pag_1", fullName: "HV Pag 1" }];
+      const pagClassA = {
+        id: "lms_pag_a",
+        name: "VT-PAG-A",
+        status: "RUNNING",
+        startDate: "2026-09-01",
+        endDate: "2027-02-01",
+        course: { id: "c_pag", name: "JS Basic" },
+        teachers: [{ isActive: true, role: { name: "Lecturer" }, teacher: pagTeacher }],
+        students: pagStu.map((s) => ({ activeInClass: true, student: s })),
+        slots: makeSlots({
+          classCode: "VT-PAG-A",
+          occurredCount: 4,
+          students: pagStu,
+          mainTeacher: pagTeacher,
+        }),
+      };
+      const pagClassB = {
+        id: "lms_pag_b",
+        name: "VT-PAG-B",
+        status: "RUNNING",
+        startDate: "2026-09-01",
+        endDate: "2027-02-01",
+        course: { id: "c_pag", name: "JS Basic" },
+        teachers: [{ isActive: true, role: { name: "Lecturer" }, teacher: pagTeacher }],
+        students: pagStu.map((s) => ({ activeInClass: true, student: s })),
+        slots: makeSlots({
+          classCode: "VT-PAG-B",
+          occurredCount: 4,
+          students: pagStu,
+          mainTeacher: pagTeacher,
+        }),
+      };
+      const pagDirTeachers = [
+        {
+          id: pagTeacher.id,
+          fullName: pagTeacher.fullName,
+          username: pagTeacher.username,
+          email: "gvpag@mindx.edu.vn",
+          isActive: true,
+        },
+      ];
+
+      // Seed baseline COMPLETED scan with BOTH VT-PAG-A and VT-PAG-B + valid snapshot
+      const baselinePagScan = await scanAdminCenterClasses({
+        scope: "ALL",
+        centerCode: "205ALHP",
+        isBackgroundAutoSync: false,
+        teachingDeps: pagEmptyTeachingDeps as any,
+        lmsBundleOverride: {
+          discoveredClasses: [
+            { lmsClassId: pagClassA.id, classCode: "VT-PAG-A", courseName: "JS Basic", status: "RUNNING", startDate: "", endDate: "", mainTeacher: pagTeacher.fullName, assistantTeacher: "" },
+            { lmsClassId: pagClassB.id, classCode: "VT-PAG-B", courseName: "JS Basic", status: "RUNNING", startDate: "", endDate: "", mainTeacher: pagTeacher.fullName, assistantTeacher: "" },
+          ],
+          perClass: new Map([
+            ["VT-PAG-A", { classByIdData: pagClassA, submissionGqlData: { lessons: [], students: [], submissions: [] }, studentWorks: [] }],
+            ["VT-PAG-B", { classByIdData: pagClassB, submissionGqlData: { lessons: [], students: [], submissions: [] }, studentWorks: [] }],
+          ]),
+          stoppedEarly: false,
+          discoveryComplete: true,
+        },
+        lmsDirectoryOverride: {
+          directoryComplete: true,
+          pagesFetched: 1,
+          teachers: [{ id: pagTeacher.id, fullName: pagTeacher.fullName, username: pagTeacher.username, workEmail: "gvpag@mindx.edu.vn", isActive: true }],
+        },
+      });
+      assert.equal(baselinePagScan.status, "COMPLETED");
+      const baselinePagSnapId = adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId;
+      assert.ok(baselinePagSnapId, "Baseline snapshot must exist before pagination fault tests");
+      const baselinePagSnapCount = adminCenterRepo.listScanSnapshots("205ALHP").length;
+      assert.ok(adminCenterRepo.findClass("VT-PAG-B"), "Precondition: VT-PAG-B exists");
+
+      // Positive control: clean 2-page unique discovery MUST return COMPLETED (proving transport mock is valid!)
+      const runPagControl = async () => {
+        resetAdminScanProgressForTest();
+        setLmsHttpTransportForTest(async ({ body }) => {
+          const parsed = JSON.parse(String(body || "{}"));
+          const op = String(parsed.operationName || "");
+          const vars = parsed.variables || {};
+          if (op === "LmsGetClasses" || op === "LmsGetClassesMinimal") {
+            const statuses: string[] = vars?.payload?.status_in || [];
+            const pageIdx = Number(vars?.payload?.pageIndex || 0);
+            if (statuses.includes("FINISHED")) {
+              return {
+                status: 200,
+                headers: { "content-type": "application/json" },
+                body: Buffer.from(JSON.stringify({ data: { classes: { data: [], pagination: { total: 0 } } } })),
+              };
+            }
+            const pageData = pageIdx === 0 ? [pagClassA] : pageIdx === 1 ? [pagClassB] : [];
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(
+                JSON.stringify({ data: { classes: { data: pageData, pagination: { total: 2 } } } })
+              ),
+            };
+          }
+          if (op === "GetClassById" || op === "GetClassByIdSafe") {
+            const target = vars.id === pagClassB.id ? pagClassB : pagClassA;
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(JSON.stringify({ data: { classesById: target } })),
+            };
+          }
+          if (op === "FindStudentSubmissionByClass") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(
+                JSON.stringify({ data: { findStudentSubmissionByClass: { lessons: [], students: [], submissions: [] } } })
+              ),
+            };
+          }
+          if (op === "AdminFindWorks" || op === "AdminFindWorksMinimal") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(JSON.stringify({ data: { findAllStudentWorks: { data: [] } } })),
+            };
+          }
+          if (op === "FindStudentLettersByClass") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(JSON.stringify({ data: { findStudentLettersPagination: { data: [] } } })),
+            };
+          }
+          if (op === "LmsTeachersDirectory") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(
+                JSON.stringify({ data: { teachers: { data: pagDirTeachers, pagination: { total: 1 } } } })
+              ),
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(JSON.stringify({ data: {} })),
+          };
+        });
+        try {
+          const ctrlRes = await scanAdminCenterClasses({
+            scope: "ALL",
+            centerCode: "205ALHP",
+            isBackgroundAutoSync: false,
+            httpOnlyNoPlaywright: true,
+            teachingDeps: pagEmptyTeachingDeps as any,
+          });
+          assert.equal(
+            ctrlRes.status,
+            "COMPLETED",
+            `Item #1 positive control MUST succeed COMPLETED, got ${ctrlRes.status} (error=${ctrlRes.error}, warnings=${JSON.stringify(ctrlRes.warnings)}, failed=${JSON.stringify(ctrlRes.failedClasses)})`
+          );
+        } finally {
+          setLmsHttpTransportForTest(null);
+        }
+      };
+      await runPagControl();
+      const baselinePagSnapIdAfterCtrl = adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId;
+      assert.ok(baselinePagSnapIdAfterCtrl);
+      const baselinePagSnapCountAfterCtrl = adminCenterRepo.listScanSnapshots("205ALHP").length;
+
+      const runPagFaultScenario = async (
+        label: string,
+        runningPages: Array<{ data: any[]; total: number | null }>
+      ) => {
+        resetAdminScanProgressForTest();
+        setLmsHttpTransportForTest(async ({ body }) => {
+          const parsed = JSON.parse(String(body || "{}"));
+          const op = String(parsed.operationName || "");
+          const vars = parsed.variables || {};
+          if (op === "LmsGetClasses" || op === "LmsGetClassesMinimal") {
+            const statuses: string[] = vars?.payload?.status_in || [];
+            const pageIdx = Number(vars?.payload?.pageIndex || 0);
+            if (statuses.includes("FINISHED")) {
+              return {
+                status: 200,
+                headers: { "content-type": "application/json" },
+                body: Buffer.from(JSON.stringify({ data: { classes: { data: [], pagination: { total: 0 } } } })),
+              };
+            }
+            const page = runningPages[pageIdx] || { data: [], total: runningPages[0]?.total ?? 0 };
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(
+                JSON.stringify({
+                  data: {
+                    classes: {
+                      data: page.data,
+                      ...(page.total !== null ? { pagination: { total: page.total } } : {}),
+                    },
+                  },
+                })
+              ),
+            };
+          }
+          if (op === "GetClassById" || op === "GetClassByIdSafe") {
+            const target = vars.id === pagClassB.id ? pagClassB : pagClassA;
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(JSON.stringify({ data: { classesById: target } })),
+            };
+          }
+          if (op === "FindStudentSubmissionByClass") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(
+                JSON.stringify({ data: { findStudentSubmissionByClass: { lessons: [], students: [], submissions: [] } } })
+              ),
+            };
+          }
+          if (op === "AdminFindWorks" || op === "AdminFindWorksMinimal") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(JSON.stringify({ data: { findAllStudentWorks: { data: [] } } })),
+            };
+          }
+          if (op === "FindStudentLettersByClass") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(JSON.stringify({ data: { findStudentLettersPagination: { data: [] } } })),
+            };
+          }
+          if (op === "LmsTeachersDirectory") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: Buffer.from(
+                JSON.stringify({ data: { teachers: { data: pagDirTeachers, pagination: { total: 1 } } } })
+              ),
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(JSON.stringify({ data: {} })),
+          };
+        });
+
+        try {
+          const res = await scanAdminCenterClasses({
+            scope: "ALL",
+            centerCode: "205ALHP",
+            isBackgroundAutoSync: false,
+            httpOnlyNoPlaywright: true,
+            teachingDeps: pagEmptyTeachingDeps as any,
+          });
+          assert.equal(
+            res.status,
+            "PARTIAL",
+            `Item #1 [${label}]: MUST fail-closed to PARTIAL (not COMPLETED), got ${res.status}`
+          );
+          assert.equal(res.success, false, `Item #1 [${label}]: success must be false`);
+          assert.equal(
+            adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId,
+            baselinePagSnapIdAfterCtrl,
+            `Item #1 [${label}]: prior snapshot MUST remain unchanged`
+          );
+          assert.equal(
+            adminCenterRepo.listScanSnapshots("205ALHP").length,
+            baselinePagSnapCountAfterCtrl,
+            `Item #1 [${label}]: 0 new snapshots may be created`
+          );
+          assert.ok(
+            adminCenterRepo.findClass("VT-PAG-B"),
+            `Item #1 [${label}]: pre-existing class VT-PAG-B MUST NOT be pruned!`
+          );
+        } finally {
+          setLmsHttpTransportForTest(null);
+        }
+      };
+
+      // (a) 2-page repeated class A (total: 2, page 0 = [A], page 1 = [A])
+      await runPagFaultScenario("2-page-repeated-A", [
+        { data: [pagClassA], total: 2 },
+        { data: [pagClassA], total: 2 },
+      ]);
+
+      // (b) Single-page intra-duplicate (total: 2, page 0 = [A, A], page 1 = [])
+      await runPagFaultScenario("single-page-intra-dup", [
+        { data: [pagClassA, pagClassA], total: 2 },
+        { data: [], total: 2 },
+      ]);
+
+      // (c) Partial overlap missing total (total: 3, page 0 = [A, B], page 1 = [B, B])
+      await runPagFaultScenario("partial-overlap-missing-total", [
+        { data: [pagClassA, pagClassB], total: 3 },
+        { data: [pagClassB, pagClassB], total: 3 },
+      ]);
+
+      // (d) Missing class id on page -> fail-closed
+      await runPagFaultScenario("missing-id-on-page", [
+        { data: [pagClassA, { id: "", name: "VT-NO-ID", status: "RUNNING" }], total: 2 },
+      ]);
+    }
+    console.log("  -> PASS [TIDC-10]");
+
     console.log(
-      "\n✅ ALL ADMIN TEACHER IDENTITY, B1..B6, SNAPSHOT, DELTA, CSV & AUDIT-FIX TESTS PASSED (9/9)!"
+      "\n✅ ALL ADMIN TEACHER IDENTITY, B1..B6, SNAPSHOT, DELTA, CSV & AUDIT-FIX TESTS PASSED (10/10)!"
     );
   } finally {
     setLmsHttpTransportForTest(null);

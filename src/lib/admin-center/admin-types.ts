@@ -575,6 +575,7 @@ export interface AdminEmailAuditSummaryDto {
   reconciledAt: string | null;
   reconciledBy: string | null;
   reconcileNote: string | null;
+  activelySending?: boolean;
   createdAt: string;
   updatedAt: string;
 }

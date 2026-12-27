@@ -753,7 +753,7 @@ function initSchema(db: Database.Database) {
     CREATE INDEX IF NOT EXISTS idx_google_form_request_keys_expires
       ON google_form_request_keys(expiresAt);
 
-    -- 25. google_form_batches (Đợt 3B — Tier-2 frozen approved batch snapshots)
+    -- 25. google_form_batches (Đợt 3B — Tier-2 frozen approved batch snapshots + cross-process lease)
     CREATE TABLE IF NOT EXISTS google_form_batches (
       batchId TEXT PRIMARY KEY,
       profileId INTEGER NOT NULL,
@@ -769,6 +769,10 @@ function initSchema(db: Database.Database) {
       completedRows INTEGER NOT NULL DEFAULT 0,
       startedAt TEXT DEFAULT NULL,
       finishedAt TEXT DEFAULT NULL,
+      ownerId TEXT DEFAULT NULL,
+      ownerPid INTEGER DEFAULT NULL,
+      leaseExpiresAt TEXT DEFAULT NULL,
+      heartbeatAt TEXT DEFAULT NULL,
       createdAt TEXT NOT NULL DEFAULT (datetime('now','localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now','localtime'))
     );
@@ -826,6 +830,26 @@ function initSchema(db: Database.Database) {
         GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION,
         GOOGLE_FORM_DEFAULT_CAMPUS_AUTO_MAP_JSON
       );
+    }
+  } catch {}
+
+  try {
+    const gfbCols = db
+      .prepare(`PRAGMA table_info(google_form_batches)`)
+      .all() as Array<{ name: string }>;
+    if (gfbCols.length > 0) {
+      if (!gfbCols.some((c) => c.name === "ownerId")) {
+        db.exec(`ALTER TABLE google_form_batches ADD COLUMN ownerId TEXT DEFAULT NULL`);
+      }
+      if (!gfbCols.some((c) => c.name === "ownerPid")) {
+        db.exec(`ALTER TABLE google_form_batches ADD COLUMN ownerPid INTEGER DEFAULT NULL`);
+      }
+      if (!gfbCols.some((c) => c.name === "leaseExpiresAt")) {
+        db.exec(`ALTER TABLE google_form_batches ADD COLUMN leaseExpiresAt TEXT DEFAULT NULL`);
+      }
+      if (!gfbCols.some((c) => c.name === "heartbeatAt")) {
+        db.exec(`ALTER TABLE google_form_batches ADD COLUMN heartbeatAt TEXT DEFAULT NULL`);
+      }
     }
   } catch {}
 
@@ -14902,6 +14926,74 @@ export const adminCenterRepo = {
     });
   },
 
+  recoverStaleRunningAutoSyncRuns(
+    rawCenterCode: string,
+    opts?: { excludeSlotKeys?: string[]; reason?: string; nowIso?: string }
+  ): { recoveredCount: number; recoveredSlotKeys: string[] } {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) {
+      return { recoveredCount: 0, recoveredSlotKeys: [] };
+    }
+
+    const excludeSet = new Set(
+      (opts?.excludeSlotKeys || [])
+        .map((k) => String(k || "").trim())
+        .filter(Boolean)
+    );
+
+    // Fast read-only short-circuit when 0 candidate RUNNING rows exist
+    const precheckRows = db
+      .prepare(
+        `SELECT slotKey FROM admin_auto_sync_runs WHERE centerCode = ? AND status = 'RUNNING'`
+      )
+      .all(centerCode) as Array<{ slotKey: string }>;
+    const hasCandidate = precheckRows.some((r) => {
+      const sk = String(r.slotKey || "").trim();
+      return sk.length > 0 && !excludeSet.has(sk);
+    });
+    if (!hasCandidate) {
+      return { recoveredCount: 0, recoveredSlotKeys: [] };
+    }
+
+    const { nowIso } = resolveAdminNowTimestamp(opts?.nowIso);
+    const reason =
+      redactSecrets(String(opts?.reason || "INTERRUPTED_BEFORE_COMPLETION").trim()) ||
+      "INTERRUPTED_BEFORE_COMPLETION";
+
+    return runImmediateTransaction(db, () => {
+      const runningRows = db
+        .prepare(
+          `SELECT slotKey FROM admin_auto_sync_runs WHERE centerCode = ? AND status = 'RUNNING'`
+        )
+        .all(centerCode) as Array<{ slotKey: string }>;
+      const recoveredSlotKeys: string[] = [];
+      const updateStmt = db.prepare(`
+        UPDATE admin_auto_sync_runs
+        SET status = 'FAILED',
+            reason = ?,
+            updatedAt = ?
+        WHERE centerCode = ?
+          AND slotKey = ?
+          AND status = 'RUNNING'
+      `);
+
+      for (const row of runningRows) {
+        const sk = String(row.slotKey || "").trim();
+        if (!sk || excludeSet.has(sk)) continue;
+        const res = updateStmt.run(reason, nowIso, centerCode, sk);
+        if (res.changes > 0) {
+          recoveredSlotKeys.push(sk);
+        }
+      }
+
+      return {
+        recoveredCount: recoveredSlotKeys.length,
+        recoveredSlotKeys,
+      };
+    });
+  },
+
   listAutoSyncRuns(rawCenterCode: string, limit: number = 20): AdminAutoSyncRunRecord[] {
     const db = getDb();
     const centerCode = String(rawCenterCode || "").trim().toUpperCase();
@@ -15267,9 +15359,6 @@ export const adminCenterRepo = {
         .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
         .get(auditUuid) as AdminEmailAuditLogRecord | undefined;
       if (!existing) return undefined;
-      if (existing.reconciledAt !== null || existing.deliveryStatus !== "SENDING") {
-        return existing;
-      }
 
       const acceptedCount =
         params.acceptedCount !== undefined
@@ -15279,6 +15368,47 @@ export const adminCenterRepo = {
         params.rejectedCount !== undefined
           ? Math.max(0, Math.floor(Number(params.rejectedCount) || 0))
           : Number(existing.rejectedCount || 0);
+
+      // Item #3 defense-in-depth contradiction guard:
+      // If an operator manually marked a row RECONCILED_CONFIRMED_NOT_SENT, yet SMTP actually
+      // accepted the email (SENT_SMTP or PARTIAL), NEVER silently discard that delivery evidence!
+      // Reopen the row to UNKNOWN (clearing reconciledAt/reconciledBy) while preserving BOTH evidences.
+      if (
+        existing.reconciledAt !== null &&
+        existing.deliveryStatus === "RECONCILED_CONFIRMED_NOT_SENT" &&
+        (deliveryStatus === "SENT_SMTP" || deliveryStatus === "PARTIAL")
+      ) {
+        const priorNote = String(existing.reconcileNote || "").trim();
+        const conflictLead = `[LATE_SMTP_CONFLICT] Máy chủ SMTP đã xác nhận nhận thư (${deliveryStatus}, nhận=${acceptedCount}, từ chối=${rejectedCount}) sau khi đối chiếu thủ công là chưa gửi — đã mở lại UNKNOWN để đối chiếu lại.`;
+        const combinedMsg = sanitizeEmailAuditLogText(
+          priorNote ? `${conflictLead} | Ghi chú đối chiếu trước đó: ${priorNote}` : conflictLead,
+          2000
+        );
+
+        db.prepare(`
+          UPDATE admin_email_audit_logs
+          SET deliveryStatus = 'UNKNOWN',
+              acceptedCount = ?,
+              rejectedCount = ?,
+              errorMessage = ?,
+              reconciledAt = NULL,
+              reconciledBy = NULL,
+              updatedAt = ?
+          WHERE auditUuid = ?
+            AND deliveryStatus = 'RECONCILED_CONFIRMED_NOT_SENT'
+            AND reconciledAt IS NOT NULL
+        `).run(acceptedCount, rejectedCount, combinedMsg, nowIso, auditUuid);
+
+        return db
+          .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+          .get(auditUuid) as AdminEmailAuditLogRecord | undefined;
+      }
+
+      // P2-1: Never overwrite RECONCILED_CONFIRMED_SENT or any non-SENDING finalized row
+      if (existing.reconciledAt !== null || existing.deliveryStatus !== "SENDING") {
+        return existing;
+      }
+
       const errorMessage =
         params.errorMessage !== undefined
           ? params.errorMessage === null || String(params.errorMessage).trim() === ""
@@ -16074,6 +16204,10 @@ export interface GoogleFormBatchRecord {
   completedRows: number;
   startedAt: string | null;
   finishedAt: string | null;
+  ownerId?: string | null;
+  ownerPid?: number | null;
+  leaseExpiresAt?: string | null;
+  heartbeatAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -16426,7 +16560,7 @@ const FINALIZABLE_GOOGLE_FORM_STATUSES = new Set<
   Exclude<GoogleFormSubmissionStatus, "PENDING" | "SUBMITTING">
 >(["SUCCESS", "FAILED", "UNKNOWN", "CANCELLED_NOT_STARTED", "SIMULATED", "DRY_RUN_OK"]);
 
-function computeGoogleFormBatchStatusFromRows(
+export function computeGoogleFormBatchStatusFromRows(
   submissions: Array<{ status: GoogleFormSubmissionStatus }>
 ): GoogleFormBatchStatus {
   if (submissions.length === 0) return "COMPLETED";
@@ -16449,6 +16583,42 @@ function computeGoogleFormBatchStatusFromRows(
   if (cancelled > 0 && ok === 0 && failed === 0 && unknown === 0) return "CANCELLED";
   if (failed === submissions.length) return "FAILED";
   return "PARTIAL";
+}
+
+function isProcessPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    if (err && (err.code === "EPERM" || err.code === "EACCES")) {
+      return true;
+    }
+    return false;
+  }
+}
+
+export function isGoogleFormBatchLeaseActive(
+  batch: Pick<GoogleFormBatchRecord, "ownerId" | "ownerPid" | "leaseExpiresAt"> | undefined | null,
+  nowMs = Date.now()
+): boolean {
+  if (!batch) return false;
+  const leaseStr = typeof batch.leaseExpiresAt === "string" ? batch.leaseExpiresAt.trim() : "";
+  if (!leaseStr) return false;
+  const leaseMs = Date.parse(leaseStr);
+  if (!Number.isFinite(leaseMs) || leaseMs <= nowMs) {
+    return false;
+  }
+  const rawPid = batch.ownerPid;
+  if (rawPid === null || rawPid === undefined) {
+    return true;
+  }
+  const pidNum = Number(rawPid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) {
+    return false;
+  }
+  return isProcessPidAlive(pidNum);
 }
 
 export const googleFormRepo = {
@@ -18053,17 +18223,189 @@ export const googleFormRepo = {
         );
       }
 
+      // Recompute parent batch status & completedRows atomically in the same transaction (#9)
+      const batchSubs = db
+        .prepare(`SELECT status FROM google_form_submissions WHERE batchId = ? ORDER BY id ASC`)
+        .all(existing.batchId) as Array<{ status: GoogleFormSubmissionStatus }>;
+      const completedRows = batchSubs.filter(
+        (s) => s.status !== "PENDING" && s.status !== "SUBMITTING"
+      ).length;
+      const hasInFlight = batchSubs.some(
+        (s) => s.status === "PENDING" || s.status === "SUBMITTING"
+      );
+
+      if (!hasInFlight) {
+        const nextBatchStatus = computeGoogleFormBatchStatusFromRows(batchSubs);
+        const nowIso = new Date().toISOString();
+        db.prepare(`
+          UPDATE google_form_batches
+          SET status = ?,
+              completedRows = ?,
+              finishedAt = COALESCE(finishedAt, ?),
+              updatedAt = datetime('now','localtime')
+          WHERE batchId = ?
+        `).run(nextBatchStatus, completedRows, nowIso, existing.batchId);
+      } else {
+        db.prepare(`
+          UPDATE google_form_batches
+          SET completedRows = ?,
+              updatedAt = datetime('now','localtime')
+          WHERE batchId = ?
+        `).run(completedRows, existing.batchId);
+      }
+
       return db
         .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
         .get(cleanUuid) as GoogleFormSubmissionRecord;
     });
   },
 
+  acquireGoogleFormBatchLease(
+    batchId: string,
+    opts: { ownerId: string; ownerPid?: number | null; leaseMs?: number; nowIso?: string }
+  ): boolean {
+    const cleanBatchId = String(batchId || "").trim();
+    const cleanOwnerId = sanitizeGoogleFormText(opts?.ownerId, 160);
+    if (!cleanBatchId || !cleanOwnerId) return false;
+    const nowIso =
+      typeof opts?.nowIso === "string" && opts.nowIso.trim()
+        ? opts.nowIso.trim()
+        : new Date().toISOString();
+    const parsedNow = Date.parse(nowIso);
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const leaseMs = Math.max(5_000, Math.trunc(Number(opts?.leaseMs ?? 90_000)));
+    const leaseExpiresAt = new Date(nowMs + leaseMs).toISOString();
+    const ownerPid =
+      opts?.ownerPid === null
+        ? null
+        : Number.isInteger(opts?.ownerPid) && Number(opts.ownerPid) > 0
+          ? Number(opts.ownerPid)
+          : process.pid;
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+        .get(cleanBatchId) as GoogleFormBatchRecord | undefined;
+      if (!existing) return false;
+      if (
+        existing.ownerId &&
+        existing.ownerId !== cleanOwnerId &&
+        isGoogleFormBatchLeaseActive(existing, nowMs)
+      ) {
+        return false;
+      }
+      const res = db
+        .prepare(`
+          UPDATE google_form_batches
+          SET ownerId = ?,
+              ownerPid = ?,
+              leaseExpiresAt = ?,
+              heartbeatAt = ?,
+              updatedAt = datetime('now','localtime')
+          WHERE batchId = ?
+        `)
+        .run(cleanOwnerId, ownerPid, leaseExpiresAt, nowIso, cleanBatchId);
+      return res.changes === 1;
+    });
+  },
+
+  renewGoogleFormBatchLease(
+    batchId: string,
+    opts: { ownerId: string; ownerPid?: number | null; leaseMs?: number; nowIso?: string }
+  ): boolean {
+    const cleanBatchId = String(batchId || "").trim();
+    const cleanOwnerId = sanitizeGoogleFormText(opts?.ownerId, 160);
+    if (!cleanBatchId || !cleanOwnerId) return false;
+    const nowIso =
+      typeof opts?.nowIso === "string" && opts.nowIso.trim()
+        ? opts.nowIso.trim()
+        : new Date().toISOString();
+    const parsedNow = Date.parse(nowIso);
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const leaseMs = Math.max(5_000, Math.trunc(Number(opts?.leaseMs ?? 90_000)));
+    const leaseExpiresAt = new Date(nowMs + leaseMs).toISOString();
+    const ownerPid =
+      opts?.ownerPid === null
+        ? null
+        : Number.isInteger(opts?.ownerPid) && Number(opts.ownerPid) > 0
+          ? Number(opts.ownerPid)
+          : process.pid;
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const res = db
+        .prepare(`
+          UPDATE google_form_batches
+          SET ownerId = ?,
+              ownerPid = ?,
+              leaseExpiresAt = ?,
+              heartbeatAt = ?,
+              updatedAt = datetime('now','localtime')
+          WHERE batchId = ?
+            AND (ownerId = ? OR ownerId IS NULL)
+        `)
+        .run(cleanOwnerId, ownerPid, leaseExpiresAt, nowIso, cleanBatchId, cleanOwnerId);
+      return res.changes === 1;
+    });
+  },
+
+  releaseGoogleFormBatchLease(batchId: string, ownerId?: string): boolean {
+    const cleanBatchId = String(batchId || "").trim();
+    if (!cleanBatchId) return false;
+    const cleanOwnerId =
+      typeof ownerId === "string" && ownerId.trim() ? sanitizeGoogleFormText(ownerId, 160) : "";
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const res = cleanOwnerId
+        ? db
+            .prepare(`
+              UPDATE google_form_batches
+              SET ownerId = NULL,
+                  ownerPid = NULL,
+                  leaseExpiresAt = NULL,
+                  heartbeatAt = NULL,
+                  updatedAt = datetime('now','localtime')
+              WHERE batchId = ?
+                AND ownerId = ?
+            `)
+            .run(cleanBatchId, cleanOwnerId)
+        : db
+            .prepare(`
+              UPDATE google_form_batches
+              SET ownerId = NULL,
+                  ownerPid = NULL,
+                  leaseExpiresAt = NULL,
+                  heartbeatAt = NULL,
+                  updatedAt = datetime('now','localtime')
+              WHERE batchId = ?
+            `)
+            .run(cleanBatchId);
+      return res.changes > 0;
+    });
+  },
+
+  isBatchLeaseActive(batchId: string, nowMs = Date.now()): boolean {
+    const cleanBatchId = String(batchId || "").trim();
+    if (!cleanBatchId) return false;
+    const db = getDb();
+    const batch = db
+      .prepare(`SELECT ownerId, ownerPid, leaseExpiresAt FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+      .get(cleanBatchId) as
+      | Pick<GoogleFormBatchRecord, "ownerId" | "ownerPid" | "leaseExpiresAt">
+      | undefined;
+    return isGoogleFormBatchLeaseActive(batch, nowMs);
+  },
+
   /**
-   * Recovers orphaned `SUBMITTING` rows (left behind after a process crash/restart)
-   * by transitioning them atomically to `UNKNOWN` while preserving the partial unique
-   * duplicate lock and `outbound_dispatch_guard` watermarks. Also cancels leftover `PENDING`
-   * siblings and finalizes parent batches that are no longer actively executing.
+   * Recovers orphaned `SUBMITTING` rows AND orphaned `RUNNING`/`APPROVED` batches (even when 0
+   * `SUBMITTING` rows exist, e.g. crash between students or right after enqueue) after verifying
+   * they are neither in-process active (`excludeBatchIds`/`excludeSubmissionUuids`) nor protected
+   * by an active non-expired cross-process DB lease with an alive `ownerPid`.
+   * Preserves partial unique duplicate locks and `outbound_dispatch_guard` watermarks for `SUBMITTING -> UNKNOWN`,
+   * cancels leftover `PENDING` rows to `CANCELLED_NOT_STARTED`, clears stale lease fields, recomputes batch
+   * status atomically, and releases the `requestKey` if the finalized batch becomes `CANCELLED` (0 started rows).
    */
   recoverOrphanedSubmittingSubmissions(opts?: {
     excludeSubmissionUuids?: string[];
@@ -18080,7 +18422,7 @@ export const googleFormRepo = {
     const targetUuid =
       typeof opts?.submissionUuid === "string" ? opts.submissionUuid.trim() : "";
 
-    // Fast read-only short-circuit: 0 write locks / 0 SQLite writes when no SUBMITTING rows exist.
+    // Fast read-only short-circuit ONLY when BOTH 0 SUBMITTING rows AND 0 RUNNING/APPROVED batches exist.
     const anySubmitting = targetUuid
       ? db
           .prepare(
@@ -18090,7 +18432,16 @@ export const googleFormRepo = {
       : db
           .prepare(`SELECT 1 FROM google_form_submissions WHERE status = 'SUBMITTING' LIMIT 1`)
           .get();
-    if (!anySubmitting) {
+
+    const anyActiveBatch = targetUuid
+      ? undefined
+      : db
+          .prepare(
+            `SELECT 1 FROM google_form_batches WHERE status IN ('RUNNING', 'APPROVED') LIMIT 1`
+          )
+          .get();
+
+    if (!anySubmitting && !anyActiveBatch) {
       return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
     }
 
@@ -18104,13 +18455,26 @@ export const googleFormRepo = {
       typeof opts?.nowIso === "string" && opts.nowIso.trim()
         ? opts.nowIso.trim()
         : new Date().toISOString();
+    const parsedNow = Date.parse(nowIso);
+    const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
     const extraNote =
       typeof opts?.note === "string" && opts.note.trim()
         ? sanitizeGoogleFormText(opts.note, 500)
         : "";
 
     return runImmediateTransaction(db, () => {
-      const candidates = (
+      const batchCache = new Map<string, GoogleFormBatchRecord | null>();
+      const getBatchCached = (bId: string): GoogleFormBatchRecord | null => {
+        if (batchCache.has(bId)) return batchCache.get(bId) ?? null;
+        const rec =
+          (db
+            .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+            .get(bId) as GoogleFormBatchRecord | undefined) ?? null;
+        batchCache.set(bId, rec);
+        return rec;
+      };
+
+      const submittingCandidates = (
         targetUuid
           ? db
               .prepare(
@@ -18124,12 +18488,35 @@ export const googleFormRepo = {
               .all()
       ) as GoogleFormSubmissionRecord[];
 
-      const orphaned = candidates.filter(
-        (row) => !excludeUuidSet.has(row.submissionUuid) && !excludeBatchSet.has(row.batchId)
-      );
-      if (orphaned.length === 0) {
-        return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
+      const activeBatchCandidates = targetUuid
+        ? []
+        : (db
+            .prepare(
+              `SELECT * FROM google_form_batches WHERE status IN ('RUNNING', 'APPROVED') ORDER BY rowid ASC`
+            )
+            .all() as GoogleFormBatchRecord[]);
+
+      for (const b of activeBatchCandidates) {
+        batchCache.set(b.batchId, b);
       }
+
+      const batchesWithExcludedUuid = new Set<string>();
+      for (const row of submittingCandidates) {
+        if (excludeUuidSet.has(row.submissionUuid)) {
+          batchesWithExcludedUuid.add(row.batchId);
+        }
+      }
+
+      const isBatchProtected = (bId: string): boolean => {
+        if (excludeBatchSet.has(bId) || batchesWithExcludedUuid.has(bId)) {
+          return true;
+        }
+        const batchRec = getBatchCached(bId);
+        if (batchRec && isGoogleFormBatchLeaseActive(batchRec, nowMs)) {
+          return true;
+        }
+        return false;
+      };
 
       const baseRecoveryMsg =
         "[RECOVERY_ORPHANED_SUBMITTING] Tiến trình gửi Form trước đó đã dừng đột ngột khi đang gửi. Đã tự động chuyển sang UNKNOWN và giữ khóa chống nộp trùng để giáo viên đối chiếu thủ công.";
@@ -18149,7 +18536,10 @@ export const googleFormRepo = {
           AND status = 'SUBMITTING'
       `);
 
-      for (const row of orphaned) {
+      for (const row of submittingCandidates) {
+        if (excludeUuidSet.has(row.submissionUuid) || isBatchProtected(row.batchId)) {
+          continue;
+        }
         const nextMessage = row.message
           ? `${row.message}\n${recoveryLine}`.slice(0, 1500)
           : recoveryLine.slice(0, 1500);
@@ -18160,7 +18550,14 @@ export const googleFormRepo = {
         }
       }
 
-      if (recoveredUuids.length === 0) {
+      // Include orphaned RUNNING/APPROVED batches even when 0 SUBMITTING rows existed (#8)
+      for (const batch of activeBatchCandidates) {
+        if (!isBatchProtected(batch.batchId)) {
+          affectedBatchIds.add(batch.batchId);
+        }
+      }
+
+      if (recoveredUuids.length === 0 && affectedBatchIds.size === 0) {
         return { recoveredSubmissions: [], cancelledPendingCount: 0, updatedBatchIds: [] };
       }
 
@@ -18176,8 +18573,9 @@ export const googleFormRepo = {
           )
           .get(batchId) as { cnt?: number } | undefined;
         const stillHasSubmitting = Number(remainingSubmitting?.cnt ?? 0) > 0;
+        const batchProtected = isBatchProtected(batchId);
 
-        if (!stillHasSubmitting && !excludeBatchSet.has(batchId)) {
+        if (!stillHasSubmitting && !batchProtected) {
           const cancelRes = db
             .prepare(`
               UPDATE google_form_submissions
@@ -18198,26 +18596,37 @@ export const googleFormRepo = {
           (s) => s.status !== "PENDING" && s.status !== "SUBMITTING"
         ).length;
 
-        const batchRecord = db
-          .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
-          .get(batchId) as GoogleFormBatchRecord | undefined;
-
+        const batchRecord = getBatchCached(batchId);
         if (batchRecord) {
-          if (
-            !stillHasSubmitting &&
-            !excludeBatchSet.has(batchId) &&
-            (batchRecord.status === "RUNNING" || batchRecord.status === "APPROVED")
-          ) {
+          if (!stillHasSubmitting && !batchProtected) {
             const nextStatus = computeGoogleFormBatchStatusFromRows(batchSubs);
             db.prepare(`
               UPDATE google_form_batches
               SET status = ?,
                   completedRows = ?,
                   finishedAt = COALESCE(finishedAt, ?),
+                  ownerId = NULL,
+                  ownerPid = NULL,
+                  leaseExpiresAt = NULL,
+                  heartbeatAt = NULL,
                   updatedAt = datetime('now','localtime')
               WHERE batchId = ?
             `).run(nextStatus, completedRows, nowIso, batchId);
             updatedBatchIds.push(batchId);
+
+            // Release requestKey cleanly inside the same transaction if batch ended CANCELLED (0 started rows)
+            if (nextStatus === "CANCELLED") {
+              const protectedRow = db
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM google_form_submissions
+                   WHERE batchId = ?
+                     AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN', 'SIMULATED', 'DRY_RUN_OK')`
+                )
+                .get(batchId) as { cnt?: number } | undefined;
+              if (Number(protectedRow?.cnt ?? 0) === 0) {
+                db.prepare(`DELETE FROM google_form_request_keys WHERE batchId = ?`).run(batchId);
+              }
+            }
           } else {
             db.prepare(`
               UPDATE google_form_batches

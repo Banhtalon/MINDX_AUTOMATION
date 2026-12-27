@@ -690,6 +690,64 @@ async function main() {
     "2026-12-30 08:00",
   ]);
   assert.equal(sleepRunnerCalls, 2);
+
+  // Item #10 (v3.9.69): Editing config mid-tick (adding 08:01 at 08:02 while 08:00 tick is running)
+  // MUST NOT overwrite lastSeenTickMs back to 08:00 or falsely record 08:01 as MISSED at 08:03!
+  clearTables();
+  resetAdminAutoSyncSchedulerForTest();
+  updateAdminAutoSyncConfig(
+    { enabled: true, times: ["08:00"], includeMakeupClasses: true },
+    { centerCode: "205ALHP", nowMs: vnMs("2026-12-30", "07:00") }
+  );
+  let resolveMidTickStarted!: () => void;
+  const midTickStarted = new Promise<void>((r) => {
+    resolveMidTickStarted = r;
+  });
+  let releaseMidTick!: () => void;
+  const allowMidTickFinish = new Promise<void>((r) => {
+    releaseMidTick = r;
+  });
+  const midTickPromise = evaluateAutoSyncTickOnce({
+    centerCode: "205ALHP",
+    nowMs: vnMs("2026-12-30", "08:00", 5),
+    scanRunner: async () => {
+      resolveMidTickStarted();
+      await allowMidTickFinish;
+      return { success: true, runId: "auto_run_mid_edit", status: "COMPLETED", scannedCount: 2 };
+    },
+    queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
+    scanProgressProvider: () => ({ isRunning: false }),
+  });
+  await midTickStarted;
+  // User edits config at 08:02:00 adding 08:01 while the 08:00 tick is still in flight!
+  updateAdminAutoSyncConfig(
+    { enabled: true, times: ["08:00", "08:01"], includeMakeupClasses: true },
+    { centerCode: "205ALHP", nowMs: vnMs("2026-12-30", "08:02", 0) }
+  );
+  releaseMidTick();
+  const midTickFinished = await midTickPromise;
+  assert.equal(midTickFinished.action, "COMPLETED");
+
+  // Next tick at 08:03:00 MUST NOT falsely mark 08:01 as MISSED!
+  const afterMidEditTick = await evaluateAutoSyncTickOnce({
+    centerCode: "205ALHP",
+    nowMs: vnMs("2026-12-30", "08:03", 0),
+    scanRunner: countingRunner,
+    queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
+    scanProgressProvider: () => ({ isRunning: false }),
+  });
+  assert.equal(
+    afterMidEditTick.action,
+    "NO_SLOT_DUE",
+    `Item #10: Editing config mid-tick must NOT cause 08:01 to be falsely marked MISSED (got ${afterMidEditTick.action}, missed=${JSON.stringify(afterMidEditTick.missedSlotKeys)})`
+  );
+  assert.deepEqual(afterMidEditTick.missedSlotKeys, []);
+  const runsAfterMidEdit = adminCenterRepo.listAutoSyncRuns("205ALHP", 10);
+  assert.equal(
+    runsAfterMidEdit.some((r) => r.slotKey === "2026-12-30 08:01" && r.status === "MISSED"),
+    false,
+    "Item #10: 08:01 must NEVER be persisted as MISSED after mid-tick config edit"
+  );
   console.log("  -> PASS [AS-03]");
 
   // =========================================================================
@@ -1863,13 +1921,124 @@ async function main() {
   }
   console.log("  -> PASS [AS-08]");
 
+  // =========================================================================
+  // [AS-09] Item #11 (v3.9.69): Stale RUNNING auto-sync row crash recovery & active scan lock protection
+  // =========================================================================
+  console.log("\n[AS-09] Testing stale RUNNING auto-sync crash recovery & active scan lock protection...");
+  clearTables();
+  resetAdminAutoSyncSchedulerForTest();
+  updateAdminAutoSyncConfig(
+    { enabled: true, times: ["08:04", "20:30"], includeMakeupClasses: true },
+    { centerCode: "205ALHP", nowMs: vnMs("2026-12-30", "07:00") }
+  );
+
+  // (11a) Crash right after claiming 08:04 as RUNNING (no active scan lock) -> getAdminAutoSyncStatus recovers it to FAILED!
+  const crashedClaimA = adminCenterRepo.tryClaimAutoSyncSlot({
+    centerCode: "205ALHP",
+    slotKey: "2026-12-30 08:04",
+    includeMakeupClasses: true,
+    status: "RUNNING",
+    reason: "SCHEDULED_AUTO_SYNC_STARTED",
+    nowIso: new Date(vnMs("2026-12-30", "08:04", 2)).toISOString(),
+  });
+  assert.equal(crashedClaimA.claimed, true);
+
+  const statusAfterCrash = getAdminAutoSyncStatus("205ALHP", vnMs("2026-12-30", "13:30", 0));
+  const recoveredRowA = statusAfterCrash.recentRuns.find(
+    (r) => r.slotKey === "2026-12-30 08:04"
+  );
+  assert.ok(recoveredRowA, "Expected 08:04 row in recentRuns");
+  assert.equal(
+    recoveredRowA!.status,
+    "FAILED",
+    `Item #11a: Stale RUNNING row without active lock MUST recover to FAILED, got ${recoveredRowA!.status}`
+  );
+  assert.equal(recoveredRowA!.reason, "INTERRUPTED_BEFORE_COMPLETION");
+
+  // (11b) Crash recovery via evaluateAutoSyncTickOnce at 13:30 (0 catch-up scan!)
+  const crashedClaimB = adminCenterRepo.tryClaimAutoSyncSlot({
+    centerCode: "205ALHP",
+    slotKey: "2026-12-30 08:15",
+    includeMakeupClasses: true,
+    status: "RUNNING",
+    reason: "SCHEDULED_AUTO_SYNC_STARTED",
+    nowIso: new Date(vnMs("2026-12-30", "08:15", 2)).toISOString(),
+  });
+  assert.equal(crashedClaimB.claimed, true);
+
+  let catchupRunnerCalls = 0;
+  const tickAfterCrash = await evaluateAutoSyncTickOnce({
+    centerCode: "205ALHP",
+    nowMs: vnMs("2026-12-30", "13:30", 0),
+    lastSeenTickMs: null,
+    scanRunner: async () => {
+      catchupRunnerCalls += 1;
+      return { success: true, runId: "should_never_run", status: "COMPLETED", scannedCount: 0 };
+    },
+    queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
+    scanProgressProvider: () => ({ isRunning: false }),
+  });
+  assert.equal(tickAfterCrash.action, "NO_SLOT_DUE");
+  assert.equal(catchupRunnerCalls, 0, "Item #11b: Crash recovery MUST execute 0 catch-up runs");
+  const recoveredRowB = adminCenterRepo
+    .listAutoSyncRuns("205ALHP", 10)
+    .find((r) => r.slotKey === "2026-12-30 08:15");
+  assert.equal(recoveredRowB?.status, "FAILED");
+  assert.equal(recoveredRowB?.reason, "INTERRUPTED_BEFORE_COMPLETION");
+
+  // (11c) Active admin_scan_locks lease protects a live RUNNING row from premature recovery!
+  const liveClaim = adminCenterRepo.tryClaimAutoSyncSlot({
+    centerCode: "205ALHP",
+    slotKey: "2026-12-30 09:00",
+    includeMakeupClasses: true,
+    status: "RUNNING",
+    reason: "SCHEDULED_AUTO_SYNC_STARTED",
+    nowIso: new Date(vnMs("2026-12-30", "09:00", 2)).toISOString(),
+  });
+  assert.equal(liveClaim.claimed, true);
+  const liveLease = adminCenterRepo.acquireAdminScanLock({
+    centerCode: "205ALHP",
+    ownerId: "live_auto_sync_proc",
+    ownerPid: process.pid,
+    mode: "SCHEDULED",
+    leaseMs: 120_000,
+    nowIso: new Date(vnMs("2026-12-30", "09:00", 2)).toISOString(),
+  });
+  assert.equal(liveLease.acquired, true);
+
+  const statusWhileLocked = getAdminAutoSyncStatus("205ALHP", vnMs("2026-12-30", "09:00", 30));
+  const liveRowWhileLocked = statusWhileLocked.recentRuns.find(
+    (r) => r.slotKey === "2026-12-30 09:00"
+  );
+  assert.equal(
+    liveRowWhileLocked?.status,
+    "RUNNING",
+    "Item #11c: Active admin_scan_locks lease MUST protect live RUNNING row"
+  );
+
+  // Release lock -> subsequent status check recovers the now-orphaned RUNNING row!
+  if (liveLease.acquired) {
+    adminCenterRepo.releaseAdminScanLock({
+      lockKey: liveLease.lockKey,
+      ownerId: liveLease.ownerId,
+      fencingToken: liveLease.fencingToken,
+    });
+  }
+  const statusAfterUnlock = getAdminAutoSyncStatus("205ALHP", vnMs("2026-12-30", "09:05", 0));
+  const recoveredLiveRow = statusAfterUnlock.recentRuns.find(
+    (r) => r.slotKey === "2026-12-30 09:00"
+  );
+  assert.equal(recoveredLiveRow?.status, "FAILED");
+  assert.equal(recoveredLiveRow?.reason, "INTERRUPTED_BEFORE_COMPLETION");
+  console.log("  -> PASS [AS-09]");
+
   closeDb();
   assert.equal(
     fs.existsSync(REAL_DB_PATH),
     realDbExistedBefore,
     "Real data/mindx_bot.db must NEVER be created or touched by isolated tests"
   );
-  console.log("\n✅ ALL ĐỢT 2B AUTO-SYNC SCHEDULER, LEASE FENCING, HTTP-ONLY & OVERVIEW TESTS PASSED (8/8)!");
+  console.log("\n✅ ALL ĐỢT 2B AUTO-SYNC SCHEDULER, LEASE FENCING, HTTP-ONLY & OVERVIEW TESTS PASSED (9/9)!");
 }
 
 main()

@@ -105,6 +105,8 @@ interface AdminAutoSyncSchedulerGlobalState {
   running: boolean;
   timerTickInFlight: boolean;
   lastSeenTickMs: number | null;
+  configMutationSeq: number;
+  activeRunningSlotKeys: Set<string>;
   intervalMs: number;
 }
 
@@ -119,10 +121,46 @@ function getSchedulerState(): AdminAutoSyncSchedulerGlobalState {
       running: false,
       timerTickInFlight: false,
       lastSeenTickMs: null,
+      configMutationSeq: 0,
+      activeRunningSlotKeys: new Set<string>(),
       intervalMs: ADMIN_AUTO_SYNC_TICK_INTERVAL_MS,
     };
   }
+  if (!globalForAutoSync.__mindxAdminAutoSyncScheduler.activeRunningSlotKeys) {
+    globalForAutoSync.__mindxAdminAutoSyncScheduler.activeRunningSlotKeys = new Set<string>();
+  }
   return globalForAutoSync.__mindxAdminAutoSyncScheduler;
+}
+
+/**
+ * Recovers stale `RUNNING` auto-sync rows left behind by a crashed/restarted process
+ * ONLY when no active `admin_scan_locks` lease exists for the center (and excluding
+ * any slot currently executing in this process). Performs 0 catch-up execution.
+ */
+export function recoverStaleAutoSyncRunsIfUnlocked(
+  centerCode?: string,
+  nowIso?: string
+): { recoveredCount: number; recoveredSlotKeys: string[] } {
+  const resolvedCenter = resolveDefaultCenterCode(centerCode);
+  const resolvedNowIso =
+    typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : new Date().toISOString();
+  try {
+    const activeLock = adminCenterRepo.getActiveAdminScanLock(
+      resolvedCenter,
+      resolvedNowIso
+    );
+    if (activeLock) {
+      return { recoveredCount: 0, recoveredSlotKeys: [] };
+    }
+    const state = getSchedulerState();
+    return adminCenterRepo.recoverStaleRunningAutoSyncRuns(resolvedCenter, {
+      excludeSlotKeys: Array.from(state.activeRunningSlotKeys),
+      reason: "INTERRUPTED_BEFORE_COMPLETION",
+      nowIso: resolvedNowIso,
+    });
+  } catch {
+    return { recoveredCount: 0, recoveredSlotKeys: [] };
+  }
 }
 
 function normalizePathForPrefixCheck(rawPath: string): string {
@@ -545,6 +583,8 @@ export function getAdminAutoSyncStatus(
         leaseExpiresAt: lockRec.leaseExpiresAt,
         heartbeatAt: lockRec.heartbeatAt,
       };
+    } else {
+      recoverStaleAutoSyncRunsIfUnlocked(resolvedCenter, nowIso);
     }
     const rawRuns = adminCenterRepo.listAutoSyncRuns(resolvedCenter, 20);
     recentRuns = rawRuns.map((row) => ({
@@ -602,8 +642,10 @@ export function updateAdminAutoSyncConfig(
     { dataDir: options?.dataDir }
   );
 
-  // Reset in-memory lastSeenTickMs so newly enabled/edited earlier slots today are not falsely recorded as MISSED.
+  // Reset in-memory lastSeenTickMs and bump configMutationSeq so any in-flight tick
+  // cannot restore a stale pre-edit lastSeenTickMs or falsely mark newly added earlier slots MISSED.
   const state = getSchedulerState();
+  state.configMutationSeq += 1;
   state.lastSeenTickMs = null;
 
   return getAdminAutoSyncStatus(options?.centerCode, effectiveNowMs, {
@@ -623,6 +665,7 @@ export async function evaluateAutoSyncTickOnce(
   options?: EvaluateAutoSyncTickOptions
 ): Promise<EvaluateAutoSyncTickResult> {
   const state = getSchedulerState();
+  const tickStartConfigSeq = state.configMutationSeq;
   const nowMs =
     typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
       ? Math.floor(options.nowMs)
@@ -635,8 +678,12 @@ export async function evaluateAutoSyncTickOnce(
     options?.lastSeenTickMs !== undefined ? options.lastSeenTickMs : state.lastSeenTickMs;
 
   const missedSlotKeys: string[] = [];
+  let activeClaimedSlotKey: string | null = null;
 
   try {
+    // Item #11: Recover any orphaned RUNNING rows from prior crashed runs when no active scan lock exists (0 catch-up!).
+    recoverStaleAutoSyncRunsIfUnlocked(centerCode, nowIso);
+
     if (!cfg.enabled || cfg.times.length === 0) {
       return {
         action: "DISABLED",
@@ -650,6 +697,7 @@ export async function evaluateAutoSyncTickOnce(
     // 1. Detect missed slots across midnight (up to 48h back from lastSeenTickMs or latest DB run)
     //    and record MISSED ONLY (0 catch-up burst!).
     const MISSED_LOOKBACK_MAX_MS = 48 * 60 * 60 * 1000;
+    const cfgUpdatedMs = cfg.updatedAt ? Date.parse(cfg.updatedAt) : Number.NaN;
     let effectiveMissedStartMs: number | null =
       prevSeenMs !== null && Number.isFinite(prevSeenMs) ? prevSeenMs : null;
 
@@ -665,23 +713,22 @@ export async function evaluateAutoSyncTickOnce(
           ? vietnamSlotToEpochMs(slotParts[1], slotParts[2])
           : Date.parse(latestRuns[0].updatedAt);
         if (Number.isFinite(latestSlotMs) && latestSlotMs < nowMs) {
-          let startBound = latestSlotMs;
-          const cfgUpdatedMs = cfg.updatedAt ? Date.parse(cfg.updatedAt) : Number.NaN;
-          if (
-            Number.isFinite(cfgUpdatedMs) &&
-            cfgUpdatedMs > startBound &&
-            cfgUpdatedMs <= nowMs
-          ) {
-            startBound = cfgUpdatedMs;
-          }
-          effectiveMissedStartMs = startBound;
+          effectiveMissedStartMs = latestSlotMs;
         }
-      } else {
-        const cfgUpdatedMs = cfg.updatedAt ? Date.parse(cfg.updatedAt) : Number.NaN;
-        if (Number.isFinite(cfgUpdatedMs) && cfgUpdatedMs < nowMs) {
-          effectiveMissedStartMs = cfgUpdatedMs;
-        }
+      } else if (Number.isFinite(cfgUpdatedMs) && cfgUpdatedMs < nowMs) {
+        effectiveMissedStartMs = cfgUpdatedMs;
       }
+    }
+
+    // Always clamp missed-slot lookback start by cfg.updatedAt (when <= nowMs) so slots earlier
+    // than the latest config save are NEVER falsely marked MISSED (even when prevSeenMs !== null).
+    if (
+      effectiveMissedStartMs !== null &&
+      Number.isFinite(cfgUpdatedMs) &&
+      cfgUpdatedMs > effectiveMissedStartMs &&
+      cfgUpdatedMs <= nowMs
+    ) {
+      effectiveMissedStartMs = cfgUpdatedMs;
     }
 
     if (
@@ -747,6 +794,8 @@ export async function evaluateAutoSyncTickOnce(
         skippedReason: "SLOT_ALREADY_CLAIMED",
       };
     }
+    activeClaimedSlotKey = clock.slotKey;
+    state.activeRunningSlotKeys.add(activeClaimedSlotKey);
 
     // 4. Pre-run concurrency / emergency-stop / lease-lock checks.
     const qStatus = options?.queueStatusProvider
@@ -1003,8 +1052,20 @@ export async function evaluateAutoSyncTickOnce(
       };
     }
   } finally {
+    if (activeClaimedSlotKey) {
+      state.activeRunningSlotKeys.delete(activeClaimedSlotKey);
+    }
     if (options?.lastSeenTickMs === undefined) {
-      state.lastSeenTickMs = nowMs;
+      const latestCfg = readAdminAutoSyncConfig({ dataDir: options?.dataDir });
+      const latestCfgUpdatedMs = latestCfg.updatedAt
+        ? Date.parse(latestCfg.updatedAt)
+        : Number.NaN;
+      const cfgAdvancedPastTick =
+        Number.isFinite(latestCfgUpdatedMs) && latestCfgUpdatedMs > nowMs;
+      if (state.configMutationSeq === tickStartConfigSeq && !cfgAdvancedPastTick) {
+        state.lastSeenTickMs =
+          state.lastSeenTickMs === null ? nowMs : Math.max(state.lastSeenTickMs, nowMs);
+      }
     }
   }
 }
@@ -1075,5 +1136,7 @@ export function resetAdminAutoSyncSchedulerForTest(): void {
   stopAdminAutoSyncScheduler();
   const state = getSchedulerState();
   state.lastSeenTickMs = null;
+  state.configMutationSeq = 0;
+  state.activeRunningSlotKeys.clear();
   state.intervalMs = ADMIN_AUTO_SYNC_TICK_INTERVAL_MS;
 }

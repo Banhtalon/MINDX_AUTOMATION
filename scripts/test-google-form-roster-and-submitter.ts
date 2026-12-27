@@ -42,6 +42,8 @@ function buildMultiPageFormHtml(opts: {
     | "scroll_stop"
     | "scroll_guard_lock"
     | "scroll_fail"
+    | "disabled_submit_stop"
+    | "route_abort_stop"
     | "slow_confirm"
     | "network_drop"
     | "duplicate_question"
@@ -68,6 +70,11 @@ function buildMultiPageFormHtml(opts: {
         <div role="radio" tabindex="0" aria-checked="false" aria-label="Học trực tiếp tại cơ sở" onclick="selectRadio(this)">Học trực tiếp tại cơ sở</div>
         <div role="radio" tabindex="0" aria-checked="false" aria-label="Học trực tuyến" onclick="selectRadio(this)">Học trực tuyến</div>
       `;
+
+  const submitButtonHtml =
+    mode === "disabled_submit_stop"
+      ? `<button type="button" id="submitBtn" disabled onclick="submitMockForm()">Gửi</button>`
+      : `<div role="button" id="submitBtn" tabindex="0" onclick="submitMockForm()">Gửi</div>`;
 
   return `<!doctype html>
 <html lang="vi">
@@ -117,7 +124,7 @@ function buildMultiPageFormHtml(opts: {
         <div role="heading" class="M7eMe">Hình thức học hôm nay *</div>
         ${radioOptionHtml}
       </div>
-      <div role="button" id="submitBtn" tabindex="0" onclick="submitMockForm()">Gửi</div>
+      ${submitButtonHtml}
     </div>
   </div>
 
@@ -170,6 +177,16 @@ function buildMultiPageFormHtml(opts: {
             if (btn.parentNode) btn.parentNode.removeChild(btn);
           }, 300);
         }
+      } else if (formMode === "disabled_submit_stop") {
+        const btn = document.getElementById("submitBtn");
+        setTimeout(() => {
+          fetch("/forms/d/e/${formId}/scroll-trigger", { method: "POST" }).catch(() => {});
+        }, 180);
+        if (btn) {
+          setTimeout(() => {
+            btn.disabled = false;
+          }, 600);
+        }
       }
     }
 
@@ -179,6 +196,11 @@ function buildMultiPageFormHtml(opts: {
     }
 
     async function submitMockForm() {
+      if (formMode === "route_abort_stop") {
+        try {
+          await fetch("/forms/d/e/${formId}/scroll-trigger", { method: "POST" });
+        } catch {}
+      }
       const payload = {
         studentName: document.getElementById("studentNameInput").value,
         classCode: document.getElementById("classCodeInput").value,
@@ -388,6 +410,8 @@ function startMockGoogleFormServer(): Promise<{
         form_scroll_stop: "scroll_stop",
         form_scroll_guard_lock: "scroll_guard_lock",
         form_scroll_fail: "scroll_fail",
+        form_disabled_submit_stop: "disabled_submit_stop",
+        form_route_abort_stop: "route_abort_stop",
         form_slow_confirm: "slow_confirm",
         form_network_drop: "network_drop",
         form_duplicate_question: "duplicate_question",
@@ -2334,6 +2358,128 @@ async function run() {
       "T17 (BUG #3): Scroll precedes SUBMITTING/watermark bump; stop & guard re-checked post-scroll; scroll failure keeps guard ALLOWED"
     );
 
+    // 17c (#2a): Emergency stop while Submit button waits on actionability (disabled -> re-enabled after 600ms)
+    //            MUST abort quickly BEFORE click, 0 POSTs, CANCELLED_NOT_STARTED, guard stays ALLOWED!
+    await setMockForm("form_disabled_submit_stop");
+    const stuDisabledStop = {
+      lmsStudentId: "stu_v69_disabled_stop",
+      studentName: "Nguyễn Hải Nam",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const simDisabledStop = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuDisabledStop],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simDisabledStop.ok, true);
+    assert.ok(simDisabledStop.approvedSnapshotHash);
+
+    mockServer.setScrollTriggerHandler("form_disabled_submit_stop", () => {
+      taskQueue.stopQueue();
+    });
+    const postsBeforeDisabledStop = mockServer.submissions.filter(
+      (s) => s.formId === "form_disabled_submit_stop"
+    ).length;
+    const disabledStopRes = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuDisabledStop],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-v69-disabled-stop",
+      expectedApprovedSnapshotHash: simDisabledStop.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: true,
+    });
+    mockServer.setScrollTriggerHandler("form_disabled_submit_stop", null);
+    taskQueue.resumeQueue();
+    assert.equal(disabledStopRes.ok, true);
+    assert.equal(
+      mockServer.submissions.filter((s) => s.formId === "form_disabled_submit_stop").length -
+        postsBeforeDisabledStop,
+      0,
+      "ITEM #2a: Emergency stop during disabled Submit button wait MUST result in 0 POST submits!"
+    );
+    assert.equal(
+      disabledStopRes.submissions[0].status,
+      "CANCELLED_NOT_STARTED",
+      "ITEM #2a: Row stopped during disabled Submit button wait MUST be CANCELLED_NOT_STARTED!"
+    );
+    assert.equal(
+      checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status,
+      "ALLOWED",
+      "ITEM #2a: Guard MUST stay ALLOWED!"
+    );
+
+    // 17d (#2b+#2c): Emergency stop fires AFTER click, right before POST formResponse leaves browser ->
+    //                page.route aborts request -> 0 POSTs, CANCELLED_NOT_STARTED, watermark resynced -> ALLOWED!
+    await setMockForm("form_route_abort_stop");
+    const stuRouteAbort = {
+      lmsStudentId: "stu_v69_route_abort",
+      studentName: "Trần Thanh Tú",
+      actualClassId: "cls_main_16",
+      actualClassCode: "VT-C4K-JSB16",
+      obligationClassId: "cls_main_16",
+      activeInClass: true,
+    };
+    const simRouteAbort = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuRouteAbort],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simRouteAbort.ok, true);
+    assert.ok(simRouteAbort.approvedSnapshotHash);
+
+    mockServer.setScrollTriggerHandler("form_route_abort_stop", () => {
+      taskQueue.stopQueue();
+    });
+    const postsBeforeRouteAbort = mockServer.submissions.filter(
+      (s) => s.formId === "form_route_abort_stop"
+    ).length;
+    const routeAbortRes = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuRouteAbort],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-v69-route-abort",
+      expectedApprovedSnapshotHash: simRouteAbort.approvedSnapshotHash!,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      confirmationTimeoutMs: 2000,
+      waitForCompletion: true,
+    });
+    mockServer.setScrollTriggerHandler("form_route_abort_stop", null);
+    taskQueue.resumeQueue();
+    assert.equal(routeAbortRes.ok, true);
+    assert.equal(
+      mockServer.submissions.filter((s) => s.formId === "form_route_abort_stop").length -
+        postsBeforeRouteAbort,
+      0,
+      "ITEM #2b: page.route MUST abort POST formResponse before leaving browser on stop!"
+    );
+    assert.equal(
+      routeAbortRes.submissions[0].status,
+      "CANCELLED_NOT_STARTED",
+      "ITEM #2c: Pre-dispatch aborted row MUST be finalized CANCELLED_NOT_STARTED!"
+    );
+    assert.equal(
+      checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status,
+      "ALLOWED",
+      "ITEM #2c: Form watermark MUST be resynced back to live DB (0 WATERMARK_LAG)!"
+    );
+    check(
+      "T17c/d (ITEM #2): Stop during disabled Submit wait & pre-dispatch page.route abort -> 0 POSTs, CANCELLED_NOT_STARTED & guard ALLOWED"
+    );
+
     // =========================================================================
     // T18 (BUG #4): Orphaned SUBMITTING recovery (history/simulate + direct reconcile) & active in-flight 409 guard
     // =========================================================================
@@ -2747,6 +2893,490 @@ async function run() {
       "T19 (BUG #5): Repeated LMS listClasses page fails-closed with PAGINATION_INCOMPLETE while normal multi-page unique pagination succeeds"
     );
 
+    // =========================================================================
+    // T20 (ITEM #4): Fail-closed when outbound_dispatch_guard.json write fails BEFORE Submit!
+    // =========================================================================
+    await setMockForm("form_multi_ok");
+    const stuGuardFail1 = {
+      ...studentA,
+      lmsStudentId: "stu_v69_guard_fail_1",
+      studentName: "Bùi Gia Hưng",
+    };
+    const stuGuardFail2 = {
+      ...studentA,
+      lmsStudentId: "stu_v69_guard_fail_2",
+      studentName: "Bùi Gia Nhi",
+    };
+    const simGuardFail = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuGuardFail1, stuGuardFail2],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simGuardFail.ok, true);
+    assert.ok(simGuardFail.approvedSnapshotHash);
+
+    const guardFilePath = path.join(tempRoot, "config", "outbound_dispatch_guard.json");
+    const guardContentBefore = fs.readFileSync(guardFilePath, "utf8");
+    const postsBeforeGuardFail = mockServer.submissions.length;
+
+    // Make guard file read-only so atomic replace/rename fails on disk (real OS write failure!)
+    fs.chmodSync(guardFilePath, 0o444);
+    let guardFailRes: Awaited<ReturnType<typeof submitGoogleFormBatch>>;
+    try {
+      guardFailRes = await submitGoogleFormBatch({
+        executionMode: "production",
+        periodKey: "2026-W52",
+        students: [stuGuardFail1, stuGuardFail2],
+        confirmApproval: true,
+        requestIdempotencyKey: "req-v69-guard-write-fail",
+        expectedApprovedSnapshotHash: simGuardFail.approvedSnapshotHash!,
+        allowLocalTestOrigin: true,
+        headless: true,
+        dataDirOverride: tempRoot,
+        waitForCompletion: true,
+      });
+    } finally {
+      fs.chmodSync(guardFilePath, 0o666);
+    }
+
+    assert.equal(guardFailRes.ok, true);
+    assert.equal(
+      mockServer.submissions.length,
+      postsBeforeGuardFail,
+      "ITEM #4: Guard write failure before click MUST result in 0 POST submits!"
+    );
+    assert.equal(
+      guardFailRes.submissions[0].status,
+      "FAILED",
+      "ITEM #4: Row 1 MUST fail-closed as FAILED when guard write fails!"
+    );
+    assert.match(guardFailRes.submissions[0].message, /\[OUTBOUND_GUARD_WRITE_FAILED\]/);
+    assert.equal(
+      guardFailRes.submissions[1].status,
+      "CANCELLED_NOT_STARTED",
+      "ITEM #4: Remaining rows MUST be CANCELLED_NOT_STARTED!"
+    );
+    assert.equal(
+      fs.readFileSync(guardFilePath, "utf8"),
+      guardContentBefore,
+      "ITEM #4: Guard file must remain unchanged on failed write!"
+    );
+    assert.equal(
+      checkOutboundDispatchGuard(undefined, { dataDir: tempRoot }).status,
+      "ALLOWED",
+      "ITEM #4: Guard remains ALLOWED once writable again (0 drift)!"
+    );
+    check(
+      "T20 (ITEM #4): Fail-closed on outbound_dispatch_guard.json write failure before Submit -> 0 POSTs, FAILED [OUTBOUND_GUARD_WRITE_FAILED], remaining cancelled"
+    );
+
+    // =========================================================================
+    // T21 (ITEM #7): Cross-process DB lease protects active batch from recovery & reconcile 409;
+    //                recovers cleanly once lease expires or ownerPid is dead!
+    // =========================================================================
+    const stuLeaseLive1 = {
+      ...studentA,
+      lmsStudentId: "stu_v69_lease_1",
+      studentName: "Đoàn Quốc Anh",
+    };
+    const stuLeaseLive2 = {
+      ...studentA,
+      lmsStudentId: "stu_v69_lease_2",
+      studentName: "Đoàn Phương Vy",
+    };
+    const liveLeasedBatch = makeCrashedSubmittingBatch([stuLeaseLive1, stuLeaseLive2], "lease-live");
+    const futureLeaseIso = new Date(Date.now() + 60_000).toISOString();
+    const nowLeaseIso = new Date().toISOString();
+    getDb()
+      .prepare(
+        `UPDATE google_form_batches
+         SET ownerId = ?, ownerPid = ?, leaseExpiresAt = ?, heartbeatAt = ?
+         WHERE batchId = ?`
+      )
+      .run("other-proc-owner", process.pid, futureLeaseIso, nowLeaseIso, liveLeasedBatch.batch.batchId);
+
+    // Live cross-process lease -> GET /history MUST NOT recover it, and POST /reconcile MUST return 409!
+    const histWithLiveLease = await (
+      await historyRoute.GET(makeLocalRequest("/api/google-form/history"))
+    ).json();
+    assert.equal(histWithLiveLease.success, true);
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(liveLeasedBatch.submissions[0].submissionUuid)?.status,
+      "SUBMITTING",
+      "ITEM #7: Active cross-process lease MUST protect SUBMITTING row from recovery!"
+    );
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(liveLeasedBatch.submissions[1].submissionUuid)?.status,
+      "PENDING",
+      "ITEM #7: Active cross-process lease MUST protect sibling PENDING row!"
+    );
+    assert.equal(
+      googleFormRepo.getBatch(liveLeasedBatch.batch.batchId)?.status,
+      "RUNNING",
+      "ITEM #7: Active cross-process lease MUST keep batch RUNNING!"
+    );
+    const recLiveLease = await reconcileRoute.POST(
+      makeLocalRequest("/api/google-form/reconcile", {
+        method: "POST",
+        body: JSON.stringify({
+          submissionUuid: liveLeasedBatch.submissions[0].submissionUuid,
+          resolvedStatus: "CANCELLED_NOT_STARTED",
+          note: "Không được đối chiếu lô của tiến trình khác đang giữ lease!",
+        }),
+      })
+    );
+    assert.equal(
+      recLiveLease.status,
+      409,
+      "ITEM #7: POST /reconcile MUST return 409 while another alive process holds non-expired lease!"
+    );
+
+    // Expire the lease -> GET /history MUST recover cleanly!
+    const pastLeaseIso = new Date(Date.now() - 5_000).toISOString();
+    getDb()
+      .prepare(`UPDATE google_form_batches SET leaseExpiresAt = ? WHERE batchId = ?`)
+      .run(pastLeaseIso, liveLeasedBatch.batch.batchId);
+
+    await historyRoute.GET(makeLocalRequest("/api/google-form/history"));
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(liveLeasedBatch.submissions[0].submissionUuid)?.status,
+      "UNKNOWN",
+      "ITEM #7: Expired lease MUST allow SUBMITTING -> UNKNOWN recovery!"
+    );
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(liveLeasedBatch.submissions[1].submissionUuid)?.status,
+      "CANCELLED_NOT_STARTED",
+      "ITEM #7: Expired lease MUST cancel leftover PENDING sibling!"
+    );
+    const recoveredExpiredBatch = googleFormRepo.getBatch(liveLeasedBatch.batch.batchId) as any;
+    assert.equal(recoveredExpiredBatch?.status, "PARTIAL");
+    assert.equal(recoveredExpiredBatch?.ownerId ?? null, null);
+    assert.equal(recoveredExpiredBatch?.leaseExpiresAt ?? null, null);
+
+    // Dead PID with future lease -> GET /history MUST immediately recover!
+    const stuLeaseDead1 = {
+      ...studentA,
+      lmsStudentId: "stu_v69_lease_dead_1",
+      studentName: "Lương Gia Bảo",
+    };
+    const stuLeaseDead2 = {
+      ...studentA,
+      lmsStudentId: "stu_v69_lease_dead_2",
+      studentName: "Lương Minh Anh",
+    };
+    const deadPidBatch = makeCrashedSubmittingBatch([stuLeaseDead1, stuLeaseDead2], "lease-dead");
+    getDb()
+      .prepare(
+        `UPDATE google_form_batches
+         SET ownerId = ?, ownerPid = ?, leaseExpiresAt = ?, heartbeatAt = ?
+         WHERE batchId = ?`
+      )
+      .run("dead-proc-owner", 999999, futureLeaseIso, nowLeaseIso, deadPidBatch.batch.batchId);
+
+    await historyRoute.GET(makeLocalRequest("/api/google-form/history"));
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(deadPidBatch.submissions[0].submissionUuid)?.status,
+      "UNKNOWN",
+      "ITEM #7: Dead ownerPid MUST allow immediate recovery even with future leaseExpiresAt!"
+    );
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(deadPidBatch.submissions[1].submissionUuid)?.status,
+      "CANCELLED_NOT_STARTED"
+    );
+    assert.equal(googleFormRepo.getBatch(deadPidBatch.batch.batchId)?.status, "PARTIAL");
+    check(
+      "T21 (ITEM #7): Cross-process DB lease protects active batch (409 on reconcile) & recovers on expiry or dead PID"
+    );
+
+    // =========================================================================
+    // T22 (ITEM #8): Crash recovery for RUNNING/APPROVED batches with PENDING rows & 0 SUBMITTING!
+    // =========================================================================
+    // 22a: Crash between students -> RUNNING batch with row 1 SUCCESS, row 2 PENDING, 0 SUBMITTING, no lease
+    const stuGap1 = { ...studentA, lmsStudentId: "stu_v69_gap_1", studentName: "Phan Đức Anh" };
+    const stuGap2 = { ...studentA, lmsStudentId: "stu_v69_gap_2", studentName: "Phan Khánh Ngọc" };
+    const gapBatch = googleFormRepo.createBatchWithRows({
+      batch: {
+        profileId: activeProf.id,
+        formId: "form_multi_ok",
+        formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+        configVersion: activeProf.configVersion,
+        periodKey: "2026-W52",
+        executionMode: "production",
+        approvedSnapshotHash: "crashed-between-students-hash",
+        approvedPayloadJson: "{}",
+        status: "RUNNING",
+      },
+      rows: [stuGap1, stuGap2].map((s) => ({
+        actualClassId: s.actualClassId,
+        actualClassCode: s.actualClassCode,
+        obligationClassId: s.obligationClassId,
+        lmsStudentId: s.lmsStudentId,
+        studentName: s.studentName,
+      })),
+    });
+    assert.equal(gapBatch.ok, true);
+    if (!gapBatch.ok) throw new Error("Failed to seed gap batch");
+    googleFormRepo.transitionSubmissionToSubmitting(gapBatch.submissions[0].submissionUuid);
+    googleFormRepo.finalizeSubmission({
+      submissionUuid: gapBatch.submissions[0].submissionUuid,
+      status: "SUCCESS",
+      httpStatus: 200,
+      confirmationMatched: true,
+      message: "Nộp thành công trước khi máy tắt.",
+    });
+    {
+      const wm = readDbOutboundWatermarksReadOnly({ dataDir: tempRoot });
+      recordOutboundDispatchWatermark(
+        {
+          formSubmissionMaxId: wm.formSubmissionMaxId,
+          formSubmissionCount: wm.formSubmissionCount,
+          formLastSubmittedAt: new Date().toISOString(),
+        },
+        { dataDir: tempRoot }
+      );
+    }
+
+    // 22b: Crash right after queue -> APPROVED batch with row 1 PENDING, 0 SUBMITTING, no lease + requestKey
+    const stuQueuedCrash = {
+      ...studentA,
+      lmsStudentId: "stu_v69_queued_crash",
+      studentName: "Cao Minh Trí",
+    };
+    const queuedCrashKeyRaw = "req-v69-queued-crash-key";
+    const queuedCrashKeyHash = hashRequestIdempotencyKey(queuedCrashKeyRaw);
+    const queuedCrashBatch = googleFormRepo.createBatchWithRows({
+      batch: {
+        profileId: activeProf.id,
+        formId: "form_multi_ok",
+        formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+        configVersion: activeProf.configVersion,
+        periodKey: "2026-W52",
+        executionMode: "production",
+        approvedSnapshotHash: "crashed-approved-queue-hash",
+        approvedPayloadJson: "{}",
+        status: "APPROVED",
+      },
+      rows: [
+        {
+          actualClassId: stuQueuedCrash.actualClassId,
+          actualClassCode: stuQueuedCrash.actualClassCode,
+          obligationClassId: stuQueuedCrash.obligationClassId,
+          lmsStudentId: stuQueuedCrash.lmsStudentId,
+          studentName: stuQueuedCrash.studentName,
+        },
+      ],
+      requestKey: {
+        requestKeySha256: queuedCrashKeyHash,
+        payloadHash: "payload-hash-queued-crash",
+      },
+    });
+    assert.equal(queuedCrashBatch.ok, true);
+    if (!queuedCrashBatch.ok) throw new Error("Failed to seed queued crash batch");
+
+    // Trigger recovery via GET /api/google-form/history (notice: ZERO SUBMITTING rows exist!)
+    await historyRoute.GET(makeLocalRequest("/api/google-form/history"));
+
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(gapBatch.submissions[0].submissionUuid)?.status,
+      "SUCCESS",
+      "ITEM #8a: Already-SUCCESS row must stay SUCCESS!"
+    );
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(gapBatch.submissions[1].submissionUuid)?.status,
+      "CANCELLED_NOT_STARTED",
+      "ITEM #8a: Leftover PENDING row of crashed RUNNING batch MUST become CANCELLED_NOT_STARTED!"
+    );
+    const gapBatchAfter = googleFormRepo.getBatch(gapBatch.batch.batchId);
+    assert.equal(gapBatchAfter?.status, "PARTIAL");
+    assert.ok(gapBatchAfter?.finishedAt);
+
+    assert.equal(
+      googleFormRepo.getSubmissionByUuid(queuedCrashBatch.submissions[0].submissionUuid)?.status,
+      "CANCELLED_NOT_STARTED",
+      "ITEM #8b: Unstarted APPROVED/PENDING row after crash MUST become CANCELLED_NOT_STARTED!"
+    );
+    const queuedCrashBatchAfter = googleFormRepo.getBatch(queuedCrashBatch.batch.batchId);
+    assert.equal(queuedCrashBatchAfter?.status, "CANCELLED");
+    assert.ok(queuedCrashBatchAfter?.finishedAt);
+    assert.equal(
+      googleFormRepo.findRequestKey(queuedCrashKeyHash),
+      undefined,
+      "ITEM #8b: Request key of CANCELLED 0-started crashed batch MUST be released!"
+    );
+    check(
+      "T22 (ITEM #8): Crash recovery handles RUNNING/APPROVED batches with PENDING rows even when 0 SUBMITTING rows exist & releases unstarted requestKey"
+    );
+
+    // =========================================================================
+    // T23 (ITEM #9): Recompute google_form_batches.status atomically inside reconcileUnknownSubmission!
+    // =========================================================================
+    const seedUnknownBatch = (
+      students: Array<{ stu: typeof studentA; initialStatus: "SUCCESS" | "UNKNOWN" }>,
+      suffix: string
+    ) => {
+      const created = googleFormRepo.createBatchWithRows({
+        batch: {
+          profileId: activeProf.id,
+          formId: "form_multi_ok",
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+          configVersion: activeProf.configVersion,
+          periodKey: "2026-W52",
+          executionMode: "production",
+          approvedSnapshotHash: `reconcile-status-hash-${suffix}`,
+          approvedPayloadJson: "{}",
+          status: "PARTIAL",
+        },
+        rows: students.map(({ stu }) => ({
+          actualClassId: stu.actualClassId,
+          actualClassCode: stu.actualClassCode,
+          obligationClassId: stu.obligationClassId,
+          lmsStudentId: stu.lmsStudentId,
+          studentName: stu.studentName,
+        })),
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) throw new Error(`Failed to seed batch ${suffix}`);
+      for (let idx = 0; idx < students.length; idx++) {
+        const subUuid = created.submissions[idx].submissionUuid;
+        googleFormRepo.transitionSubmissionToSubmitting(subUuid);
+        googleFormRepo.finalizeSubmission({
+          submissionUuid: subUuid,
+          status: students[idx].initialStatus,
+          httpStatus: students[idx].initialStatus === "SUCCESS" ? 200 : null,
+          confirmationMatched: students[idx].initialStatus === "SUCCESS",
+          message: `Seeded ${students[idx].initialStatus}`,
+        });
+      }
+      googleFormRepo.updateBatchStatus({
+        batchId: created.batch.batchId,
+        status: "PARTIAL",
+        completedRows: students.length,
+        finishedAt: new Date().toISOString(),
+      });
+      const wm = readDbOutboundWatermarksReadOnly({ dataDir: tempRoot });
+      recordOutboundDispatchWatermark(
+        {
+          formSubmissionMaxId: wm.formSubmissionMaxId,
+          formSubmissionCount: wm.formSubmissionCount,
+          formLastSubmittedAt: new Date().toISOString(),
+        },
+        { dataDir: tempRoot }
+      );
+      return created;
+    };
+
+    // 23a: 1/1 UNKNOWN -> SUCCESS => batch flips PARTIAL -> COMPLETED
+    const b9a = seedUnknownBatch(
+      [{ stu: { ...studentA, lmsStudentId: "stu_v69_9a", studentName: "Võ Nhật Minh" }, initialStatus: "UNKNOWN" }],
+      "9a"
+    );
+    assert.equal(
+      (
+        await reconcileRoute.POST(
+          makeLocalRequest("/api/google-form/reconcile", {
+            method: "POST",
+            body: JSON.stringify({
+              submissionUuid: b9a.submissions[0].submissionUuid,
+              resolvedStatus: "SUCCESS",
+              note: "Đã xác nhận 1/1 thành công.",
+            }),
+          })
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      googleFormRepo.getBatch(b9a.batch.batchId)?.status,
+      "COMPLETED",
+      "ITEM #9a: 1/1 UNKNOWN -> SUCCESS MUST flip batch PARTIAL -> COMPLETED!"
+    );
+
+    // 23b: 1/1 UNKNOWN -> FAILED => batch flips PARTIAL -> FAILED
+    const b9b = seedUnknownBatch(
+      [{ stu: { ...studentA, lmsStudentId: "stu_v69_9b", studentName: "Võ Thảo Nguyên" }, initialStatus: "UNKNOWN" }],
+      "9b"
+    );
+    assert.equal(
+      (
+        await reconcileRoute.POST(
+          makeLocalRequest("/api/google-form/reconcile", {
+            method: "POST",
+            body: JSON.stringify({
+              submissionUuid: b9b.submissions[0].submissionUuid,
+              resolvedStatus: "FAILED",
+              note: "Xác nhận thất bại.",
+            }),
+          })
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      googleFormRepo.getBatch(b9b.batch.batchId)?.status,
+      "FAILED",
+      "ITEM #9b: 1/1 UNKNOWN -> FAILED MUST flip batch PARTIAL -> FAILED!"
+    );
+
+    // 23c: 1/1 UNKNOWN -> CANCELLED_NOT_STARTED => batch flips PARTIAL -> CANCELLED
+    const b9c = seedUnknownBatch(
+      [{ stu: { ...studentA, lmsStudentId: "stu_v69_9c", studentName: "Võ Quang Vinh" }, initialStatus: "UNKNOWN" }],
+      "9c"
+    );
+    assert.equal(
+      (
+        await reconcileRoute.POST(
+          makeLocalRequest("/api/google-form/reconcile", {
+            method: "POST",
+            body: JSON.stringify({
+              submissionUuid: b9c.submissions[0].submissionUuid,
+              resolvedStatus: "CANCELLED_NOT_STARTED",
+              note: "Xác nhận chưa nộp.",
+            }),
+          })
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      googleFormRepo.getBatch(b9c.batch.batchId)?.status,
+      "CANCELLED",
+      "ITEM #9c: 1/1 UNKNOWN -> CANCELLED_NOT_STARTED MUST flip batch PARTIAL -> CANCELLED!"
+    );
+
+    // 23d: Multi-row [SUCCESS, UNKNOWN] -> reconcile row 2 UNKNOWN -> SUCCESS => batch flips PARTIAL -> COMPLETED
+    const b9d = seedUnknownBatch(
+      [
+        { stu: { ...studentA, lmsStudentId: "stu_v69_9d1", studentName: "Ngô Bảo Long" }, initialStatus: "SUCCESS" },
+        { stu: { ...studentA, lmsStudentId: "stu_v69_9d2", studentName: "Ngô Khánh Chi" }, initialStatus: "UNKNOWN" },
+      ],
+      "9d"
+    );
+    assert.equal(
+      (
+        await reconcileRoute.POST(
+          makeLocalRequest("/api/google-form/reconcile", {
+            method: "POST",
+            body: JSON.stringify({
+              submissionUuid: b9d.submissions[1].submissionUuid,
+              resolvedStatus: "SUCCESS",
+              note: "Đã xác nhận học viên thứ 2 thành công.",
+            }),
+          })
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      googleFormRepo.getBatch(b9d.batch.batchId)?.status,
+      "COMPLETED",
+      "ITEM #9d: [SUCCESS, UNKNOWN -> SUCCESS] MUST flip batch PARTIAL -> COMPLETED!"
+    );
+    check(
+      "T23 (ITEM #9): reconcileUnknownSubmission atomically recomputes parent google_form_batches.status (COMPLETED/FAILED/CANCELLED)"
+    );
+
     // Final invariant: playwright-auth was NEVER created or touched!
     assert.equal(
       fs.existsSync(tempPwAuthDir),
@@ -2755,7 +3385,7 @@ async function run() {
     );
 
     console.log(
-      `\n🎉 ALL ${passed}/19 GOOGLE FORM BACKEND + REAL PLAYWRIGHT CHROMIUM TESTS PASSED (isolated in ${tempRoot})!`
+      `\n🎉 ALL ${passed}/24 GOOGLE FORM BACKEND + REAL PLAYWRIGHT CHROMIUM TESTS PASSED (isolated in ${tempRoot})!`
     );
   } finally {
     await new Promise<void>((resolve) => mockServer.server.close(() => resolve()));

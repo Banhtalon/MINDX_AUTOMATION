@@ -103,12 +103,15 @@ export async function POST(req: Request) {
     let recoveredFromSubmitting = false;
 
     if (existing.status === "SUBMITTING") {
-      if (isGoogleFormSubmissionActiveInProcess(submissionUuid)) {
+      if (
+        isGoogleFormSubmissionActiveInProcess(submissionUuid) ||
+        googleFormRepo.isBatchLeaseActive(existing.batchId)
+      ) {
         return NextResponse.json(
           {
             success: false,
             error:
-              "Bản ghi đang được tiến trình hiện tại gửi trực tiếp (SUBMITTING). Không thể đối chiếu hoặc khôi phục khi đang chạy.",
+              "Bản ghi đang được tiến trình đang hoạt động gửi trực tiếp (SUBMITTING). Không thể đối chiếu hoặc khôi phục khi đang chạy.",
           },
           { status: 409, headers: NO_STORE_HEADERS }
         );

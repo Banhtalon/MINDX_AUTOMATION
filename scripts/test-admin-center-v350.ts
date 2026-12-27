@@ -2849,6 +2849,27 @@ async function main() {
             const cid = String(vars?.payload?.classId || vars.classId || "");
             return mkResp({ data: { findStudentSubmissionByClass: subMap[cid] || null } }, 200);
           }
+          if (/LmsTeachersDirectory|teachers\s*\(/.test(q)) {
+            return mkResp(
+              {
+                data: {
+                  teachers: {
+                    data: [
+                      {
+                        id: "t_ac12_1",
+                        fullName: "GV AC12",
+                        username: "gvac12",
+                        email: "gvac12@mindx.edu.vn",
+                        isActive: true,
+                      },
+                    ],
+                    pagination: { total: 1 },
+                  },
+                },
+              },
+              200
+            );
+          }
           if (/findAllStudentWorks/.test(q)) {
             return mkResp({ data: { findAllStudentWorks: { data: [] } } }, 200);
           }
@@ -3268,6 +3289,27 @@ async function main() {
                   : vtIsoFinGql.submissionGqlData;
                 return mkResp({ data: { findStudentSubmissionByClass: sub } }, 200);
               }
+              if (/LmsTeachersDirectory|teachers\s*\(/.test(q)) {
+                return mkResp(
+                  {
+                    data: {
+                      teachers: {
+                        data: [
+                          {
+                            id: "t_ac13_1",
+                            fullName: "GV ISO",
+                            username: "gviso",
+                            email: "gviso@mindx.edu.vn",
+                            isActive: true,
+                          },
+                        ],
+                        pagination: { total: 1 },
+                      },
+                    },
+                  },
+                  200
+                );
+              }
               if (/findAllStudentWorks/.test(q)) {
                 return mkResp({ data: { findAllStudentWorks: { data: [] } } }, 200);
               }
@@ -3443,6 +3485,186 @@ async function main() {
       });
       assert.equal(f05Single.lmsClassId, "lms_gi36_known", "[AC-13 F05] Must recover with knownLmsClassId when drawer times out");
       assert.equal(f05Single.classByIdData?.name, "VT-C4K-GI36");
+
+      // (Item #5 v3.9.69) Browser-fallback scan (`MINDX_LMS_API_READ=false`) MUST verify teacher directory:
+      // when directory fetch is missing/incomplete, ALL scan MUST return PARTIAL, create 0 new snapshots,
+      // and prune 0 existing classes (both when cached directory is empty AND when stale cached rows exist!)
+      const prevApiReadFlag = process.env.MINDX_LMS_API_READ;
+      try {
+        process.env.MINDX_LMS_API_READ = "false";
+        const b5KeepRec = computeAdminClassAudits({
+          centerCode: "205ALHP",
+          rawClassMeta: { classCode: "VT-KEEP-B5", lmsClassId: "lms_keep_b5", status: "Running", mainTeacher: "GV B5" },
+          classByIdData: makeCodingClassByIdGql({
+            lmsClassId: "lms_keep_b5",
+            classCode: "VT-KEEP-B5",
+            courseName: "JS Basic",
+            startDate: "2026-09-01",
+            endDate: "2027-02-01",
+            mainTeacher: "GV B5",
+            students: [{ id: "b5s1", fullName: "Nguyễn Văn B5" }],
+            currentSessionNumber: 4,
+          }).classByIdData,
+          submissionGqlData: null,
+          studentWorks: [],
+        });
+        adminCenterRepo.upsertClass(b5KeepRec);
+
+        const baselineSnapB5 = adminCenterRepo.getLatestScanSnapshot("205ALHP");
+        assert.ok(baselineSnapB5, "[Item #5] Precondition: baseline snapshot exists from F02");
+        const baselineSnapCountB5 = adminCenterRepo.listScanSnapshots("205ALHP").length;
+
+        const makeNoDirBrowserPage = () => ({
+          on: () => {},
+          off: () => {},
+          goto: async () => {},
+          reload: async () => {},
+          waitForTimeout: async () => {},
+          locator: () => ({ first: () => ({ isVisible: async () => false, getAttribute: async () => "false", count: async () => 0 }) }),
+          evaluate: async (fn: any, args: any) => {
+            if (typeof fn === "string") return;
+            const mockFetch = async (_url: string, opts: any) => {
+              const parsed = JSON.parse(opts?.body || "{}");
+              const q = String(parsed?.query || "");
+              const vars = parsed?.variables || {};
+              const mkResp = (bodyObj: any, statusCode: number) => ({
+                ok: statusCode >= 200 && statusCode < 300,
+                status: statusCode,
+                json: async () => bodyObj,
+              });
+              if (/LmsTeachersDirectory|teachers\s*\(/.test(q)) {
+                return mkResp({ errors: [{ message: "Teachers directory endpoint 503 unavailable" }] }, 503);
+              }
+              if (/AdminCampusClassesByCentre/.test(q)) {
+                if (vars.status?.includes("RUNNING")) {
+                  return mkResp(
+                    {
+                      data: {
+                        classes: {
+                          data: [{ id: "lms_iso_fin", name: "VT-ISO-FIN", status: "RUNNING" }],
+                          pagination: { total: 1 },
+                        },
+                      },
+                    },
+                    200
+                  );
+                }
+                return mkResp({ data: { classes: { data: [], pagination: { total: 0 } } } }, 200);
+              }
+              if (/GetClassById/.test(q)) {
+                return mkResp(
+                  {
+                    data: {
+                      classesById: {
+                        ...vtIsoFinGql.classByIdData,
+                        id: "lms_iso_fin",
+                        name: "VT-ISO-FIN",
+                        status: "RUNNING",
+                      },
+                    },
+                  },
+                  200
+                );
+              }
+              if (/findStudentSubmissionByClass|studentSubmissions/.test(q)) {
+                return mkResp({ data: { findStudentSubmissionByClass: vtIsoFinGql.submissionGqlData } }, 200);
+              }
+              if (/findAllStudentWorks/.test(q)) {
+                return mkResp({ data: { findAllStudentWorks: { data: [] } } }, 200);
+              }
+              return mkResp({ data: { classes: { data: [], pagination: { total: 0 } } } }, 200);
+            };
+            return vm.runInNewContext(`(${fn.toString()})(args)`, {
+              args,
+              fetch: mockFetch,
+              __name: (v: any) => v,
+              Date,
+              Set,
+              Map,
+              JSON,
+              Array,
+              Object,
+              String,
+              Number,
+              Boolean,
+              Error,
+              Promise,
+            });
+          },
+        });
+
+        authService.withAdminLmsSession = async (fn: any) => fn(makeNoDirBrowserPage());
+
+        // Case A: Empty cached teacher directory + MINDX_LMS_API_READ=false + failing teachers query
+        getDb().prepare(`DELETE FROM admin_teacher_directory WHERE centerCode = ?`).run("205ALHP");
+        resetAdminScanProgressForTest();
+        const b5EmptyCacheRes = await scanAdminCenterClasses({
+          scope: "ALL",
+          includeMakeup: true,
+          teachingDeps: emptyTeachingDeps as any,
+        });
+        assert.equal(
+          b5EmptyCacheRes.status,
+          "PARTIAL",
+          `[Item #5 Case A] Browser-fallback with missing directory MUST return PARTIAL, got ${b5EmptyCacheRes.status}`
+        );
+        assert.equal(b5EmptyCacheRes.success, false);
+        assert.equal(
+          adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId,
+          baselineSnapB5.snapshotId,
+          "[Item #5 Case A] Must create 0 new snapshots"
+        );
+        assert.equal(adminCenterRepo.listScanSnapshots("205ALHP").length, baselineSnapCountB5);
+        assert.ok(adminCenterRepo.findClass("VT-KEEP-B5"), "[Item #5 Case A] Must prune 0 existing classes");
+
+        // Case B: Stale cached directory from yesterday + MINDX_LMS_API_READ=false + failing teachers query
+        adminCenterRepo.replaceTeacherDirectory(
+          "205ALHP",
+          "stale_dir_run_yesterday",
+          [
+            {
+              id: "t_stale_yday",
+              fullName: "GV Stale Yesterday",
+              username: "gvstale",
+              workEmail: "stale@mindx.edu.vn",
+              isActive: true,
+            },
+          ],
+          { directoryComplete: true, syncedAt: new Date(Date.now() - 86_400_000).toISOString() }
+        );
+        resetAdminScanProgressForTest();
+        const b5StaleCacheRes = await scanAdminCenterClasses({
+          scope: "ALL",
+          includeMakeup: true,
+          teachingDeps: emptyTeachingDeps as any,
+        });
+        assert.equal(
+          b5StaleCacheRes.status,
+          "PARTIAL",
+          `[Item #5 Case B] Browser-fallback with stale cache & failing directory MUST return PARTIAL, got ${b5StaleCacheRes.status}`
+        );
+        assert.equal(b5StaleCacheRes.success, false);
+        assert.equal(
+          adminCenterRepo.getLatestScanSnapshot("205ALHP")?.snapshotId,
+          baselineSnapB5.snapshotId,
+          "[Item #5 Case B] Must create 0 new snapshots when cached directory is stale"
+        );
+        assert.equal(adminCenterRepo.listScanSnapshots("205ALHP").length, baselineSnapCountB5);
+        assert.ok(adminCenterRepo.findClass("VT-KEEP-B5"), "[Item #5 Case B] Must prune 0 existing classes");
+        assert.equal(
+          adminCenterRepo.listTeacherDirectory("205ALHP").length,
+          1,
+          "[Item #5 Case B] Stale cached teacher directory must remain intact (not wiped)"
+        );
+        assert.equal(
+          b5StaleCacheRes.overview.directoryStatus?.directoryComplete,
+          false,
+          "[Item #5 Case B] directoryStatus.directoryComplete must be false"
+        );
+      } finally {
+        if (prevApiReadFlag === undefined) delete process.env.MINDX_LMS_API_READ;
+        else process.env.MINDX_LMS_API_READ = prevApiReadFlag;
+      }
     } finally {
       if (savedNoneFlagBeforeF08 === undefined) delete process.env.ADMIN_LMS_CENTRE_IDS;
       else process.env.ADMIN_LMS_CENTRE_IDS = savedNoneFlagBeforeF08;

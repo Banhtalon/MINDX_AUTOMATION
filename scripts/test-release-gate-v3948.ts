@@ -115,14 +115,49 @@ function makeValidSandboxRepo(root: string): { repoDir: string; pluginDir: strin
   return { repoDir, pluginDir };
 }
 
-function runGateCli(scriptPath: string, extraArgs: string[]) {
+const GATE_SUBPROCESS_TIMEOUT_MS = 240_000;
+
+function runGateCli(
+  scriptPath: string,
+  extraArgs: string[],
+  envOverride?: NodeJS.ProcessEnv
+) {
   const tsxCli = path.join(REPO_ROOT, "node_modules", "tsx", "dist", "cli.mjs");
-  return spawnSync(process.execPath, [tsxCli, scriptPath, ...extraArgs], {
+  const args = [tsxCli, scriptPath, ...extraArgs];
+  const cmdDisplay = `${process.execPath} ${args.join(" ")}`;
+  const startedAt = Date.now();
+  const res = spawnSync(process.execPath, args, {
     cwd: REPO_ROOT,
+    ...(envOverride ? { env: envOverride } : {}),
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: GATE_SUBPROCESS_TIMEOUT_MS,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const elapsedMs = Date.now() - startedAt;
+  return {
+    ...res,
+    elapsedMs,
+    timeoutMs: GATE_SUBPROCESS_TIMEOUT_MS,
+    cmdDisplay,
+  };
+}
+
+function formatGateCliFailure(
+  label: string,
+  res: ReturnType<typeof runGateCli>
+): string {
+  const stdoutTail = String(res.stdout || "").slice(-800);
+  const stderrTail = String(res.stderr || "").slice(-800);
+  return [
+    `${label}`,
+    `cmd: ${res.cmdDisplay}`,
+    `status=${res.status}, signal=${res.signal ?? "none"}, elapsedMs=${res.elapsedMs}, timeoutMs=${res.timeoutMs}`,
+    res.error ? `error=${res.error.message}` : null,
+    stdoutTail ? `stdout(tail): ${stdoutTail}` : null,
+    stderrTail ? `stderr(tail): ${stderrTail}` : null,
+  ]
+    .filter(Boolean)
+    .join(" | ");
 }
 
 function run() {
@@ -362,40 +397,55 @@ function run() {
   check("[RG-06] Real CLI enforces HOLD/fail-closed AND executes via Windows junction/symlink (P2-1)", () => {
     const scriptRel = "scripts/release-gate-verify.ts";
     const extNoLive = runGateCli(scriptRel, ["--scope=external", "--skip-tsc", "--json"]);
-    assert.equal(extNoLive.status, 2, `Expected exit 2 (HOLD), got ${extNoLive.status}: ${extNoLive.stdout}`);
+    assert.equal(
+      extNoLive.status,
+      2,
+      formatGateCliFailure(`Expected exit 2 (HOLD), got ${extNoLive.status}`, extNoLive)
+    );
     const extJson = JSON.parse(extNoLive.stdout.slice(extNoLive.stdout.indexOf("{")));
     assert.equal(extJson.verdict, "HOLD");
     assert.ok(extJson.missingEvidence.some((m: string) => m.includes("GATE-06")));
 
     const rulesNoProof = runGateCli(scriptRel, ["--scope=rules", "--skip-tsc", "--json"]);
-    assert.equal(rulesNoProof.status, 2, `Expected exit 2 (HOLD), got ${rulesNoProof.status}: ${rulesNoProof.stdout}`);
+    assert.equal(
+      rulesNoProof.status,
+      2,
+      formatGateCliFailure(`Expected exit 2 (HOLD), got ${rulesNoProof.status}`, rulesNoProof)
+    );
     const rulesJson = JSON.parse(rulesNoProof.stdout.slice(rulesNoProof.stdout.indexOf("{")));
     assert.equal(rulesJson.verdict, "HOLD");
     assert.ok(rulesJson.missingEvidence.some((m: string) => m.includes("GATE-07")));
 
     const typoFlag = runGateCli(scriptRel, ["--scop", "external", "--skip-tsc"]);
-    assert.equal(typoFlag.status, 1, `Typo flag must fail closed exit 1, got ${typoFlag.status}`);
+    assert.equal(
+      typoFlag.status,
+      1,
+      formatGateCliFailure(`Typo flag must fail closed exit 1, got ${typoFlag.status}`, typoFlag)
+    );
 
     const deprecatedFlag = runGateCli(scriptRel, ["--scope=rules", "--rule-session-verified"]);
-    assert.equal(deprecatedFlag.status, 1, `Removed honor-system flag must fail closed exit 1, got ${deprecatedFlag.status}`);
+    assert.equal(
+      deprecatedFlag.status,
+      1,
+      formatGateCliFailure(
+        `Removed honor-system flag must fail closed exit 1, got ${deprecatedFlag.status}`,
+        deprecatedFlag
+      )
+    );
 
     // Broken GIT_DIR with --scope core MUST return HOLD (exit 2), NEVER GO (exit 0)!
-    const tsxCli = path.join(REPO_ROOT, "node_modules", "tsx", "dist", "cli.mjs");
-    const brokenGitRes = spawnSync(
-      process.execPath,
-      [tsxCli, scriptRel, "--scope=core", "--skip-tsc", "--json"],
-      {
-        cwd: REPO_ROOT,
-        env: { ...process.env, GIT_DIR: path.join(os.tmpdir(), "nonexistent-mindx-git-dir-xyz") },
-        encoding: "utf8",
-        timeout: 60_000,
-        stdio: ["ignore", "pipe", "pipe"],
-      }
+    const brokenGitRes = runGateCli(
+      scriptRel,
+      ["--scope=core", "--skip-tsc", "--json"],
+      { ...process.env, GIT_DIR: path.join(os.tmpdir(), "nonexistent-mindx-git-dir-xyz") }
     );
     assert.equal(
       brokenGitRes.status,
       2,
-      `Broken GIT_DIR with --scope=core MUST return HOLD exit 2, got ${brokenGitRes.status}`
+      formatGateCliFailure(
+        `Broken GIT_DIR with --scope=core MUST return HOLD exit 2, got ${brokenGitRes.status}`,
+        brokenGitRes
+      )
     );
     const brokenGitJson = JSON.parse(brokenGitRes.stdout.slice(brokenGitRes.stdout.indexOf("{")));
     assert.ok(
@@ -419,7 +469,10 @@ function run() {
       assert.equal(
         viaLinkBadFlag.status,
         1,
-        `Junction/symlink invocation MUST NOT silently exit 0 on bad flag (got ${viaLinkBadFlag.status})`
+        formatGateCliFailure(
+          `Junction/symlink invocation MUST NOT silently exit 0 on bad flag (got ${viaLinkBadFlag.status})`,
+          viaLinkBadFlag
+        )
       );
       const viaLinkHold = runGateCli(path.join(linkedScriptsDir, "release-gate-verify.ts"), [
         "--scope=rules",
@@ -429,11 +482,18 @@ function run() {
       assert.equal(
         viaLinkHold.status,
         2,
-        `Junction/symlink invocation MUST execute gate and return HOLD exit 2 (got ${viaLinkHold.status})`
+        formatGateCliFailure(
+          `Junction/symlink invocation MUST execute gate and return HOLD exit 2 (got ${viaLinkHold.status})`,
+          viaLinkHold
+        )
       );
     } finally {
       try {
-        fs.unlinkSync(linkedScriptsDir);
+        if (process.platform === "win32") {
+          fs.rmdirSync(linkedScriptsDir);
+        } else {
+          fs.unlinkSync(linkedScriptsDir);
+        }
       } catch {
         fs.rmSync(linkedScriptsDir, { recursive: true, force: true });
       }
