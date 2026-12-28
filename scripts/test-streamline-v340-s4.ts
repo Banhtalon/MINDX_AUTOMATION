@@ -133,10 +133,12 @@ async function main() {
     fetchImpl: (url: string, options?: any) => Promise<any>,
     initialProps: Record<string, any> = {}
   ) {
-    let src = fs.readFileSync(
-      path.join(process.cwd(), "src/components/teaching-report-card-view.tsx"),
-      "utf8"
-    );
+    let src = fs
+      .readFileSync(
+        path.join(process.cwd(), "src/components/teaching-report-card-view.tsx"),
+        "utf8"
+      )
+      .replace(/\r\n/g, "\n");
     const exposed = [
       "record",
       "snapshot",
@@ -151,11 +153,11 @@ async function main() {
       "toastMsg",
       "loadReportCard",
       "handleScrapeFromLms",
-      "handleApproveReportCard",
       "handleSyncToTeaching",
       "handleApproveAndSyncTeaching",
     ];
     const marker = '\n  return (\n    <div className="space-y-5">';
+    assert.ok(src.includes(marker), "TeachingReportCardView return marker must exist (CRLF/LF-safe)");
     src = src.replace(marker, `\nglobalThis.api = {${exposed.join(",")}};${marker}`);
     src = src
       .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
@@ -841,7 +843,6 @@ async function main() {
     );
     await hExternalScan.api.handleApproveAndSyncTeaching();
     await hExternalScan.api.handleSyncToTeaching();
-    await hExternalScan.api.handleApproveReportCard();
     await hExternalScan.flush();
     assert.equal(
       blockedWhileScanningCalls,
@@ -1978,8 +1979,129 @@ async function main() {
       "S4-R3-01: saveDraft no-op on VERIFIED record must not bump updatedAt"
     );
 
-    // 2) ClassSyncer.syncLmsSlotCompletionToSqlite re-sync on Session 14 VERIFIED (with awardRankGrade=1) must NOT bump updatedAt
-    const s14Slots = Array.from({ length: 14 }, (_, idx) =>
+    // 2) ClassSyncer.syncLmsSlotCompletionToSqlite Session 14 cautious contract (v3.9.41):
+    // 2a) Complete 3-part unchanged Session 14 (+ matching DEMO/RATE/award) stays VERIFIED & MUST NOT bump updatedAt
+    const { COMPETENCY_AREA_SPECS } = await import("../src/lib/checkpoint/competency-specs");
+    const s14RateAreas = COMPETENCY_AREA_SPECS.map((sp) => ({
+      type: "RATE",
+      commentAreaId: sp.commentAreaId,
+      grade: 4,
+    }));
+    const s14DemoArea = {
+      type: "DEMO",
+      commentAreaId: "demo-1",
+      grade: 4,
+    };
+    const s14AwardArea = {
+      type: "CONTENT",
+      commentAreaId: "665e8440181e0e47f6c654c1",
+      grade: 1,
+      content: "<p>Giải Nhất</p>",
+    };
+    const s14CompleteSlots = Array.from({ length: 14 }, (_, idx) =>
+      idx === 13
+        ? {
+            index: 13,
+            studentAttendance: [
+              {
+                student: { id: s14SyncStu, fullName: "Nguyễn Văn An" },
+                status: "ATTENDED",
+                comment: s14LearnedText,
+                commentByAreas: [
+                  s14DemoArea,
+                  ...s14RateAreas,
+                  {
+                    type: "CONTENT",
+                    commentAreaId: "area-learned",
+                    content: `<p>Điểm Demo: 4 điểm</p><p>Điểm Năng lực: 4 điểm</p><p>Con nắm vững kiến thức lắp ráp &amp; lập trình.</p>`,
+                  },
+                  {
+                    type: "CONTENT",
+                    commentAreaId: "area-suggestions",
+                    content: "<p>Tiếp tục giữ phong độ.</p>",
+                  },
+                  {
+                    type: "CONTENT",
+                    commentAreaId: "area-future",
+                    content: "<p>Sẵn sàng khóa tiếp theo.</p>",
+                  },
+                  s14AwardArea,
+                ],
+              },
+            ],
+          }
+        : { index: idx, studentAttendance: [] }
+    );
+    ClassSyncer.syncLmsSlotCompletionToSqlite({
+      db: getDb(),
+      classId: s14SyncClass,
+      students: [studentRepo.findOne(s14SyncStu, s14SyncClass)!],
+      slots: s14CompleteSlots,
+      preferLmsVerified: true,
+    });
+    const afterS14Resync = session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!;
+    assert.equal(
+      afterS14Resync.status,
+      "VERIFIED",
+      `Expected VERIFIED, got ${afterS14Resync.status} (errorMessage=${afterS14Resync.errorMessage})`
+    );
+    assert.equal(
+      afterS14Resync.updatedAt,
+      "2026-11-22 14:54:00",
+      "S4-R3-02a: Session 14 re-sync on complete 3-part unchanged VERIFIED record must not bump updatedAt"
+    );
+    const stS14Resync = computeReportCardStaleness(s14SyncClass, s14SyncSnap as any);
+    assert.equal(
+      stS14Resync.isStale,
+      false,
+      `S4-R3-02a staleness: ${JSON.stringify(stS14Resync)} | eval=${JSON.stringify({
+        demo: afterS14Resync.demoTotalScore,
+        comp: afterS14Resync.competencyTotalScore,
+        ver: afterS14Resync.verifiedAt,
+        upd: afterS14Resync.updatedAt,
+        st: afterS14Resync.status,
+      })} | snap=${JSON.stringify(s14SyncSnap.students[0].stageScores)}`
+    );
+
+    // 2b) Unreachable studentLetters source (ERROR/UNAVAILABLE) with matching DEMO/RATE/award must NOT bulk-demote VERIFIED or bump updatedAt
+    const s14UnreachableSlots = Array.from({ length: 14 }, (_, idx) =>
+      idx === 13
+        ? {
+            index: 13,
+            studentAttendance: [
+              {
+                student: { id: s14SyncStu, fullName: "Nguyễn Văn An" },
+                status: "ATTENDED",
+                comment: "",
+                commentByAreas: [s14DemoArea, ...s14RateAreas, s14AwardArea],
+              },
+            ],
+          }
+        : { index: idx, studentAttendance: [] }
+    );
+    ClassSyncer.syncLmsSlotCompletionToSqlite({
+      db: getDb(),
+      classId: s14SyncClass,
+      students: [studentRepo.findOne(s14SyncStu, s14SyncClass)!],
+      slots: s14UnreachableSlots,
+      preferLmsVerified: true,
+      studentLetters: [],
+      studentLettersStatus: "ERROR",
+    });
+    const afterUnreachable = session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!;
+    assert.equal(
+      afterUnreachable.status,
+      "VERIFIED",
+      "S4-R3-02b: Unreachable studentLettersStatus=ERROR must not demote VERIFIED"
+    );
+    assert.equal(
+      afterUnreachable.updatedAt,
+      "2026-11-22 14:54:00",
+      "S4-R3-02b: Unreachable studentLettersStatus=ERROR must not bump updatedAt"
+    );
+
+    // 2c) Missing-part partial letter (only 1 CONTENT area, missing suggestions/future) MUST cautiously demote VERIFIED -> DRAFT while preserving local 3-part text
+    const s14PartialSlots = Array.from({ length: 14 }, (_, idx) =>
       idx === 13
         ? {
             index: 13,
@@ -2003,28 +2125,33 @@ async function main() {
       db: getDb(),
       classId: s14SyncClass,
       students: [studentRepo.findOne(s14SyncStu, s14SyncClass)!],
-      slots: s14Slots,
+      slots: s14PartialSlots,
       preferLmsVerified: true,
     });
-    const afterS14Resync = session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!;
-    assert.equal(afterS14Resync.status, "VERIFIED");
+    const afterPartial = session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!;
     assert.equal(
-      afterS14Resync.updatedAt,
-      "2026-11-22 14:54:00",
-      "S4-R3-02: Session 14 re-sync on unchanged VERIFIED record (including awardRankGrade) must not bump updatedAt"
+      afterPartial.status,
+      "DRAFT",
+      "S4-R3-02c: Missing-part partial Session 14 letter must cautiously demote VERIFIED -> DRAFT"
     );
-    const stS14Resync = computeReportCardStaleness(s14SyncClass, s14SyncSnap as any);
-    assert.equal(
-      stS14Resync.isStale,
-      false,
-      `S4-R3-02 staleness: ${JSON.stringify(stS14Resync)} | eval=${JSON.stringify({
-        demo: afterS14Resync.demoTotalScore,
-        comp: afterS14Resync.competencyTotalScore,
-        ver: afterS14Resync.verifiedAt,
-        upd: afterS14Resync.updatedAt,
-        st: afterS14Resync.status,
-      })} | snap=${JSON.stringify(s14SyncSnap.students[0].stageScores)}`
-    );
+    assert.equal(afterPartial.learnedFromMindx, verifiedEval.learnedFromMindx);
+    assert.equal(afterPartial.suggestionsFromMindx, "Tiếp tục giữ phong độ.");
+    assert.equal(afterPartial.futureDirection, "Sẵn sàng khóa tiếp theo.");
+
+    // Re-sync complete 3-part letter & re-pin verifiedAt/updatedAt before self-heal check (3)
+    ClassSyncer.syncLmsSlotCompletionToSqlite({
+      db: getDb(),
+      classId: s14SyncClass,
+      students: [studentRepo.findOne(s14SyncStu, s14SyncClass)!],
+      slots: s14CompleteSlots,
+      preferLmsVerified: true,
+    });
+    assert.equal(session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!.status, "VERIFIED");
+    getDb()
+      .prepare(
+        "UPDATE spck_session14_evaluations SET verifiedAt = '2026-11-22 14:54:00', updatedAt = '2026-11-22 14:54:00' WHERE classId = ? AND studentId = ?"
+      )
+      .run(s14SyncClass, s14SyncStu);
 
     // 3) Self-heal when historical bug left updatedAt > verifiedAt while verifiedAt <= scrapedAt & scores match
     getDb()
@@ -2067,7 +2194,7 @@ async function main() {
       db: getDb(),
       classId: s14SyncClass,
       students: [studentRepo.findOne(s14SyncStu, s14SyncClass)!],
-      slots: s14Slots,
+      slots: s14CompleteSlots,
       preferLmsVerified: true,
     });
     const afterSelfHeal = session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!;
@@ -2088,7 +2215,7 @@ async function main() {
       db: getDb(),
       classId: s14SyncClass,
       students: [studentRepo.findOne(s14SyncStu, s14SyncClass)!],
-      slots: s14Slots,
+      slots: s14CompleteSlots,
       preferLmsVerified: true,
     });
     const afterF03SinglePass = session14EvalRepo.findOne(s14SyncClass, s14SyncStu)!;

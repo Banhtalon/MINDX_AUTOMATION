@@ -597,7 +597,6 @@ export class HomeworkAiGrader {
 
     // Obtain parsed content (either pre-supplied or parsed from localFilePath)
     let parsed: ParsedSubmissionContent | undefined = candidate.parsedContent;
-    let parsedFromDisk = false;
     const targetFilePath = candidate.localFilePath || existingDb?.localFilePath || "";
     const originalFileName =
       candidate.originalFileName ||
@@ -650,7 +649,6 @@ export class HomeworkAiGrader {
         };
       }
       parsed = parseSubmissionFile(targetFilePath);
-      parsedFromDisk = true;
     }
 
     // IRON RULE 5: File lỗi không đọc được -> gắn cờ PARSE_ERROR, CẤM tự chấm 0 điểm hoặc tự tích chọn "Yêu cầu học sinh làm lại bài tập" (REDO)

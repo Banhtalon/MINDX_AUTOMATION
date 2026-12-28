@@ -56,16 +56,6 @@ export const GOOGLE_FORM_BATCH_STATUSES = [
 
 export type GoogleFormBatchStatus = (typeof GOOGLE_FORM_BATCH_STATUSES)[number];
 
-/**
- * Statuses locked by SQLite partial unique index `uq_google_form_sub_active_lock`
- * across `(executionMode, formId, periodKey, obligationClassId, lmsStudentId)`.
- */
-export const LOCKED_GOOGLE_FORM_SUBMISSION_STATUSES: ReadonlySet<GoogleFormSubmissionStatus> =
-  new Set<GoogleFormSubmissionStatus>(["SUBMITTING", "SUCCESS", "UNKNOWN"]);
-
-export const IN_FLIGHT_GOOGLE_FORM_SUBMISSION_STATUSES: ReadonlySet<GoogleFormSubmissionStatus> =
-  new Set<GoogleFormSubmissionStatus>(["PENDING", "SUBMITTING"]);
-
 export function isGoogleFormExecutionMode(value: unknown): value is GoogleFormExecutionMode {
   return (
     typeof value === "string" &&

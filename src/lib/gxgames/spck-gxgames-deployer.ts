@@ -134,8 +134,6 @@ export interface SpckGxGamesDeployOptions {
   apiClient?: GxGamesApiClient;
 }
 
-export type DeployClassGxGamesOptions = SpckGxGamesDeployOptions;
-
 interface EmergencyStopAbortBridge {
   controller: AbortController;
   signal: AbortSignal;

@@ -22,6 +22,7 @@ async function main() {
     isValidLmsClassObjectId,
     normalizeLmsBaseOrigin,
   } = await import("../src/lib/lms/lms-class-url");
+  const { buildAutoZaloBroadcastText } = await import("../src/lib/zalo/zalo-summary");
 
   const {
     getLmsClassIdsMap,
@@ -448,10 +449,12 @@ async function main() {
     assert.equal(listJson.data.lmsClassIds["VT-C4K-PTI12"], ptiId);
 
     console.log("=== OL-05: SessionCommentsPage node:vm Compatibility + Flow + Toolbar Position ===");
-    const pageSrc = fs.readFileSync(
-      path.resolve(process.cwd(), "src/app/session-comments/page.tsx"),
-      "utf-8"
-    );
+    const pageSrc = fs
+      .readFileSync(
+        path.resolve(process.cwd(), "src/app/session-comments/page.tsx"),
+        "utf-8"
+      )
+      .replace(/\r\n/g, "\n");
     const toolbarIdx = pageSrc.indexOf("{/* 3. Action Toolbar */}");
     assert.ok(toolbarIdx > 0, "Missing Action Toolbar marker in TSX");
     const openBtnIdx = pageSrc.indexOf('data-testid="open-class-lms-btn"', toolbarIdx);
@@ -504,6 +507,7 @@ async function main() {
         setTimeout,
         clearTimeout,
         sharedBuildLmsClassCommentsUrl: buildLmsClassCommentsUrl,
+        sharedBuildAutoZaloBroadcastText: buildAutoZaloBroadcastText,
         detectTrackByClassCode: () => "coding",
         useState: (init: any) => {
           const i = hookIdx++;
@@ -590,7 +594,7 @@ async function main() {
           handleOpenClassOnLms
         };
       `;
-      const scriptSource = `${stripped}\n${footer}\n}\nSessionCommentsPage();`;
+      const scriptSource = `${stripped}\n${footer}\n}\nglobalThis.__renderScPage = SessionCommentsPage;\nSessionCommentsPage();`;
       const res = vm.runInNewContext(scriptSource, vmCtx, {
         filename: "session-comments-open-lms.vm.js",
       });
@@ -603,9 +607,7 @@ async function main() {
         rerender: () => {
           hookIdx = 0;
           refIdx = 0;
-          return vm.runInNewContext(scriptSource, vmCtx, {
-            filename: "session-comments-open-lms.vm.js",
-          });
+          return vmCtx.__renderScPage();
         },
       };
     }

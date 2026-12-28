@@ -11,6 +11,7 @@ import type {
   SpckSlotDisplayUI,
   StudentOption,
 } from "../../components/final-project/types";
+import { isLegoRoboticsClassCodePure } from "../checkpoint/competency-specs";
 
 export const SPCK_SYNC_VERSION_CONFLICT_MESSAGE =
   "Dữ liệu học viên này vừa được cập nhật từ Cổng thu bài / Google Drive (phiên bản mới hơn). Hãy chép nháp đang gõ hoặc tải bản mới từ máy chủ để tránh ghi đè.";
@@ -1051,14 +1052,7 @@ export function isLegoRoboticsClassUi(
   classId?: string | null,
   courseName?: string | null
 ): boolean {
-  const combined = `${String(classId || "")} ${String(courseName || "")}`.trim().toUpperCase();
-  if (!combined) return false;
-  return (
-    /(?:^|[-_\s])(?:KIND[-_\s]*ROB[A-Z0-9]*|ROB[46](?:[BAI][A-Z0-9]*|\+)?|LEGO[A-Z0-9]*|KIRO[A-Z0-9]*)(?=$|[-_\s])/i.test(
-      combined
-    ) ||
-    /(?:RBT|ROBOTICS)\s*[46]\+/i.test(combined)
-  );
+  return isLegoRoboticsClassCodePure(classId, courseName);
 }
 
 export function extractSession14TagLabelsFromConfig(rawCategories: unknown): string[] {

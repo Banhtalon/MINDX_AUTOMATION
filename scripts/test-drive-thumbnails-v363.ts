@@ -777,9 +777,13 @@ async function runTests(): Promise<void> {
         `Client file '${rel}' must not import server modules or reference secrets!`
       );
     }
-    const pageSrc = fs.readFileSync(path.join(ROOT, "src/app/final-project/page.tsx"), "utf8");
+    const pageSrc = fs
+      .readFileSync(path.join(ROOT, "src/app/final-project/page.tsx"), "utf8")
+      .replace(/\r\n/g, "\n");
     assert.ok(pageSrc.includes('\n  return (\n    <div className="space-y-6">'));
-    const navbarSrc = fs.readFileSync(path.join(ROOT, "src/components/top-navbar.tsx"), "utf8");
+    const navbarSrc = fs
+      .readFileSync(path.join(ROOT, "src/components/top-navbar.tsx"), "utf8")
+      .replace(/\r\n/g, "\n");
     assert.ok(
       navbarSrc.includes("MindX Bot v3.6.3") ||
         navbarSrc.includes("MindX Bot {APP_VERSION_LABEL}")

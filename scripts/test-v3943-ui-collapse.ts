@@ -14,8 +14,8 @@
  *   - Persists `"true"` / `"false"` to `localStorage["mindx_sc_session_panel_collapsed"]`, restores on fresh mount,
  *     and stays 100% safe when `localStorage` is unavailable or throws.
  *   - Clicking `toggle-session-panel-btn` again expands cleanly back to the 3-column grid.
- * - Suite 2 (Item 3 — Inline fallback Zalo template in `session-comments/page.tsx`):
- *   - With `sharedBuildAutoZaloBroadcastText` unavailable (pure inline fallback path), BOTH Coding and Robotics
+ * - Suite 2 (Item 3 — Shared Zalo template in `session-comments/page.tsx`):
+ *   - Via the single authoritative `sharedBuildAutoZaloBroadcastText`, BOTH Coding and Robotics
  *     omit the initial generic feedback lines (`- Lớp đã hoàn thành nội dung buổi học theo kế hoạch.` and
  *     `🌟 TÌNH HÌNH HỌC TẬP` / `roboticsGeneralFeedback`).
  * - Suite 3 (Item 4 — BTVN Preview Box per-task display polish in `session-comments/page.tsx`):
@@ -220,7 +220,6 @@ async function main() {
   function createRenderedPageHarness(opts: {
     fetchImpl: (url: string, init?: any) => Promise<any>;
     localStorage?: ReturnType<typeof createMockStorage> | { getItem: () => never; setItem: () => never } | null;
-    disableSharedZaloBuilder?: boolean;
   }) {
     const slots: any[] = [];
     const effects: any[] = [];
@@ -289,12 +288,7 @@ async function main() {
         ClassPicker: (props: any) => createVElement("div", { "data-testid": "class-picker-stub", ...props }),
       },
       "@/lib/lms/lms-class-url": lmsClassUrlMod,
-      "@/lib/zalo/zalo-summary": opts.disableSharedZaloBuilder
-        ? {
-            ...zaloMod,
-            buildAutoZaloBroadcastText: undefined,
-          }
-        : zaloMod,
+      "@/lib/zalo/zalo-summary": zaloMod,
       "@/lib/comments/comment-qc-guard": qcGuardMod,
       "@/lib/quick-tags": quickTagMod,
       "@/lib/checkpoint/checkpoint-competency": cpCompMod,
@@ -554,9 +548,9 @@ async function main() {
     console.log("  -> PASS SUITE 1.");
 
     // =========================================================================
-    // [SUITE 2] Item 3 — Inline fallback Zalo omits initial generic feedback line (Coding & Robotics)
+    // [SUITE 2] Item 3 — Shared Zalo template omits initial generic feedback line (Coding & Robotics)
     // =========================================================================
-    console.log("\n[SUITE 2] Kiểm tra inline fallback Zalo (Coding & Robotics) bỏ hoàn toàn câu nhận xét chung mặc định...");
+    console.log("\n[SUITE 2] Kiểm tra mẫu Zalo dùng chung (Coding & Robotics) bỏ hoàn toàn câu nhận xét chung mặc định...");
     {
       let s2Sessions = [
         {
@@ -588,7 +582,6 @@ async function main() {
           return Response.json({ success: true, data: {} });
         },
         localStorage: null,
-        disableSharedZaloBuilder: true,
       });
       await h.flush();
 

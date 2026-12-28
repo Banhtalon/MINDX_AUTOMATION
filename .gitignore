@@ -13,11 +13,13 @@ package-lock.json.bak
 /playwright-auth/
 /temp_submissions/
 
-# Next.js build output
+# Next.js build output & generated TypeScript artifacts
 /.next/
 /out/
 /build
 /dist
+next-env.d.ts
+tsconfig.tsbuildinfo
 
 # SQLite local databases & uploads
 *.db

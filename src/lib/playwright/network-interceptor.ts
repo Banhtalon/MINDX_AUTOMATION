@@ -1,11 +1,6 @@
 import type { Page, Response } from "playwright";
 import { SELECTORS } from "./selectors";
 
-export interface ApiFilter {
-  urlMatch: string | RegExp;
-  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-}
-
 function hasNonNullGraphqlDataResult(data: unknown): boolean {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return false;

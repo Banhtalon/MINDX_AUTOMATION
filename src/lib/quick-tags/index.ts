@@ -12,13 +12,6 @@ import {
 export { resolveCheckpointStageForSession };
 
 export type QuickTagTrack = "coding" | "robotics" | "session14" | "common";
-export type QuickTagRole =
-  | "excellent"
-  | "good"
-  | "positive"
-  | "slow"
-  | "distracted"
-  | "improve";
 
 export interface SkillLevelClassification {
   levelCode: 1 | 2 | 3 | 4 | 5 | 0;

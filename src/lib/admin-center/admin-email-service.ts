@@ -8,7 +8,6 @@ import {
   getDynamicSmtpAndEmailConfig,
   isValidEmailAddress,
   maskEmailAddress,
-  maskSmtpHost,
   type DynamicSmtpAndEmailConfig,
 } from "../config";
 import {
@@ -49,7 +48,6 @@ import type {
   AdminClassRowDto,
   AdminEarlyWarningItem,
   AdminEmailAuditSummaryDto,
-  AdminEmailConfigPublicStatusDto,
   AdminEmailDeliveryStatus,
   AdminEmailIssueLineDto,
   AdminEmailKind,
@@ -678,24 +676,6 @@ export function toAdminEmailAuditSummaryDto(
       isEmailAuditActivelySendingInProcess(row.auditUuid),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-  };
-}
-
-export function getAdminEmailPublicConfigStatus(): AdminEmailConfigPublicStatusDto {
-  const smtpCfg = getDynamicSmtpAndEmailConfig();
-  const guard = checkOutboundDispatchGuard();
-  return {
-    hasSmtpConfig: smtpCfg.isConfigured,
-    smtpHostMasked: maskSmtpHost(smtpCfg.host),
-    smtpPort: smtpCfg.port,
-    smtpTlsMode: smtpCfg.tlsMode,
-    hasTrialEmail: smtpCfg.hasTrialRecipient,
-    trialEmailMasked: smtpCfg.trialRecipientMasked,
-    managerAllowlistCount: smtpCfg.managerAllowlistCount,
-    managerAllowlistMasked: [...smtpCfg.managerAllowlistMasked],
-    configIssues: [...smtpCfg.configIssues],
-    outboundDispatchGuardLocked: !guard.allowed,
-    outboundDispatchGuardReason: guard.allowed ? null : guard.reason,
   };
 }
 

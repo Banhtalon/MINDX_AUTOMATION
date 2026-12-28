@@ -1005,6 +1005,96 @@ export class SpckWebDeployer {
     }
 
     if (htmlReadyTargets.length === 0) {
+      // [P3(a)] Even when all students are unchanged (fast-skip), if this class has not yet been
+      // migrated to the local slug map OR the cached clone still contains a legacy `.mindx-students.json`,
+      // sync/migrate and remove the legacy tracked file from Git so it never lingers publicly.
+      if (skippedUnchangedCount > 0) {
+        const slugMapDir = resolveSpckWebSlugMapDir();
+        const localSlugMapPath = assertPathAllowed(
+          assertInsideDirectory(slugMapDir, path.join(slugMapDir, `${normalizedClassId}.json`))
+        );
+        const workParent = resolveWebDeployWorkParent();
+        const cachedLegacyPath = path.join(
+          workParent,
+          "_github_pages_repo",
+          normalizedClassId,
+          ".mindx-students.json"
+        );
+        const needsLegacyCleanupCheck =
+          !fs.existsSync(localSlugMapPath) || fs.existsSync(cachedLegacyPath);
+        if (needsLegacyCleanupCheck) {
+          assertEmergencyNotStopped();
+          const repoDir = ensureLocalGitRepoReady(repoUrl);
+          const classWebDir = assertInsideDirectory(
+            repoDir,
+            path.join(repoDir, normalizedClassId)
+          );
+          const legacyCloneSlugMapRelPath = `${normalizedClassId}/.mindx-students.json`;
+          const legacyCloneSlugMapPath = assertInsideDirectory(
+            classWebDir,
+            path.join(classWebDir, ".mindx-students.json")
+          );
+          let hasLegacyCloneSlugMap = fs.existsSync(legacyCloneSlugMapPath);
+          if (!hasLegacyCloneSlugMap) {
+            try {
+              const trackedLegacy = runGitCommand(
+                ["ls-files", "--", legacyCloneSlugMapRelPath],
+                repoDir
+              );
+              if (trackedLegacy.trim().length > 0) {
+                hasLegacyCloneSlugMap = true;
+              }
+            } catch {}
+          }
+          const legacyOwners = fs.existsSync(legacyCloneSlugMapPath)
+            ? parseSlugOwnerMapJson(legacyCloneSlugMapPath)
+            : {};
+          const localOwners = fs.existsSync(localSlugMapPath)
+            ? parseSlugOwnerMapJson(localSlugMapPath)
+            : {};
+          const mergedOwners = { ...legacyOwners, ...localOwners };
+          if (Object.keys(legacyOwners).length > 0 || !fs.existsSync(localSlugMapPath)) {
+            writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, mergedOwners);
+          }
+          if (hasLegacyCloneSlugMap) {
+            runGitCommand(
+              ["rm", "-f", "--ignore-unmatch", "--", legacyCloneSlugMapRelPath],
+              repoDir
+            );
+            if (fs.existsSync(legacyCloneSlugMapPath)) {
+              fs.rmSync(legacyCloneSlugMapPath, { force: true });
+            }
+            const legacyStatusOut = runGitCommand(
+              ["status", "--porcelain", "--", legacyCloneSlugMapRelPath],
+              repoDir
+            );
+            if (legacyStatusOut.trim().length > 0) {
+              runGitCommand(
+                [
+                  "-c",
+                  "user.name=MindX Automation Bot",
+                  "-c",
+                  "user.email=bot@mindx.local",
+                  "commit",
+                  "-m",
+                  `chore: remove legacy .mindx-students.json metadata for class ${normalizedClassId}`,
+                ],
+                repoDir
+              );
+              assertEmergencyNotStopped();
+              try {
+                runGitCommand(["push", "origin", "HEAD:main"], repoDir, 180_000);
+              } catch (pushErr) {
+                try {
+                  runGitCommand(["reset", "--hard", "origin/main"], repoDir, 60_000);
+                } catch {}
+                throw pushErr;
+              }
+            }
+          }
+        }
+      }
+
       return {
         classId: normalizedClassId,
         repoUrl,

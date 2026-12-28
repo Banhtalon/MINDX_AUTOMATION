@@ -3623,7 +3623,7 @@ async function runTests() {
       "overrideModal",
       "loadReportCard",
       "handleScrapeFromLms",
-      "handleApproveReportCard",
+      "handleApproveAndSyncTeaching",
       "handleSyncToTeaching",
       "handleSaveManualOverride",
       "handleClearSingleOverride",
@@ -3646,13 +3646,15 @@ async function runTests() {
     ];
 
     function createRc06Harness(fetchImpl: any, props: Record<string, any> = {}, parent = false) {
-      let src = fs.readFileSync(
-        path.resolve(
-          process.cwd(),
-          parent ? "src/app/homework-grader/page.tsx" : "src/components/teaching-report-card-view.tsx"
-        ),
-        "utf8"
-      );
+      let src = fs
+        .readFileSync(
+          path.resolve(
+            process.cwd(),
+            parent ? "src/app/homework-grader/page.tsx" : "src/components/teaching-report-card-view.tsx"
+          ),
+          "utf8"
+        )
+        .replace(/\r\n/g, "\n");
       let names = exposedRc06;
       let compName = "TeachingReportCardView";
       if (parent) {
@@ -3665,6 +3667,7 @@ async function runTests() {
         src += `\nglobalThis.api = {${names.join(",")}}; return null; }`;
       } else {
         const marker = '\n  return (\n    <div className="space-y-5">';
+        assert.ok(src.includes(marker), "RC-06: TeachingReportCardView return marker must exist");
         src = src.replace(marker, `\nglobalThis.api = {${names.join(",")}};${marker}`);
       }
       src = src
@@ -3801,7 +3804,7 @@ async function runTests() {
         return Promise.resolve(respRc06(fixtureRc06(cid)));
       });
       await h.flush();
-      const pendingApprove = h.api.handleApproveReportCard();
+      const pendingApprove = h.api.handleApproveAndSyncTeaching();
       h.props({ classId: "B", classCode: "B" });
       await h.flush();
       assert.equal(h.api.record.classId, "B");
@@ -3812,7 +3815,7 @@ async function runTests() {
       assert.equal(h.api.snapshot.classId, "B", "S4-01: Late Class A snapshot must not overwrite Class B");
     }
 
-    // S4-02: While Class B GET is pending, record is null and handleApproveReportCard is blocked
+    // S4-02: While Class B GET is pending, record is null and approve/sync actions are blocked
     {
       const delayedB = deferRc06();
       let postCalled = false;
@@ -3830,9 +3833,10 @@ async function runTests() {
       await h.flush();
       assert.equal(h.api.isLoading, true);
       assert.equal(h.api.record, null, "S4-02: Switching to Class B must immediately clear Class A record");
-      await h.api.handleApproveReportCard();
+      await h.api.handleApproveAndSyncTeaching();
+      await h.api.handleSyncToTeaching();
       await h.flush();
-      assert.equal(postCalled, false, "S4-02: Cannot approve unseen Class B while GET is pending");
+      assert.equal(postCalled, false, "S4-02: Cannot approve/sync unseen Class B while GET is pending");
       delayedB.resolve(respRc06(fixtureRc06("B", 2)));
       await h.flush();
       assert.equal(h.api.record.classId, "B");
@@ -3913,7 +3917,7 @@ async function runTests() {
     // S4-01 (Round 2): Delayed mutation response/JSON (v3) after a newer same-class GET (v4) must not regress v4 across all 6 actions
     {
       const actions = [
-        "handleApproveReportCard",
+        "handleApproveAndSyncTeaching",
         "handleSyncToTeaching",
         "handleSaveManualOverride",
         "handleClearSingleOverride",
@@ -3989,7 +3993,7 @@ async function runTests() {
     // R2-01 (Round 2): Overlapping operation types release their own busy flags without stranding controls
     {
       for (const first of [
-        "handleApproveReportCard",
+        "handleApproveAndSyncTeaching",
         "handleSyncToTeaching",
         "handleScrapeFromLms",
       ] as const) {

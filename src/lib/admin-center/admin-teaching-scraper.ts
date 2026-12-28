@@ -149,18 +149,6 @@ export interface TeachingPerClassDetail {
   failedEndpoints?: TeachingEndpointKey[];
 }
 
-export interface AdminTeachingCampusSnapshot {
-  baseOrigin: string;
-  scheduleByClass: Map<string, TeachingScheduleClassEntry>;
-  checkRowsByClass: Map<string, TeachingCheckNhanXetEntry[]>;
-  makeupRows: TeachingHocBuEntry[];
-  makeupByClass: Map<string, TeachingHocBuEntry[]>;
-  allMakeupByClass?: Map<string, TeachingHocBuEntry[]>;
-  perClassDetails: Map<string, TeachingPerClassDetail>;
-  fetchWarnings: string[];
-  bcnbWeekVerification?: TeachingBcnbWeekVerificationSummary;
-}
-
 export { decodeHtmlEntitiesSinglePass };
 
 function decodeTeachingHtmlEntitiesSinglePass(raw: string): string {

@@ -2978,12 +2978,6 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
       options.sessionNumber !== undefined && preNetworkTargetSess
         ? preNetworkTargetSess.draftStatus
         : undefined;
-    const protectedPathsLower = collectProtectedThumbPathsForStudent({
-      classId: normalizedClassId,
-      studentId: row.studentId,
-      targetSessionNumber: options.sessionNumber,
-      forceOverwriteSessionNumber: allowDemote ? options.sessionNumber : undefined,
-    });
 
     try {
       // [P1-7 Ca 1 + F05 + H12] Reject immediately if a brand-new record was created by teacher during

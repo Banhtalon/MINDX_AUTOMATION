@@ -23,6 +23,7 @@ import {
   type GoogleFormMappingDto,
   type GoogleFormProfileDto,
 } from "@/lib/google-form/types";
+import { isPlainObject, readClientJson as readApiJson } from "@/lib/http/client-json";
 
 export interface MappingConfigModalProps {
   open: boolean;
@@ -49,31 +50,6 @@ const FIELD_TYPE_LABELS: Record<GoogleFormFieldType, string> = {
   radio: "Chọn 1 (radio)",
   select: "Danh sách (select)",
 };
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-async function readApiJson(res: Response): Promise<{
-  ok: boolean;
-  status: number;
-  data: Record<string, unknown>;
-}> {
-  let raw: unknown = null;
-  let validJson = true;
-  try {
-    raw = await res.json();
-  } catch {
-    validJson = false;
-  }
-  const obj = isPlainObject(raw) ? raw : {};
-  if (!isPlainObject(raw)) validJson = false;
-  return {
-    ok: res.ok && validJson && obj.success === true,
-    status: res.status,
-    data: obj,
-  };
-}
 
 function mapToCampusRows(campusAutoMap?: Record<string, string> | null): CampusEntryRow[] {
   const entries = Object.entries(campusAutoMap || {});

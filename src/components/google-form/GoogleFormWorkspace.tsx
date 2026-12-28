@@ -32,6 +32,7 @@ import {
   type GoogleFormSuggestedClassDto,
   type GoogleFormTeacherClassGroupDto,
 } from "@/lib/google-form/types";
+import { isPlainObject, readClientJson as readApiJson } from "@/lib/http/client-json";
 import { EvidencePreviewModal } from "./EvidencePreviewModal";
 import { MappingConfigModal } from "./MappingConfigModal";
 import { QuickClassForm } from "./QuickClassForm";
@@ -164,31 +165,6 @@ type OutboundGuardStatusCode =
   | "WATERMARK_LAG"
   | "INVALID_DB_WATERMARKS"
   | "ALLOWED";
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-async function readApiJson(res: Response): Promise<{
-  ok: boolean;
-  status: number;
-  data: Record<string, unknown>;
-}> {
-  let raw: unknown = null;
-  let validJson = true;
-  try {
-    raw = await res.json();
-  } catch {
-    validJson = false;
-  }
-  const obj = isPlainObject(raw) ? raw : {};
-  if (!isPlainObject(raw)) validJson = false;
-  return {
-    ok: res.ok && validJson && obj.success === true,
-    status: res.status,
-    data: obj,
-  };
-}
 
 function createClientUuid(): string {
   try {

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactEmailAddresses, redactSecrets } from "../security/secret-redactor";
+import { isLegoRoboticsClassCodePure } from "../checkpoint/competency-specs";
 import "../spck/spck-ui-helpers";
 import {
   normalizeVietnameseName as _normalizeVietnameseName,
@@ -8630,14 +8631,7 @@ export function isLegoRoboticsClassCode(
   classId?: string | null,
   courseName?: string | null
 ): boolean {
-  const combined = `${String(classId || "")} ${String(courseName || "")}`.trim().toUpperCase();
-  if (!combined) return false;
-  return (
-    /(?:^|[-_\s])(?:KIND[-_\s]*ROB[A-Z0-9]*|ROB[46](?:[BAI][A-Z0-9]*|\+)?|LEGO[A-Z0-9]*|KIRO[A-Z0-9]*)(?=$|[-_\s])/i.test(
-      combined
-    ) ||
-    /(?:RBT|ROBOTICS)\s*[46]\+/i.test(combined)
-  );
+  return isLegoRoboticsClassCodePure(classId, courseName);
 }
 
 export function isRoboticsClassCode(classId?: string | null): boolean {

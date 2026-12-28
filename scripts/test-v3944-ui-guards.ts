@@ -16,7 +16,7 @@
  *     - Modified Part 2 body with standard heading `📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:`: strips up to next major heading.
  *     - Heavily hand-edited boundary (unrecognized heading): NEVER wipes manual Part 1, shows guidance toast.
  *     - Non-manual mode: cleanly rebuilds auto template without Part 2.
- *     - Pure inline fallback preserves Owner Decision #1 (`"ổn định đầu giờ tốt"`).
+ *     - Shared Zalo builder in `session-comments/page.tsx` preserves Owner Decision #1 (`"ổn định đầu giờ tốt"`).
  * - Suite 4 (UI-2): Typing new text while `✓ Áp dụng` (`handleApplyQuickFixProposal`) is in flight:
  *     - Preserves newly typed text in React state after HTTP 200 resolves (NEVER overwrites with `prop.proposal`).
  *     - Updates `studentServerMetaRef` cleanly to new server `rowVer` and pending debounced save commits teacher's text.
@@ -228,7 +228,6 @@ async function main() {
     fetchImpl: (url: string, init?: any) => Promise<any>;
     localStorage?: ReturnType<typeof createMockStorage> | null;
     clipboardImpl?: { writeText: (txt: string) => Promise<void> };
-    disableSharedZaloBuilder?: boolean;
     fileReaderResult?: string;
     debounceMs?: number;
   }) {
@@ -297,9 +296,7 @@ async function main() {
           createVElement("div", { "data-testid": "class-picker-stub", ...props }),
       },
       "@/lib/lms/lms-class-url": lmsClassUrlMod,
-      "@/lib/zalo/zalo-summary": opts.disableSharedZaloBuilder
-        ? { ...zaloMod, buildAutoZaloBroadcastText: undefined }
-        : zaloMod,
+      "@/lib/zalo/zalo-summary": zaloMod,
       "@/lib/comments/comment-qc-guard": qcGuardMod,
       "@/lib/quick-tags": quickTagMod,
       "@/lib/checkpoint/checkpoint-competency": cpCompMod,
@@ -972,9 +969,8 @@ async function main() {
       assert.equal(harness.getApi().zaloBroadcastText.includes("Minh An (bài 1)"), false);
       assert.equal(harness.getApi().isZaloManuallyEdited, false);
 
-      // 3e: Owner Decision #1 — pure inline fallback preserves "ổn định đầu giờ tốt"
+      // 3e: Owner Decision #1 — shared Zalo builder in page.tsx preserves "ổn định đầu giờ tốt"
       const fallbackHarness = createRenderedPageHarness({
-        disableSharedZaloBuilder: true,
         localStorage: null,
         fetchImpl: async (url: string) => {
           if (url.includes("/api/session-comments/list")) {

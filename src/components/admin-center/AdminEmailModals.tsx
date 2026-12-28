@@ -26,6 +26,7 @@ import {
   formatAdminShortTimestamp,
   formatSafeMaskedEmail,
 } from "./admin-ui-helpers";
+import { isPlainObject, readClientJson } from "@/lib/http/client-json";
 
 export type AdminEmailModalRequest =
   | { type: "SINGLE_TEACHER"; teacher: AdminInstructorSummaryDto }
@@ -101,10 +102,6 @@ export interface AdminEmailModalsProps {
   onAfterMutation?: () => void | Promise<void>;
 }
 
-function isPlainObject(value: unknown): value is Record<string, any> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function generateClientBatchUuid(): string {
   try {
     if (
@@ -120,27 +117,6 @@ function generateClientBatchUuid(): string {
   return `batch_${Date.now().toString(36)}_${Math.random()
     .toString(36)
     .slice(2, 10)}`;
-}
-
-async function readStrictJson(res: Response): Promise<{
-  ok: boolean;
-  status: number;
-  data: Record<string, any>;
-}> {
-  let raw: unknown = null;
-  let validJson = true;
-  try {
-    raw = await res.json();
-  } catch {
-    validJson = false;
-  }
-  const obj = isPlainObject(raw) ? raw : {};
-  if (!isPlainObject(raw)) validJson = false;
-  return {
-    ok: res.ok && validJson && obj.success === true,
-    status: res.status,
-    data: obj,
-  };
 }
 
 /**
@@ -369,7 +345,7 @@ export function OutboundDispatchGuardBanner({
           confirmInitialized: true,
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       if (!ok) {
         setActionError(
           String(
@@ -411,7 +387,7 @@ export function OutboundDispatchGuardBanner({
           reconcileNote: cleanNote,
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       if (!ok) {
         setActionError(
           String(
@@ -638,7 +614,7 @@ function SingleTeacherEmailModal({
           ...(snapshotId ? { snapshotId } : {}),
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       if (seq !== previewSeqRef.current) return;
       const guardLock = extractGuardLockFromResponse(status, data);
       if (guardLock) {
@@ -657,7 +633,7 @@ function SingleTeacherEmailModal({
         );
         return;
       }
-      const nextPreview = data.preview as TeacherPreviewResponseDto;
+      const nextPreview = data.preview as unknown as TeacherPreviewResponseDto;
       setPreview(nextPreview);
       setViewMode(nextPreview.htmlBody ? "html" : "text");
     } catch (err: unknown) {
@@ -696,7 +672,7 @@ function SingleTeacherEmailModal({
             : {}),
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       const guardLock = extractGuardLockFromResponse(status, data);
       if (guardLock) {
         setGuardBlocked(guardLock);
@@ -725,7 +701,7 @@ function SingleTeacherEmailModal({
       }
 
       if (isPlainObject(data.result)) {
-        setSendResult(data.result as SendResultResponseDto);
+        setSendResult(data.result as unknown as SendResultResponseDto);
         setDupPrompt(null);
         await onAfterMutation?.();
         return;
@@ -1145,7 +1121,7 @@ function BatchTeacherEmailModal({
           ...(snapshotId ? { snapshotId } : {}),
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       if (seq !== previewSeqRef.current) return;
       const guardLock = extractGuardLockFromResponse(status, data);
       if (guardLock) {
@@ -1164,7 +1140,7 @@ function BatchTeacherEmailModal({
         );
         return;
       }
-      setPreview(data.preview as BatchPreviewResponseDto);
+      setPreview(data.preview as unknown as BatchPreviewResponseDto);
     } catch (err: unknown) {
       if (seq !== previewSeqRef.current) return;
       setPreview(null);
@@ -1266,7 +1242,7 @@ function BatchTeacherEmailModal({
           ...(confirmDuplicate ? { confirmDuplicate: true } : {}),
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       const guardLock = extractGuardLockFromResponse(status, data);
       if (guardLock) {
         setGuardBlocked(guardLock);
@@ -1274,7 +1250,7 @@ function BatchTeacherEmailModal({
         return;
       }
       if (isPlainObject(data.result)) {
-        setSendResult(data.result as SendResultResponseDto);
+        setSendResult(data.result as unknown as SendResultResponseDto);
         await onAfterMutation?.();
         return;
       }
@@ -1313,7 +1289,7 @@ function BatchTeacherEmailModal({
           batchUuid,
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       if (!ok) {
         setErrorText(
           String(
@@ -1749,7 +1725,7 @@ function ManagerReportEmailModal({
             viewIncludeMakeup,
           }),
         });
-        const { ok, status, data } = await readStrictJson(res);
+        const { ok, status, data } = await readClientJson<Record<string, any>>(res);
         if (seq !== previewSeqRef.current) return;
         const guardLock = extractGuardLockFromResponse(status, data);
         if (guardLock) {
@@ -1768,7 +1744,7 @@ function ManagerReportEmailModal({
           );
           return;
         }
-        const nextPreview = data.preview as ManagerPreviewResponseDto;
+        const nextPreview = data.preview as unknown as ManagerPreviewResponseDto;
         setPreview(nextPreview);
         setViewMode(nextPreview.htmlBody ? "html" : "text");
       } catch (err: unknown) {
@@ -1827,7 +1803,7 @@ function ManagerReportEmailModal({
           ...(confirmDuplicate ? { confirmDuplicate: true } : {}),
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       const guardLock = extractGuardLockFromResponse(status, data);
       if (guardLock) {
         setGuardBlocked(guardLock);
@@ -1856,7 +1832,7 @@ function ManagerReportEmailModal({
       }
 
       if (isPlainObject(data.result)) {
-        setSendResult(data.result as SendResultResponseDto);
+        setSendResult(data.result as unknown as SendResultResponseDto);
         setDupPrompt(null);
         await onAfterMutation?.();
         return;
@@ -2310,7 +2286,7 @@ function ReconcileEmailAuditsModal({
           reconcileNote: note,
         }),
       });
-      const { ok, status, data } = await readStrictJson(res);
+      const { ok, status, data } = await readClientJson<Record<string, any>>(res);
       if (!ok) {
         setFeedback({
           tone: "error",

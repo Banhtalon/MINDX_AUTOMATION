@@ -28,7 +28,7 @@
  * - [SM-04] `GET /api/session-comments/list` & `session-comments/page.tsx` Anti-Leak Contract:
  *   - Isolated SQLite + temp `courses_syllabus.json`: `VT-PREA01` B1/B2 return distinct slide URLs,
  *     B14 returns `""`; `VT-PTA01` B1/B5 both return exact `PTA` course PDF URL.
- *   - Real esbuild-transpiled `session-comments/page.tsx` harness (BOTH shared builder & pure inline VM fallback):
+ *   - Real esbuild-transpiled `session-comments/page.tsx` harness (with authoritative shared builder):
  *     verifies switching `VT-PREA01` B1 -> B2 -> B14 NEVER leaks stale `listStudyMaterialsUrl` even
  *     before the B14 `/list` fetch resolves, clears `listStudyMaterialsUrl` on empty server response,
  *     and embeds exact course PDF URL for Coding `VT-PTA01`.
@@ -1211,7 +1211,7 @@ async function main() {
       const dataPtaB5 = await fetchListData(ptaClass, ptaS5);
       assert.equal(dataPtaB5.studyMaterialsUrl, expectedPtaUrl, "list API for PTA B5 must return course PDF URL");
 
-      // 2) Real esbuild-transpiled `src/app/session-comments/page.tsx` Harness (Shared + Inline VM Fallback)
+      // 2) Real esbuild-transpiled `src/app/session-comments/page.tsx` Harness (Shared Zalo Builder)
       const pagePath = path.resolve(repoRoot, "src/app/session-comments/page.tsx");
       const pageSource = fs.readFileSync(pagePath, "utf8").replaceAll("\r\n", "\n");
       const marker = '\n  return (\n    <div className="space-y-6">';
@@ -1242,7 +1242,7 @@ async function main() {
         sourcefile: "page.tsx",
       }).code;
 
-      const runPageAntiLeakScenario = async (disableSharedZaloBuilder: boolean) => {
+      const runPageAntiLeakScenario = async () => {
         let holdSession13Fetch = false;
         let releaseSession13Fetch: (() => void) | null = null;
 
@@ -1317,9 +1317,7 @@ async function main() {
               createVElement("div", { "data-testid": "class-picker-stub", ...props }),
           },
           "@/lib/lms/lms-class-url": lmsClassUrlMod,
-          "@/lib/zalo/zalo-summary": disableSharedZaloBuilder
-            ? { ...zaloMod, buildAutoZaloBroadcastText: undefined }
-            : zaloMod,
+          "@/lib/zalo/zalo-summary": zaloMod,
           "@/lib/comments/comment-qc-guard": qcGuardMod,
           "@/lib/quick-tags": quickTagMod,
           "@/lib/checkpoint/checkpoint-competency": cpCompMod,
@@ -1405,7 +1403,7 @@ async function main() {
         };
 
         const getApi = () => sandbox.__scApi;
-        const modeTag = disableSharedZaloBuilder ? "inline-VM-fallback" : "shared-zalo-builder";
+        const modeTag = "shared-zalo-builder";
 
         // Step A: Load PREI B1 (session < 14 with slide)
         await flush();
@@ -1550,10 +1548,9 @@ async function main() {
         );
       };
 
-      await runPageAntiLeakScenario(false);
-      await runPageAntiLeakScenario(true);
+      await runPageAntiLeakScenario();
 
-      console.log("  ✓ [SM-04] PASS (live list API + real rendered page.tsx shared & inline VM fallback anti-leak verified)");
+      console.log("  ✓ [SM-04] PASS (live list API + real rendered page.tsx shared Zalo builder anti-leak verified)");
     }
 
     console.log("\n✅ ALL v3.9.64 STUDY MATERIALS TESTS PASSED (SM-01, SM-02, SM-03, SM-04)!");

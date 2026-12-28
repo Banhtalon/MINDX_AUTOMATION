@@ -47,7 +47,6 @@ import {
   DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE,
   LEGO_COMPETENCY_AREA_SPECS,
   calculateCompetencyAverageForClassPure,
-  calculateCompetencyAveragePure,
   computeTheoryScoreFromQuestionResults as sharedComputeTheoryScoreFromQuestionResults,
   deriveAggregateCompetencySource as sharedDeriveAggregateCompetencySource,
   formatCheckpointScoreHeaderLine,
@@ -842,10 +841,6 @@ export default function SessionCommentsPage() {
       ? safeLegoCompetencySpecsUi
       : safeCompetencyAreaSpecsUi;
   };
-  const safeCalcCompAvgUi =
-    typeof calculateCompetencyAveragePure === "function"
-      ? calculateCompetencyAveragePure
-      : () => 4;
   const safeCalcCompAvgForClassUi = (
     scores: CompetencyScores | Partial<CompetencyScores>,
     code?: string | null
@@ -2470,248 +2465,26 @@ export default function SessionCommentsPage() {
         ? optionsOverride.replaceDefaultHomework
         : zaloReplaceDefaultHomework;
 
-    if (typeof sharedBuildAutoZaloBroadcastText === "function") {
-      return sharedBuildAutoZaloBroadcastText({
-        classCode: upperCode,
-        selectedSessionId,
-        sessionNumber: sessionNum,
-        sessions,
-        students,
-        currentTopic,
-        currentKeyKnowledge,
-        currentHomeworkBrief,
-        replaceDefaultHomework: effReplaceDefaultHomework || undefined,
-        nextSessionTimeSlot: derivedNextTimeSlot || undefined,
-        studyMaterialsUrl: courseMaterialsUrl,
-        studyMaterialsLabel: courseMaterialsLabel,
-        syllabusList,
-        part2Text: activePart2,
-        includeCheckpointSummary: effCheckpointSummary,
-        includeGeneralUpdate: effGeneralUpdate,
-        includeSpckProgress: effSpckProgress,
-        includePart3MediaReminder: effPart3Media,
-      });
-    }
-
-    // Aligned pure inline fallback (for stripped node:vm harnesses without imports)
-    const isFinalSession14 = sessionNum >= 14;
-    const rawSessionDate = String(sess?.date || sess?.sessionDate || "").trim();
-    const validSessionDate = rawSessionDate && Boolean(addDaysToDdMmYyyy(rawSessionDate, 0));
-    const sessionDate = validSessionDate ? rawSessionDate : "";
-    const activeStudents = students.filter((s) => s.isActive !== false);
-    const totalStudents = activeStudents.length;
-    const unknownStudentsCount = activeStudents.filter(
-      (s) => !s.attendanceStatus || s.attendanceStatus === "UNKNOWN"
-    ).length;
-    const hasUnconfirmedAttendance = totalStudents === 0 || unknownStudentsCount > 0;
-    const presentStudents = activeStudents.filter(
-      (s) => s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE"
-    ).length;
-    const absentStudents = activeStudents.filter((s) => s.attendanceStatus === "ABSENT");
-    const absentShortNames = absentStudents.map((s) => formatShortZaloName(s.fullName));
-    const attendanceStr =
-      totalStudents === 0
-        ? "chưa có dữ liệu điểm danh."
-        : hasUnconfirmedAttendance
-        ? `${presentStudents}/${totalStudents} (còn ${unknownStudentsCount} bạn chờ xác nhận điểm danh${
-            absentShortNames.length > 0 ? `, vắng bạn ${absentShortNames.join(", ")}` : ""
-          }).`
-        : presentStudents === totalStudents
-        ? `${totalStudents}/${totalStudents} (đi học đầy đủ) ổn định đầu giờ tốt.`
-        : `${presentStudents}/${totalStudents} (vắng bạn ${
-            absentShortNames.length > 0
-              ? absentShortNames.join(", ")
-              : `${totalStudents - presentStudents} bạn`
-          }) ổn định đầu giờ tốt.`;
-
-    const nextSyllabusSess = matchedCourse?.sessions?.find((s) => s.sessionNumber === nextSessionNum);
-    const rawNextLmsTopic = String(nextSess?.lmsTopic || "").trim();
-    const resolvedNextTopicRaw =
-      (rawNextLmsTopic && !isGenericLessonTopicUi(rawNextLmsTopic) ? rawNextLmsTopic : "") ||
-      nextSyllabusSess?.topic ||
-      nextSess?.topic ||
-      `NỘI DUNG BUỔI ${nextSessionNum}`;
-    const nextTopic = resolvedNextTopicRaw
-      .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]\s*/i, "")
-      .trim()
-      .toUpperCase();
-
-    const rawNextDate = String(
-      nextSess?.scheduledDate || nextSess?.date || nextSess?.sessionDate || ""
-    ).trim();
-    const explicitNextDateLabel = rawNextDate ? addDaysToDdMmYyyy(rawNextDate, 0) : "";
-    const inferredNextDateLabel =
-      !rawNextDate && validSessionDate ? addDaysToDdMmYyyy(sessionDate, 7) : "";
-    const nextDateWithWeekday = explicitNextDateLabel
-      ? explicitNextDateLabel
-      : inferredNextDateLabel
-      ? `${inferredNextDateLabel} (dự kiến)`
-      : "";
-    const nextTimeLine = nextDateWithWeekday
-      ? derivedNextTimeSlot
-        ? `${derivedNextTimeSlot}, ${nextDateWithWeekday}`
-        : nextDateWithWeekday
-      : derivedNextTimeSlot
-      ? `${derivedNextTimeSlot} (chưa xác nhận ngày cụ thể)`
-      : "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)";
-    const deadlineLine = nextDateWithWeekday || "Trước buổi học kế tiếp";
-    const rawKnowledgeItems =
-      currentKeyKnowledge.length > 0 ? currentKeyKnowledge : [currentTopic || `Buổi ${sessionNum}`];
-    const part3FallbackBlock = effPart3Media
-      ? [
-          "📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:",
-          ...(courseMaterialsUrl
-            ? [
-                `- ${courseMaterialsLabel || "Tài liệu / học liệu khóa học"}: ${courseMaterialsUrl}`,
-              ]
-            : []),
-          "- Giáo viên sẽ chia sẻ hình ảnh hoạt động học tập, thực hành của các con tại nhóm lớp để ba mẹ tiện theo dõi.",
-        ].join("\n")
-      : "";
-
-    const isRoboticsZalo =
-      isRoboticsClassCodeSafe(upperCode) ||
-      /\b(ROB|ROBOTICS|PREB|PREA|PREI|ARMB|ARMA|ARMI|SEMIB|SEMIA|SEMII|VEX|KIRO|LEGO)\w*/i.test(
-        upperCode
-      ) ||
-      /(?:-|_)ROB|[A-Z]*ROB\d/i.test(upperCode);
-
-    if (isRoboticsZalo) {
-      const sessionNumPad2 = String(sessionNum).padStart(2, "0");
-      const nextSessionNumPad2 = String(nextSessionNum).padStart(2, "0");
-      const totalPad2 = totalStudents > 0 ? String(totalStudents).padStart(2, "0") : "..";
-      // Count ONLY PRESENT/LATE as present; NEVER count UNKNOWN as present
-      const presentPad2 = totalStudents > 0 ? String(presentStudents).padStart(2, "0") : "..";
-      const roboticsAttendanceLine =
-        totalStudents === 0
-          ? "👥 Sĩ số: chưa có dữ liệu học viên | ⏳ Điểm danh: chờ xác nhận"
-          : hasUnconfirmedAttendance
-          ? `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2}/${totalPad2} học viên (${unknownStudentsCount} bạn chờ xác nhận điểm danh)${
-              absentShortNames.length > 0 ? ` | Vắng: ${absentShortNames.join(", ")}` : ""
-            }`
-          : `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2} học viên${
-              absentShortNames.length > 0 ? ` (Vắng: ${absentShortNames.join(", ")})` : ""
-            }`;
-      const cleanTopicCasePreserved =
-        String(currentTopic || `Bài ${sessionNum}`)
-          .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "")
-          .trim() || `Bài học buổi ${sessionNum}`;
-      const roboticsKnowledgeLines = rawKnowledgeItems
-        .map((item) => {
-          const cleanItem = String(item || "")
-            .trim()
-            .replace(/^(?:[-•*🔹+]\s*)+/, "")
-            .trim();
-          return cleanItem ? `🔹 ${cleanItem}` : "";
-        })
-        .filter(Boolean)
-        .join("\n");
-      const roboticsLines: string[] = [
-        `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}`,
-        `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNumPad2}${
-          validSessionDate ? ` ngày ${sessionDate}` : ""
-        }.`,
-        roboticsAttendanceLine,
-        "📝 NỘI DUNG BUỔI HỌC",
-        `📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}`,
-        roboticsKnowledgeLines,
-      ];
-      if (isFinalSession14) {
-        roboticsLines.push("🎓 TỔNG KẾT KHÓA HỌC");
-        roboticsLines.push(
-          "Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày dự án cuối khóa của các con."
-        );
-      } else {
-        const trimmedHw = String(currentHomeworkBrief || "").trim();
-        const roboticsHwLines =
-          trimmedHw ||
-          "Ôn tập các câu lệnh và nguyên lý lắp ráp đã học trong buổi học.\nChuẩn bị bài cho buổi học tiếp theo.";
-        const cleanNextTopicCasePreserved =
-          resolvedNextTopicRaw.replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "").trim() ||
-          `Nội dung buổi ${nextSessionNum}`;
-        roboticsLines.push("🏡 BÀI TẬP VỀ NHÀ");
-        roboticsLines.push(roboticsHwLines);
-        roboticsLines.push(`🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}`);
-        roboticsLines.push(`⏰ ${nextTimeLine}`);
-        roboticsLines.push(`📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}`);
-      }
-      roboticsLines.push(
-        "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!"
-      );
-      return safeSanitizeZaloPlainText(
-        [roboticsLines.join("\n"), activePart2, part3FallbackBlock].filter(Boolean).join("\n")
-      )
-        .replace(/\r\n/g, "\n")
-        .replace(/\r/g, "\n")
-        .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
-        .trim();
-    }
-
-    const keyKnowledgeText = rawKnowledgeItems
-      .map((item) => {
-        const t = String(item || "").trim();
-        return /^[-•*]/.test(t) ? t.replace(/^[•*]\s*/, "- ") : `- ${t}`;
-      })
-      .join("\n");
-    const keyNotesText = [
-      "- Trình bày được các khái niệm và cấu trúc lệnh trọng tâm đã học trong buổi.",
-      "- Thực hiện kiểm thử từng chức năng của sản phẩm để đảm bảo chương trình vận hành ổn định.",
-      "- Thực hiện phát triển thêm các tính năng mở rộng cho dự án.",
-    ].join("\n");
-    const defaultDeniseLines = [
-      "+ 10 câu hỏi trắc nghiệm.",
-      "+ 2 bài thực hành (làm theo yêu cầu đề bài).",
-    ];
-    const customHwTrimmed = String(currentHomeworkBrief || "")
-      .trim()
-      .replace(/^[+-]\s*/, "");
-    const cleanTopicUpper = String(currentTopic || `Buổi ${sessionNum}`)
-      .replace(/^(?:BÀI|BUỔI)\s+\d+\s*:\s*/i, "")
-      .trim()
-      .toUpperCase();
-    const codingLines: string[] = [
-      `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNum}${
-        validSessionDate ? ` ngày ${sessionDate}` : ""
-      }`,
-      `Mã lớp: ${upperCode}`,
-      `- Lớp sĩ số ${attendanceStr}`,
-      "📘 NỘI DUNG BUỔI HỌC:",
-      `BÀI ${sessionNum}: ${cleanTopicUpper}`,
-      keyKnowledgeText,
-      "📍 NHỮNG ĐIỂM CẦN LƯU Ý:",
-      keyNotesText,
-    ];
-    if (isFinalSession14) {
-      codingLines.push("🎓 TỔNG KẾT KHÓA HỌC:");
-      codingLines.push(
-        "- Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày Sản phẩm cuối khóa của các con."
-      );
-    } else {
-      codingLines.push("📝 NHIỆM VỤ KHI VỀ NHÀ:");
-      if (effReplaceDefaultHomework) {
-        codingLines.push(
-          customHwTrimmed ? `+ ${customHwTrimmed}` : "+ Không giao thêm bài tập về nhà mới."
-        );
-      } else {
-        codingLines.push("Làm bài tập về nhà trên Denise bao gồm:");
-        codingLines.push(
-          customHwTrimmed
-            ? [...defaultDeniseLines, `+ ${customHwTrimmed}`].join("\n")
-            : defaultDeniseLines.join("\n")
-        );
-      }
-      codingLines.push(`⏰ Hạn nộp: ${deadlineLine}`);
-      codingLines.push("📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:");
-      codingLines.push(`Thời gian: ${nextTimeLine}`);
-      codingLines.push(`Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`);
-    }
-    return safeSanitizeZaloPlainText(
-      [codingLines.join("\n"), activePart2, part3FallbackBlock].filter(Boolean).join("\n")
-    )
-      .replace(/\r\n/g, "\n")
-      .replace(/\r/g, "\n")
-      .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
-      .trim();
+    return sharedBuildAutoZaloBroadcastText({
+      classCode: upperCode,
+      selectedSessionId,
+      sessionNumber: sessionNum,
+      sessions,
+      students,
+      currentTopic,
+      currentKeyKnowledge,
+      currentHomeworkBrief,
+      replaceDefaultHomework: effReplaceDefaultHomework || undefined,
+      nextSessionTimeSlot: derivedNextTimeSlot || undefined,
+      studyMaterialsUrl: courseMaterialsUrl,
+      studyMaterialsLabel: courseMaterialsLabel,
+      syllabusList,
+      part2Text: activePart2,
+      includeCheckpointSummary: effCheckpointSummary,
+      includeGeneralUpdate: effGeneralUpdate,
+      includeSpckProgress: effSpckProgress,
+      includePart3MediaReminder: effPart3Media,
+    });
   };
 
   const handleUploadBtvnImage = async (file?: File | null) => {

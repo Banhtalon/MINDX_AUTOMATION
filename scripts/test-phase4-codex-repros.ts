@@ -1524,6 +1524,7 @@ async function runTests() {
         String,
         Boolean,
         encodeURIComponent,
+        sharedBuildAutoZaloBroadcastText: buildAutoZaloBroadcastText,
         useState(initial: any) {
           const i = cursor++;
           if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
@@ -2182,6 +2183,7 @@ async function runTests() {
         String,
         Boolean,
         encodeURIComponent,
+        sharedBuildAutoZaloBroadcastText: buildAutoZaloBroadcastText,
         useState(initial: any) {
           const i = cursor++;
           if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;

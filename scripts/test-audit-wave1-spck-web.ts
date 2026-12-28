@@ -38,6 +38,7 @@ const tempPlaywrightDir = path.join(tempRoot, "playwright-auth");
 const bareRepoA = path.join(tempRoot, "bare-repo-a.git");
 const bareRepoB = path.join(tempRoot, "bare-repo-b-school.web.git");
 const bareRepoLegacy = path.join(tempRoot, "bare-repo-legacy.git");
+const bareRepoUnchangedLegacy = path.join(tempRoot, "bare-repo-unchanged-legacy.git");
 
 fs.mkdirSync(path.join(tempDataDir, "config"), { recursive: true });
 fs.mkdirSync(tempSpckRoot, { recursive: true });
@@ -75,6 +76,8 @@ const prevEnv: Record<string, string | undefined> = {
   GIT_CONFIG_VALUE_1: process.env.GIT_CONFIG_VALUE_1,
   GIT_CONFIG_KEY_2: process.env.GIT_CONFIG_KEY_2,
   GIT_CONFIG_VALUE_2: process.env.GIT_CONFIG_VALUE_2,
+  GIT_CONFIG_KEY_3: process.env.GIT_CONFIG_KEY_3,
+  GIT_CONFIG_VALUE_3: process.env.GIT_CONFIG_VALUE_3,
 };
 
 delete process.env.MINDX_CONFIG_DIR;
@@ -92,6 +95,7 @@ process.env.MINDX_DISABLE_PORTAL_TUNNEL = "1";
 const REPO_A_URL = "https://github.com/org-alpha/web-showcase.git";
 const REPO_B_URL = "https://github.com/org-beta/school.web.git";
 const REPO_LEGACY_URL = "https://github.com/org-legacy/legacy.site.git";
+const REPO_UNCHANGED_LEGACY_URL = "https://github.com/org-unchanged/legacy.clean.git";
 
 function toGitLocalUrl(dirPath: string): string {
   return dirPath.replace(/\\/g, "/");
@@ -135,15 +139,20 @@ async function run() {
   execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoLegacy], {
     stdio: "ignore",
   });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoUnchangedLegacy], {
+    stdio: "ignore",
+  });
 
   // Redirect Git HTTPS URLs to local bare repos transparently (ZERO network calls!)
-  process.env.GIT_CONFIG_COUNT = "3";
+  process.env.GIT_CONFIG_COUNT = "4";
   process.env.GIT_CONFIG_KEY_0 = `url.${toGitLocalUrl(bareRepoA)}.insteadOf`;
   process.env.GIT_CONFIG_VALUE_0 = REPO_A_URL;
   process.env.GIT_CONFIG_KEY_1 = `url.${toGitLocalUrl(bareRepoB)}.insteadOf`;
   process.env.GIT_CONFIG_VALUE_1 = REPO_B_URL;
   process.env.GIT_CONFIG_KEY_2 = `url.${toGitLocalUrl(bareRepoLegacy)}.insteadOf`;
   process.env.GIT_CONFIG_VALUE_2 = REPO_LEGACY_URL;
+  process.env.GIT_CONFIG_KEY_3 = `url.${toGitLocalUrl(bareRepoUnchangedLegacy)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_3 = REPO_UNCHANGED_LEGACY_URL;
 
   const {
     closeDb,
@@ -159,6 +168,9 @@ async function run() {
   );
   const { SpckDriveUploader } = await import(
     "@/lib/playwright/spck-drive-uploader"
+  );
+  const { computeStudentFolderContentDigest } = await import(
+    "@/lib/local-files/spck-scanner"
   );
   const { GET: portalGET, POST: portalPOST } = await import(
     "@/app/api/spck/student-portal/route"
@@ -636,7 +648,128 @@ async function run() {
         ignoredMapCheck.includes("data/config/spck-web-slug-maps/VT-JSB18.json.999.tmp"),
       `[W1-03A / P2-2] .gitignore MUST ignore local slug maps and nested .tmp files, got: ${ignoredMapCheck}`
     );
-    console.log("  [PASS] W1-04B & W1-03A (incl. P2-1 legacy removal & P2-2 .gitignore).");
+
+    // [W2 / P3(a)] All-unchanged fast-skip path MUST STILL migrate & remove a tracked legacy `.mindx-students.json`
+    const unchangedLegacyClassId = "VT-C4K-JSA91";
+    const seedUnchangedClone = path.join(tempRoot, "seed-unchanged-legacy-clone");
+    execFileSync("git", ["clone", bareRepoUnchangedLegacy, seedUnchangedClone], {
+      stdio: "ignore",
+    });
+    fs.mkdirSync(path.join(seedUnchangedClone, unchangedLegacyClassId, "Le-Minh-Khang"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(seedUnchangedClone, unchangedLegacyClassId, ".mindx-students.json"),
+      JSON.stringify({ "le-minh-khang": "STU_UNCH_01" }, null, 2),
+      "utf8"
+    );
+    const unchangedHtml = "<!doctype html><html><body><h1>Unchanged Legacy</h1></body></html>";
+    fs.writeFileSync(
+      path.join(seedUnchangedClone, unchangedLegacyClassId, "Le-Minh-Khang", "index.html"),
+      unchangedHtml,
+      "utf8"
+    );
+    execFileSync("git", ["add", "-A"], { cwd: seedUnchangedClone, stdio: "ignore" });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Legacy",
+        "-c",
+        "user.email=legacy@test.local",
+        "commit",
+        "-m",
+        "Seed unchanged class with legacy .mindx-students.json",
+      ],
+      { cwd: seedUnchangedClone, stdio: "ignore" }
+    );
+    execFileSync("git", ["push", "origin", "HEAD:main"], {
+      cwd: seedUnchangedClone,
+      stdio: "ignore",
+    });
+
+    classSessionRepo.upsert({
+      classId: unchangedLegacyClassId,
+      className: unchangedLegacyClassId,
+      sessionId: `${unchangedLegacyClassId}_12`,
+      sessionNumber: 12,
+      date: "2026-12-28",
+    });
+    studentRepo.upsert({
+      classId: unchangedLegacyClassId,
+      studentId: "STU_UNCH_01",
+      fullName: "Lê Minh Khang",
+      isActive: 1,
+    });
+    const unchangedStuDir = path.join(tempSpckRoot, unchangedLegacyClassId, "Le_Minh_Khang");
+    fs.mkdirSync(unchangedStuDir, { recursive: true });
+    fs.writeFileSync(path.join(unchangedStuDir, "index.html"), unchangedHtml, "utf8");
+    const unchangedDigest = computeStudentFolderContentDigest(unchangedStuDir).digest;
+    const unchangedExistingUrl = `https://org-unchanged.github.io/legacy.clean/${unchangedLegacyClassId}/Le-Minh-Khang/`;
+    spckUploadRepo.upsert({
+      classId: unchangedLegacyClassId,
+      studentId: "STU_UNCH_01",
+      localFolderPath: unchangedStuDir,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Web Already Deployed",
+      thumbnailPath: thumbPath,
+      relatedLinksJson: JSON.stringify([
+        { name: "Link Web Chạy Thử (Lê Minh Khang)", url: unchangedExistingUrl },
+      ]),
+      lastWebDeployedDigest: unchangedDigest,
+      status: "DRAFT",
+    });
+
+    const depUnchangedCleanup = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+      classId: unchangedLegacyClassId,
+      repoUrl: REPO_UNCHANGED_LEGACY_URL,
+      sessionNumber: 12,
+    });
+    assert.equal(depUnchangedCleanup.skippedUnchangedCount, 1);
+    assert.equal(depUnchangedCleanup.deployedStudentsCount, 0);
+    assert.equal(depUnchangedCleanup.failedStudentsCount, 0);
+
+    const unchangedTreeAfter = execFileSync("git", ["ls-tree", "-r", "--name-only", "main"], {
+      cwd: bareRepoUnchangedLegacy,
+      encoding: "utf8",
+    });
+    assert.ok(
+      !unchangedTreeAfter.includes(".mindx-students.json"),
+      `[P3(a)] Unchanged-student run MUST still remove legacy tracked .mindx-students.json! Tree:\n${unchangedTreeAfter}`
+    );
+    assert.ok(
+      unchangedTreeAfter.includes(`${unchangedLegacyClassId}/Le-Minh-Khang/index.html`),
+      `[P3(a)] Existing showcase HTML must remain intact! Tree:\n${unchangedTreeAfter}`
+    );
+    const unchangedMigratedMapPath = path.join(
+      tempDataDir,
+      "config",
+      "spck-web-slug-maps",
+      `${unchangedLegacyClassId}.json`
+    );
+    assert.ok(
+      fs.existsSync(unchangedMigratedMapPath),
+      "[P3(a)] Local migrated slug map must exist after unchanged-run cleanup"
+    );
+    const unchangedMigratedMap = JSON.parse(
+      fs.readFileSync(unchangedMigratedMapPath, "utf8")
+    ) as Record<string, string>;
+    assert.equal(unchangedMigratedMap["le-minh-khang"], "STU_UNCH_01");
+
+    // 2nd unchanged run after cleanup must take the fast-skip path (< 1000ms, 0 git calls)
+    const tFast0 = Date.now();
+    const depUnchangedFast = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+      classId: unchangedLegacyClassId,
+      repoUrl: REPO_UNCHANGED_LEGACY_URL,
+      sessionNumber: 12,
+    });
+    const elapsedFastMs = Date.now() - tFast0;
+    assert.equal(depUnchangedFast.skippedUnchangedCount, 1);
+    assert.ok(
+      elapsedFastMs < 1000,
+      `[P3(a)] Subsequent unchanged run after cleanup must fast-skip in <1000ms (got ${elapsedFastMs}ms)`
+    );
+    console.log("  [PASS] W1-04B & W1-03A (incl. P2-1 legacy removal, P2-2 .gitignore & P3(a) unchanged-run cleanup).");
 
     // =========================================================================
     // [W1-03B] Student Portal decoupling: autoUploadDrive vs autoDeployWeb + custom webRepoUrl

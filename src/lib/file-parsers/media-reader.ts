@@ -1341,11 +1341,6 @@ function verifyMediaSignature(buf: Buffer, ext: string): boolean {
         return null;
       };
 
-      const extractDirectDictContent = (src: string, startIdx = 0): string | null => {
-        const res = extractDirectDictWithSpan(src, startIdx);
-        return res ? res.content : null;
-      };
-
       const stripDirectArrays = (dict: string): string => dict.replace(/\[[^\]]*\]/g, "[]");
 
       type PdfDictVal =
