@@ -4076,17 +4076,31 @@ async function run() {
 
     // =========================================================================
     // T27 (v3.9.70): Direct Auth bootstrap guard NEVER falls back to Playwright!
+    // (Independent of host `.env` credentials: explicitly tests dummy creds + unset creds)
     // =========================================================================
     const {
+      clearPublicFirebaseApiKeyCacheForTest,
       lmsHttpClient,
       setLmsBootstrapHandlerForTest,
       setLmsDirectAuthEnabledForTest,
       setLmsHttpTransportForTest,
     } = await import("../src/lib/lms/lms-http-client");
-    const prevLmsTokenDir = process.env.MINDX_LMS_TOKEN_DIR;
+    const { config: appConfig } = await import("../src/lib/config");
+    const prevEnvT27 = {
+      MINDX_LMS_TOKEN_DIR: process.env.MINDX_LMS_TOKEN_DIR,
+      MINDX_LMS_DIRECT_AUTH: process.env.MINDX_LMS_DIRECT_AUTH,
+      MINDX_FIREBASE_API_KEY: process.env.MINDX_FIREBASE_API_KEY,
+      LMS_USERNAME: process.env.LMS_USERNAME,
+      LMS_PASSWORD: process.env.LMS_PASSWORD,
+      MINDX_USERNAME: process.env.MINDX_USERNAME,
+      MINDX_PASSWORD: process.env.MINDX_PASSWORD,
+    };
+    const prevConfigLmsUsername = appConfig.lmsUsername;
+    const prevConfigLmsPassword = appConfig.lmsPassword;
     const emptyAuthDir = path.join(tempRoot, "empty-lms-tokens-t27");
     fs.mkdirSync(emptyAuthDir, { recursive: true });
     process.env.MINDX_LMS_TOKEN_DIR = emptyAuthDir;
+    delete process.env.MINDX_LMS_DIRECT_AUTH;
     let pwCalled = false;
     setLmsDirectAuthEnabledForTest(false);
     setLmsBootstrapHandlerForTest(async () => {
@@ -4102,15 +4116,30 @@ async function run() {
           }),
         /\[Token Bootstrap Required\]/
       );
-      assert.equal(pwCalled, false, "allowDirectAuth + noPlaywrightBootstrap MUST NEVER call Playwright when Direct Auth disabled!");
+      assert.equal(
+        pwCalled,
+        false,
+        "allowDirectAuth + noPlaywrightBootstrap MUST NEVER call Playwright when Direct Auth disabled!"
+      );
 
-      // Also verify with Direct Auth ENABLED + protocol mismatch -> STILL 0 Playwright calls!
+      // Sub-case B: Direct Auth ENABLED + explicit dummy credentials + HTTP protocol mismatch ->
+      // mocked HTTP transport MUST actually be invoked and STILL 0 Playwright calls!
+      process.env.LMS_USERNAME = "t27.dummy.teacher@mindx.test";
+      process.env.LMS_PASSWORD = "t27-dummy-password";
+      process.env.MINDX_FIREBASE_API_KEY = "AIzaSyT27DummyProtocolMismatchKey00000000";
+      clearPublicFirebaseApiKeyCacheForTest();
+      let t27TransportCalls = 0;
+      const t27TransportUrls: string[] = [];
       setLmsDirectAuthEnabledForTest(true);
-      setLmsHttpTransportForTest(async () => ({
-        status: 404,
-        body: Buffer.from(JSON.stringify({ error: { message: "PROTOCOL_MISMATCH" } }), "utf8"),
-        headers: {},
-      }));
+      setLmsHttpTransportForTest(async (req) => {
+        t27TransportCalls++;
+        t27TransportUrls.push(req.url);
+        return {
+          status: 404,
+          body: Buffer.from(JSON.stringify({ error: { message: "PROTOCOL_MISMATCH" } }), "utf8"),
+          headers: {},
+        };
+      });
       await assert.rejects(
         () =>
           lmsHttpClient.getValidTokenRecord("TEACHER", {
@@ -4119,20 +4148,61 @@ async function run() {
           }),
         /\[Token Bootstrap Required\]/
       );
+      assert.ok(
+        t27TransportCalls > 0,
+        "Direct Auth protocol-mismatch test MUST invoke mocked lmsHttpTransport (not fail early on missing creds)!"
+      );
+      assert.ok(
+        t27TransportUrls.some((u) => u.includes("signInWithPassword")),
+        `Expected mocked Direct Auth transport call to signInWithPassword, got: ${t27TransportUrls.join(", ")}`
+      );
       assert.equal(
         pwCalled,
         false,
         "allowDirectAuth + noPlaywrightBootstrap MUST NEVER fall back to Playwright on Direct Auth protocol error!"
       );
+
+      // Sub-case C: Credentials explicitly unset (clean machine without `.env`) ->
+      // fails cleanly with missing-credentials auth error, 0 HTTP transport calls, and 0 Playwright calls!
+      delete process.env.LMS_USERNAME;
+      delete process.env.LMS_PASSWORD;
+      delete process.env.MINDX_USERNAME;
+      delete process.env.MINDX_PASSWORD;
+      appConfig.lmsUsername = "";
+      appConfig.lmsPassword = "";
+      t27TransportCalls = 0;
+      await assert.rejects(
+        () =>
+          lmsHttpClient.getValidTokenRecord("TEACHER", {
+            noPlaywrightBootstrap: true,
+            allowDirectAuth: true,
+          }),
+        /\[Auth Error\].*Chưa cấu hình tài khoản/i
+      );
+      assert.equal(
+        t27TransportCalls,
+        0,
+        "Missing credentials MUST fail before sending HTTP Direct Auth request!"
+      );
+      assert.equal(
+        pwCalled,
+        false,
+        "Missing credentials MUST fail cleanly with 0 Playwright calls!"
+      );
     } finally {
       setLmsHttpTransportForTest(null);
       setLmsBootstrapHandlerForTest(null);
       setLmsDirectAuthEnabledForTest(null);
-      if (prevLmsTokenDir === undefined) delete process.env.MINDX_LMS_TOKEN_DIR;
-      else process.env.MINDX_LMS_TOKEN_DIR = prevLmsTokenDir;
+      clearPublicFirebaseApiKeyCacheForTest();
+      appConfig.lmsUsername = prevConfigLmsUsername;
+      appConfig.lmsPassword = prevConfigLmsPassword;
+      for (const [key, val] of Object.entries(prevEnvT27)) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
     }
     check(
-      "T27 (v3.9.70): getValidTokenRecord(noPlaywrightBootstrap+allowDirectAuth) NEVER falls back to Playwright"
+      "T27 (v3.9.70): getValidTokenRecord(noPlaywrightBootstrap+allowDirectAuth) NEVER falls back to Playwright (dummy & unset creds)"
     );
 
     // =========================================================================

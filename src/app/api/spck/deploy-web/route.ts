@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { spckSessionRepo, type SpckSessionNumber } from "@/lib/db/sqlite";
 import {
-  DEFAULT_SPCK_WEB_REPO_URL,
+  isValidGithubHttpsRepoUrl,
+  normalizeGithubRepoUrl,
+  resolveDefaultSpckWebRepoUrl,
   SpckWebDeployer,
 } from "@/lib/github/spck-web-deployer";
 import { validateLocalRequest } from "@/lib/security/local-guard";
@@ -15,8 +17,8 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const classId = String(body?.classId || "").trim().toUpperCase();
-    const repoUrl =
-      String(body?.repoUrl || "").trim() || DEFAULT_SPCK_WEB_REPO_URL;
+    const rawRepoUrl =
+      String(body?.repoUrl || "").trim() || resolveDefaultSpckWebRepoUrl();
     const rawSession = Number(body?.sessionNumber);
     const activeSessionNumber: SpckSessionNumber | undefined =
       rawSession === 12 || rawSession === 13 || rawSession === 14
@@ -38,7 +40,7 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!/^https:\/\/github\.com\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/i.test(repoUrl)) {
+    if (!isValidGithubHttpsRepoUrl(rawRepoUrl)) {
       return NextResponse.json(
         {
           success: false,
@@ -47,6 +49,7 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+    const repoUrl = normalizeGithubRepoUrl(rawRepoUrl);
 
     const deployResult = await SpckWebDeployer.deployClassWebSpckToGithubPages({
       classId,

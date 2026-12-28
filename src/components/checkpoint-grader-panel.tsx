@@ -34,10 +34,46 @@ interface GradingRubricDto {
   rubricId: string;
   courseCode: string;
   sessionNumber: number;
+  lessonKind?: "CHECKPOINT" | "HOMEWORK";
   assignmentTitle: string;
   assignmentPrompt: string;
   maxTotalScore: number;
   criteria: RubricCriterion[];
+}
+
+function doesPanelRubricMatchCurrentScope(
+  r: GradingRubricDto | null | undefined,
+  targetClassCode: string,
+  targetSessionNumber: number,
+  targetLessonKind: "CHECKPOINT" | "HOMEWORK"
+): boolean {
+  if (!r || typeof r !== "object") return false;
+  const cleanClass = String(targetClassCode || "").trim().toUpperCase();
+  const cleanCourse = String(r.courseCode || "").trim().toUpperCase();
+  if (!cleanClass || !cleanCourse) return false;
+  const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRegex = new RegExp(`^${escaped}(?:$|\\d+$)`);
+  const classMatches =
+    cleanClass === cleanCourse ||
+    cleanClass
+      .split(/[^A-Z0-9]+/)
+      .filter(Boolean)
+      .some((seg) => tokenRegex.test(seg));
+  if (!classMatches) return false;
+  const rSession = Number(r.sessionNumber);
+  if (!Number.isInteger(rSession) || rSession !== Number(targetSessionNumber)) return false;
+
+  const isHwId = /_HW_\d+$/i.test(String(r.rubricId || "").trim());
+  const rawKind =
+    typeof r.lessonKind === "string" ? r.lessonKind.trim().toUpperCase() : "";
+  let inferredKind: "CHECKPOINT" | "HOMEWORK" | null = null;
+  if (rawKind === "CHECKPOINT" || rawKind === "HOMEWORK") {
+    inferredKind = rawKind === "CHECKPOINT" && isHwId ? null : rawKind;
+  } else if (!rawKind) {
+    if (isHwId) inferredKind = "HOMEWORK";
+    else inferredKind = rSession === 5 || rSession === 9 ? "CHECKPOINT" : "HOMEWORK";
+  }
+  return inferredKind === targetLessonKind;
 }
 
 interface CriterionGradeDto {
@@ -1387,6 +1423,9 @@ export default function CheckpointGraderPanel({
   // Effect 1: Scope-change reset ONLY (never triggered by collapsing/reopening `isOpen` on the same scope!)
   useEffect(() => {
     setBanner(null);
+    setRubric(null);
+    rubricRef.current = null;
+    setDatasetFiles([]);
     setSubmissions([]);
     setAbsentStudents([]);
     setColumnInfo(null);
@@ -1559,7 +1598,16 @@ export default function CheckpointGraderPanel({
           classCode: normalizedClass,
           sessionNumber,
           lessonKind,
-          rubricId: rubric?.rubricId,
+          rubricId:
+            rubric &&
+            doesPanelRubricMatchCurrentScope(
+              rubric,
+              normalizedClass,
+              sessionNumber,
+              lessonKind
+            )
+              ? rubric.rubricId
+              : undefined,
           assignmentTitle: rubricTitle,
           assignmentPrompt: rubricPrompt,
           criteria: rubricCriteria.map((c, idx) => ({
@@ -1799,11 +1847,16 @@ export default function CheckpointGraderPanel({
     const targetLabel = isCheckpointTarget
       ? `Checkpoint ${stage}`
       : columnInfo?.title || `BTVN Buổi ${sessionNumber}`;
-    if (!rubric) {
+    if (
+      !rubric ||
+      !doesPanelRubricMatchCurrentScope(rubric, normalizedClass, sessionNumber, lessonKind)
+    ) {
       setShowRubricEditor(true);
       setBanner({
         type: "error",
-        text: `Chưa có Barem 100 điểm cho ${targetLabel}. Vui lòng tải câu hỏi / tạo hoặc lưu Barem trước khi chấm.`,
+        text: rubric
+          ? `Barem hiện tại ('${rubric.rubricId}') không khớp với ${targetLabel} (${lessonKind}). Vui lòng tải lại hoặc lưu Barem đúng buổi trước khi chấm.`
+          : `Chưa có Barem 100 điểm cho ${targetLabel}. Vui lòng tải câu hỏi / tạo hoặc lưu Barem trước khi chấm.`,
       });
       return;
     }
@@ -2241,11 +2294,19 @@ export default function CheckpointGraderPanel({
   };
 
   const handleGradeSingle = async (sub: SubmissionItemDto) => {
-    if (!rubric) {
+    const targetLabel = isCheckpointTarget
+      ? `Checkpoint ${stage}`
+      : columnInfo?.title || `BTVN Buổi ${sessionNumber}`;
+    if (
+      !rubric ||
+      !doesPanelRubricMatchCurrentScope(rubric, normalizedClass, sessionNumber, lessonKind)
+    ) {
       setShowRubricEditor(true);
       setBanner({
         type: "error",
-        text: "Chưa có Barem 100 điểm cho buổi Checkpoint này. Vui lòng tạo hoặc lưu Barem trước khi chấm.",
+        text: rubric
+          ? `Barem hiện tại ('${rubric.rubricId}') không khớp với ${targetLabel} (${lessonKind}). Vui lòng tải lại hoặc lưu Barem đúng buổi trước khi chấm.`
+          : `Chưa có Barem 100 điểm cho ${targetLabel}. Vui lòng tạo hoặc lưu Barem trước khi chấm.`,
       });
       return;
     }

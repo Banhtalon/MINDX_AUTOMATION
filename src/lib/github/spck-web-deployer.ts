@@ -8,6 +8,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveConfigDir } from "../db/json-config";
 import {
   jobLogRepo,
   spckSessionRepo,
@@ -27,11 +28,94 @@ import { assertPathAllowed } from "../security/path-allowlist";
 import { parseJsonArraySafe } from "../spck/spck-ui-helpers";
 import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
 
-export const DEFAULT_SPCK_WEB_REPO_URL =
+const FALLBACK_SPCK_WEB_REPO_URL =
   "https://github.com/Banhtalon/WEB_PRODUCT_SHOW.git";
 
-export const DEFAULT_SPCK_WEB_PAGES_BASE_URL =
+const FALLBACK_SPCK_WEB_PAGES_BASE_URL =
   "https://banhtalon.github.io/WEB_PRODUCT_SHOW";
+
+export interface ParsedGithubRepo {
+  owner: string;
+  repo: string;
+}
+
+/**
+ * Normalizes a GitHub repository URL by removing query/hash fragments and trailing slashes,
+ * while preserving dots inside the repository name and any trailing `.git`.
+ */
+export function normalizeGithubRepoUrl(repoUrl: string): string {
+  const trimmed = String(repoUrl || "").trim();
+  if (!trimmed) return "";
+  return trimmed.split(/[?#]/)[0].replace(/\/+$/, "");
+}
+
+/**
+ * Extracts `{ owner, repo }` from an HTTPS or SSH GitHub repository URL.
+ * Preserves dots in repository names (e.g., `school.web.git` -> `school.web`) and ONLY strips
+ * a single trailing `.git` suffix plus trailing slashes.
+ */
+export function parseGithubRepoOwnerAndName(repoUrl: string): ParsedGithubRepo | null {
+  const normalized = normalizeGithubRepoUrl(repoUrl);
+  if (!normalized) return null;
+
+  const match = normalized.match(
+    /(?:^|\/\/|@)(?:www\.)?github\.com[:/]([^/\s]+)\/([^/\s]+)$/i
+  );
+  if (!match) return null;
+
+  const owner = match[1].trim();
+  let repo = match[2].trim();
+  if (/\.git$/i.test(repo)) {
+    repo = repo.slice(0, -4);
+  }
+  if (
+    !owner ||
+    !repo ||
+    owner === "." ||
+    owner === ".." ||
+    repo === "." ||
+    repo === ".."
+  ) {
+    return null;
+  }
+  return { owner, repo };
+}
+
+/**
+ * Strictly validates an HTTPS GitHub repository URL (`https://github.com/<owner>/<repo>(.git)(/)`).
+ */
+export function isValidGithubHttpsRepoUrl(repoUrl: string): boolean {
+  const raw = String(repoUrl || "").trim();
+  if (!raw || /[?#\s]/.test(raw)) {
+    return false;
+  }
+  const normalized = normalizeGithubRepoUrl(raw);
+  if (!/^https:\/\/github\.com\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/i.test(normalized)) {
+    return false;
+  }
+  const parsed = parseGithubRepoOwnerAndName(normalized);
+  if (!parsed) return false;
+  if (parsed.owner.includes("..") || parsed.repo.includes("..")) return false;
+  return true;
+}
+
+/**
+ * Resolves the default GitHub Pages Web SPCK repository URL, allowing optional
+ * `process.env.SPCK_WEB_REPO_URL` override while preserving the Owner's 1-click default fallback.
+ */
+export function resolveDefaultSpckWebRepoUrl(): string {
+  const envVal = process.env.SPCK_WEB_REPO_URL?.trim();
+  if (envVal && isValidGithubHttpsRepoUrl(envVal)) {
+    return normalizeGithubRepoUrl(envVal);
+  }
+  return FALLBACK_SPCK_WEB_REPO_URL;
+}
+
+export const DEFAULT_SPCK_WEB_REPO_URL = resolveDefaultSpckWebRepoUrl();
+
+export const DEFAULT_SPCK_WEB_PAGES_BASE_URL = deriveGithubPagesBaseUrl(
+  DEFAULT_SPCK_WEB_REPO_URL
+);
 
 const SAFE_CLASS_ID_REGEX = /^[A-Z0-9_-]{2,80}$/;
 
@@ -194,17 +278,121 @@ export function assertInsideDirectory(baseDir: string, targetPath: string): stri
 }
 
 /**
- * Derives the GitHub Pages base URL (`https://<owner>.github.io/<repo>`) from a GitHub repository URL.
+ * Derives the GitHub Pages base URL (`https://<owner>.github.io/<repo>` or root `https://<owner>.github.io`
+ * for user/organization site repos `<owner>.github.io`) from a GitHub repository URL.
+ * Preserves dots in repository names (e.g., `school.web.git` -> `https://<owner>.github.io/school.web`).
  */
 export function deriveGithubPagesBaseUrl(repoUrl: string): string {
-  const trimmed = String(repoUrl || "").trim();
-  const match = trimmed.match(/github\.com[:/]([^/]+)\/([^/.]+)(?:\.git)?/i);
-  if (!match) {
-    return DEFAULT_SPCK_WEB_PAGES_BASE_URL;
+  const parsed = parseGithubRepoOwnerAndName(repoUrl);
+  if (!parsed) {
+    const defaultParsed = parseGithubRepoOwnerAndName(resolveDefaultSpckWebRepoUrl());
+    if (!defaultParsed) {
+      return FALLBACK_SPCK_WEB_PAGES_BASE_URL;
+    }
+    const defOwner = defaultParsed.owner.toLowerCase();
+    if (defaultParsed.repo.toLowerCase() === `${defOwner}.github.io`) {
+      return `https://${defOwner}.github.io`;
+    }
+    return `https://${defOwner}.github.io/${defaultParsed.repo}`;
   }
-  const owner = match[1].toLowerCase();
-  const repo = match[2];
+  const owner = parsed.owner.toLowerCase();
+  const repo = parsed.repo;
+  if (repo.toLowerCase() === `${owner}.github.io`) {
+    return `https://${owner}.github.io`;
+  }
   return `https://${owner}.github.io/${repo}`;
+}
+
+/**
+ * Returns true if `rawUrl` points to a GitHub Pages host (`*.github.io`).
+ */
+export function isGithubPagesUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || "").trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    return parsed.hostname.toLowerCase().endsWith(".github.io");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies whether `rawUrl` is a deployed student live URL belonging to the EXACT target
+ * `pagesBaseUrl` (same owner/repo) AND `classId`.
+ */
+export function isLinkForTargetGithubPages(
+  rawUrl: string,
+  pagesBaseUrl: string,
+  classId: string
+): boolean {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  if (!normalizedClassId) return false;
+  try {
+    const parsedLink = new URL(String(rawUrl || "").trim());
+    const parsedBase = new URL(String(pagesBaseUrl || "").trim());
+    if (parsedLink.origin !== parsedBase.origin) {
+      return false;
+    }
+    const basePath = parsedBase.pathname.replace(/\/+$/, "");
+    const expectedPrefix = `${basePath}/${encodeURIComponent(normalizedClassId)}/`;
+    return (
+      parsedLink.pathname.startsWith(expectedPrefix) &&
+      parsedLink.pathname.length > expectedPrefix.length
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the local persistent directory storing `slug -> studentId` collision maps
+ * outside the public GitHub Pages repository (`<configDir>/spck-web-slug-maps/`).
+ */
+export function resolveSpckWebSlugMapDir(): string {
+  const baseConfigDir =
+    !process.env.MINDX_CONFIG_DIR?.trim() &&
+    !process.env.MINDX_DATA_DIR?.trim() &&
+    process.env.MINDX_DB_PATH?.trim()
+      ? path.join(path.dirname(path.resolve(process.env.MINDX_DB_PATH.trim())), "config")
+      : resolveConfigDir();
+  const safeBaseDir = assertPathAllowed(baseConfigDir);
+  return assertPathAllowed(
+    assertInsideDirectory(safeBaseDir, path.join(safeBaseDir, "spck-web-slug-maps"))
+  );
+}
+
+function parseSlugOwnerMapJson(filePath: string): Record<string, string> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k === "string" && typeof v === "string" && k.trim() && v.trim()) {
+        clean[k.toLowerCase()] = v.trim();
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalSlugOwnerMapAtomic(
+  slugMapDir: string,
+  localSlugMapPath: string,
+  data: Record<string, string>
+): void {
+  fs.mkdirSync(slugMapDir, { recursive: true });
+  const safeTarget = assertPathAllowed(assertInsideDirectory(slugMapDir, localSlugMapPath));
+  const tmpPath = assertPathAllowed(
+    assertInsideDirectory(slugMapDir, `${safeTarget}.${process.pid}.${Date.now()}.tmp`)
+  );
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+  fs.renameSync(tmpPath, safeTarget);
 }
 
 /**
@@ -436,11 +624,13 @@ function copyWebDirectoryRecursive(
   return copiedCount;
 }
 
-const NON_INTERACTIVE_GIT_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  GCM_INTERACTIVE: "never",
-  GIT_TERMINAL_PROMPT: "0",
-};
+function getNonInteractiveGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GCM_INTERACTIVE: "never",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+}
 
 function runGitCommand(args: string[], cwd: string, timeoutMs = 60_000): string {
   assertEmergencyNotStopped();
@@ -452,7 +642,7 @@ function runGitCommand(args: string[], cwd: string, timeoutMs = 60_000): string 
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: timeoutMs,
-      env: NON_INTERACTIVE_GIT_ENV,
+      env: getNonInteractiveGitEnv(),
     }
   ).trim();
 }
@@ -501,7 +691,7 @@ function ensureLocalGitRepoReady(repoUrl: string): string {
         encoding: "utf-8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 120_000,
-        env: NON_INTERACTIVE_GIT_ENV,
+        env: getNonInteractiveGitEnv(),
       }
     );
   };
@@ -509,7 +699,10 @@ function ensureLocalGitRepoReady(repoUrl: string): string {
   if (fs.existsSync(path.join(repoDir, ".git"))) {
     try {
       const currentRemote = runGitCommand(["remote", "get-url", "origin"], repoDir);
-      if (currentRemote.toLowerCase() !== repoUrl.toLowerCase()) {
+      if (
+        normalizeGithubRepoUrl(currentRemote).toLowerCase() !==
+        normalizeGithubRepoUrl(repoUrl).toLowerCase()
+      ) {
         fs.rmSync(repoDir, { recursive: true, force: true });
       }
     } catch {
@@ -643,7 +836,10 @@ export class SpckWebDeployer {
       );
     }
 
-    const repoUrl = (options.repoUrl || DEFAULT_SPCK_WEB_REPO_URL).trim();
+    const rawRepoUrl = (options.repoUrl || resolveDefaultSpckWebRepoUrl()).trim();
+    const repoUrl = /^https?:\/\//i.test(rawRepoUrl)
+      ? normalizeGithubRepoUrl(rawRepoUrl)
+      : rawRepoUrl;
     const pagesBaseUrl = deriveGithubPagesBaseUrl(repoUrl);
     const jobId = `DEPLOY_SPCK_WEB_${normalizedClassId}_${Date.now()}`;
 
@@ -687,10 +883,10 @@ export class SpckWebDeployer {
               continue;
             }
             const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
-            const hasPagesInSess = sessLinks.some((l) =>
-              String(l.url || "").includes(".github.io/")
+            const hasTargetPagesInSess = sessLinks.some((l) =>
+              isLinkForTargetGithubPages(l.url, pagesBaseUrl, normalizedClassId)
             );
-            if (!hasPagesInSess) {
+            if (!hasTargetPagesInSess) {
               spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
                 normalizedClassId,
                 studentId,
@@ -713,10 +909,10 @@ export class SpckWebDeployer {
             sessRow.draftStatus !== "SAVING"
           ) {
             const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
-            const hasPagesInSess = sessLinks.some((l) =>
-              String(l.url || "").includes(".github.io/")
+            const hasTargetPagesInSess = sessLinks.some((l) =>
+              isLinkForTargetGithubPages(l.url, pagesBaseUrl, normalizedClassId)
             );
-            if (!hasPagesInSess) {
+            if (!hasTargetPagesInSess) {
               spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
                 normalizedClassId,
                 studentId,
@@ -769,7 +965,7 @@ export class SpckWebDeployer {
         if (!forceDeploy) {
           const existingLinks = parseJsonArraySafe<SpckRelatedLink>(record.relatedLinksJson);
           const existingPagesLink = existingLinks.find((l) =>
-            String(l.url || "").includes(".github.io/")
+            isLinkForTargetGithubPages(l.url, pagesBaseUrl, normalizedClassId)
           );
           if (existingPagesLink?.url && record.lastWebDeployedDigest) {
             const digestInfo = computeStudentFolderContentDigest(record.localFolderPath);
@@ -844,21 +1040,43 @@ export class SpckWebDeployer {
     const classWebDir = assertInsideDirectory(repoDir, path.join(repoDir, normalizedClassId));
     fs.mkdirSync(classWebDir, { recursive: true });
 
-    // Load or initialize persistent slug -> studentId map inside classWebDir so separate runs never collide
-    const slugMapPath = assertInsideDirectory(
+    // Load persistent `slug -> studentId` collision map from local config dir (NEVER inside public GitHub repo).
+    // Backward-compatible read fallback migrates any legacy clone `.mindx-students.json` into the local map
+    // and schedules removal of the legacy tracked file from the public GitHub Pages repository.
+    const slugMapDir = resolveSpckWebSlugMapDir();
+    const localSlugMapPath = assertPathAllowed(
+      assertInsideDirectory(slugMapDir, path.join(slugMapDir, `${normalizedClassId}.json`))
+    );
+    const legacyCloneSlugMapRelPath = `${normalizedClassId}/.mindx-students.json`;
+    const legacyCloneSlugMapPath = assertInsideDirectory(
       classWebDir,
       path.join(classWebDir, ".mindx-students.json")
     );
-    let persistedSlugOwners: Record<string, string> = {};
-    if (fs.existsSync(slugMapPath)) {
+    let hasLegacyCloneSlugMap = fs.existsSync(legacyCloneSlugMapPath);
+    if (!hasLegacyCloneSlugMap) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(slugMapPath, "utf-8"));
-        if (parsed && typeof parsed === "object") {
-          persistedSlugOwners = parsed;
+        const trackedLegacy = runGitCommand(
+          ["ls-files", "--", legacyCloneSlugMapRelPath],
+          repoDir
+        );
+        if (trackedLegacy.trim().length > 0) {
+          hasLegacyCloneSlugMap = true;
         }
-      } catch {
-        persistedSlugOwners = {};
+      } catch {}
+    }
+    const legacyOwners = fs.existsSync(legacyCloneSlugMapPath)
+      ? parseSlugOwnerMapJson(legacyCloneSlugMapPath)
+      : {};
+    let persistedSlugOwners: Record<string, string> = {};
+    if (fs.existsSync(localSlugMapPath)) {
+      const localOwners = parseSlugOwnerMapJson(localSlugMapPath);
+      persistedSlugOwners = { ...legacyOwners, ...localOwners };
+      if (Object.keys(legacyOwners).length > 0) {
+        writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, persistedSlugOwners);
       }
+    } else if (Object.keys(legacyOwners).length > 0) {
+      persistedSlugOwners = legacyOwners;
+      writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, persistedSlugOwners);
     }
 
     const workParent = resolveWebDeployWorkParent();
@@ -972,17 +1190,30 @@ export class SpckWebDeployer {
 
     if (deployedQueue.length > 0) {
       assertEmergencyNotStopped();
-      fs.writeFileSync(slugMapPath, JSON.stringify(persistedSlugOwners, null, 2), "utf-8");
 
+      // Never write `.mindx-students.json` into the public GitHub Pages repo.
+      // If a legacy `<classId>/.mindx-students.json` was tracked from an earlier version,
+      // remove it via `git rm` (which stages its deletion in the index) and ensure it is deleted on disk.
       const pathsToStage = [
         ".nojekyll",
-        `${normalizedClassId}/.mindx-students.json`,
         ...deployedQueue.map((item) => item.relGitPath),
       ];
+      if (hasLegacyCloneSlugMap) {
+        runGitCommand(
+          ["rm", "-f", "--ignore-unmatch", "--", legacyCloneSlugMapRelPath],
+          repoDir
+        );
+      }
+      if (fs.existsSync(legacyCloneSlugMapPath)) {
+        fs.rmSync(legacyCloneSlugMapPath, { force: true });
+      }
       runGitCommand(["add", "-A", "--", ...pathsToStage], repoDir);
 
+      const statusPaths = hasLegacyCloneSlugMap
+        ? [...pathsToStage, legacyCloneSlugMapRelPath]
+        : pathsToStage;
       const statusOut = runGitCommand(
-        ["status", "--porcelain", "--", ...pathsToStage],
+        ["status", "--porcelain", "--", ...statusPaths],
         repoDir
       );
       if (statusOut.trim().length > 0) {
@@ -1022,6 +1253,9 @@ export class SpckWebDeployer {
         }
       }
 
+      // Persist slug -> studentId collision map locally AFTER Git push/no-op succeeds
+      writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, persistedSlugOwners);
+
       // Update SQLite relatedLinksJson + lastWebDeployedDigest for all deployed students
       for (const item of deployedQueue) {
         const latestDbRecord = spckUploadRepo.findOne(
@@ -1048,7 +1282,7 @@ export class SpckWebDeployer {
           latestDbRecord.relatedLinksJson
         );
         const nonPagesLinks = existingLinks.filter(
-          (l) => !String(l.url || "").includes(".github.io/")
+          (l) => !isGithubPagesUrl(l.url)
         );
         const updatedLinks: SpckRelatedLink[] = [
           {

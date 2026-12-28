@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
@@ -6,6 +7,27 @@ import type { GradingCriterion, GradingRubric } from "../types";
 export type { GradingCriterion, GradingRubric };
 
 const DEFAULT_CONFIG_DIR = path.resolve(process.cwd(), "data", "config");
+
+export class ConfigFileCorruptError extends Error {
+  public readonly fileName: string;
+  public readonly reason: "IO_ERROR" | "INVALID_JSON" | "INVALID_ROOT_TYPE";
+
+  constructor(
+    fileName: string,
+    reason: "IO_ERROR" | "INVALID_JSON" | "INVALID_ROOT_TYPE",
+    detail?: string
+  ) {
+    super(
+      `[CONFIG_FILE_CORRUPT] Tệp cấu hình '${fileName}' bị hỏng hoặc không đọc được (${reason}${
+        detail ? `: ${detail}` : ""
+      }). Hệ thống đã dừng thao tác để bảo toàn nguyên vẹn tệp trên đĩa (không ghi đè rỗng). ` +
+        `Vui lòng kiểm tra cú pháp JSON của tệp 'data/config/${fileName}' hoặc khôi phục từ bản sao lưu trước khi thử lại.`
+    );
+    this.name = "ConfigFileCorruptError";
+    this.fileName = fileName;
+    this.reason = reason;
+  }
+}
 
 export function resolveConfigDir(): string {
   const customDir = process.env.MINDX_CONFIG_DIR?.trim();
@@ -33,33 +55,91 @@ function resolveSafeConfigFilePath(fileName: string): string {
 
 function readJsonFile<T>(fileName: string, fallback: T): T {
   const filePath = resolveSafeConfigFilePath(fileName);
-  if (!fs.existsSync(filePath)) {
-    writeJsonFile(fileName, fallback);
-    return fallback;
-  }
+  const safeReadPath = assertPathAllowed(filePath);
+  let raw: string;
   try {
-    const safeReadPath = assertPathAllowed(filePath);
-    const raw = fs.readFileSync(safeReadPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(fallback) && !Array.isArray(parsed)) {
-      console.warn(`[json-config] Expected array in ${fileName}, got ${typeof parsed}. Using fallback.`);
-      return fallback;
-    }
-    return parsed as T;
-  } catch (err) {
+    raw = fs.readFileSync(safeReadPath, "utf-8");
+  } catch (err: unknown) {
     if (err instanceof Error && err.message.includes("[Security Exception]")) {
       throw err;
     }
+    const errCode =
+      err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : "";
+    if (errCode === "ENOENT") {
+      // Distinguish genuinely missing file from a broken symlink occupying the path
+      let entryExistsAsBrokenLink = false;
+      try {
+        fs.lstatSync(safeReadPath);
+        entryExistsAsBrokenLink = true;
+      } catch {
+        entryExistsAsBrokenLink = false;
+      }
+      if (entryExistsAsBrokenLink) {
+        throw new ConfigFileCorruptError(
+          fileName,
+          "IO_ERROR",
+          "Liên kết tượng trưng (symlink) tới tệp cấu hình bị đứt"
+        );
+      }
+      writeJsonFile(fileName, fallback);
+      return fallback;
+    }
+    const detail = errCode || (err instanceof Error ? err.message : String(err));
     console.error(`[json-config] Error reading ${fileName}:`, err);
-    return fallback;
+    throw new ConfigFileCorruptError(fileName, "IO_ERROR", detail);
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error(`[json-config] Invalid JSON in ${fileName}:`, err);
+    throw new ConfigFileCorruptError(fileName, "INVALID_JSON", detail);
+  }
+
+  if (Array.isArray(fallback)) {
+    if (!Array.isArray(parsed)) {
+      const gotType = parsed === null ? "null" : typeof parsed;
+      console.error(`[json-config] Expected array root in ${fileName}, got ${gotType}.`);
+      throw new ConfigFileCorruptError(
+        fileName,
+        "INVALID_ROOT_TYPE",
+        `Cần mảng JSON ([...]) nhưng đọc được kiểu '${gotType}'`
+      );
+    }
+  } else if (fallback !== null && typeof fallback === "object") {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const gotType = Array.isArray(parsed) ? "array" : parsed === null ? "null" : typeof parsed;
+      console.error(`[json-config] Expected object root in ${fileName}, got ${gotType}.`);
+      throw new ConfigFileCorruptError(
+        fileName,
+        "INVALID_ROOT_TYPE",
+        `Cần đối tượng JSON ({...}) nhưng đọc được kiểu '${gotType}'`
+      );
+    }
+  }
+
+  return parsed as T;
 }
 
 function writeJsonFile<T>(fileName: string, data: T): void {
   const filePath = resolveSafeConfigFilePath(fileName);
-  const tempPath = assertPathAllowed(`${filePath}.tmp`);
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf-8");
-  fs.renameSync(tempPath, filePath);
+  const tempSuffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+  const tempPath = assertPathAllowed(`${filePath}.${tempSuffix}.tmp`);
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf-8");
+    fs.renameSync(tempPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tempPath)) {
+        fs.unlinkSync(tempPath);
+      }
+    } catch {}
+    throw err;
+  }
 }
 
 // ==========================================

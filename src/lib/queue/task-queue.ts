@@ -27,6 +27,7 @@ export interface TaskDefinition<T = unknown> {
 
 interface InternalQueuedTask extends TaskDefinition {
   reject: (err: Error) => void;
+  historyItem: QueuedTaskItem;
 }
 
 export interface QueuedTaskItem {
@@ -128,6 +129,7 @@ export class SequentialTaskQueue {
       const wrappedTask: InternalQueuedTask = {
         ...task,
         reject,
+        historyItem,
         execute: async () => {
           try {
             historyItem.status = "RUNNING";
@@ -218,9 +220,8 @@ export class SequentialTaskQueue {
     this.queue = [];
 
     for (const item of pendingTasks) {
-      const hist = this.taskHistory.find((h) => h.id === item.id);
-      if (hist && hist.status === "PENDING") {
-        hist.status = "CANCELLED";
+      if (item.historyItem.status === "PENDING") {
+        item.historyItem.status = "CANCELLED";
       }
       try {
         item.reject(cancelError);
@@ -266,9 +267,8 @@ export class SequentialTaskQueue {
     this.queue = [];
 
     for (const item of pendingTasks) {
-      const hist = this.taskHistory.find((h) => h.id === item.id);
-      if (hist && hist.status === "PENDING") {
-        hist.status = "CANCELLED";
+      if (item.historyItem.status === "PENDING") {
+        item.historyItem.status = "CANCELLED";
       }
       try {
         item.reject(cancelError);
@@ -333,6 +333,37 @@ export class SequentialTaskQueue {
 
   public getStopEpoch(): number {
     return this.stopEpoch;
+  }
+
+  /**
+   * Returns shallow copies of the currently running task (if any) and every
+   * task currently pending in the FIFO queue (not truncated by `getStatus().tasks.slice(-50)`).
+   */
+  public getActiveAndQueuedTasks(): QueuedTaskItem[] {
+    const active: QueuedTaskItem[] = [];
+    if (this.currentRunningTask) {
+      active.push({ ...this.currentRunningTask });
+    }
+    for (const item of this.queue) {
+      active.push({ ...item.historyItem });
+    }
+    return active;
+  }
+
+  /**
+   * Directly inspects both `currentRunningTask` and the entire pending `queue`
+   * array so callers are never blinded when >= 50 tasks are queued behind a job.
+   */
+  public hasActiveOrQueuedTask(predicate: (item: QueuedTaskItem) => boolean): boolean {
+    if (this.currentRunningTask && predicate({ ...this.currentRunningTask })) {
+      return true;
+    }
+    for (const item of this.queue) {
+      if (predicate({ ...item.historyItem })) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public getStatus(): QueueStatus {
@@ -436,17 +467,21 @@ export function isSaveCommentsSessionRunning(classId: string, sessionId?: string
     }
   }
 
+  const matchesTask = (item?: QueuedTaskItem | null): boolean => {
+    if (!item || item.jobType !== "SAVE_COMMENTS") return false;
+    if (item.status !== "RUNNING" && item.status !== "PENDING") return false;
+    const itemClass = String(item.classId || "").trim().toUpperCase();
+    if (itemClass !== normClass) return false;
+    if (normSess && String(item.sessionId || "").trim() !== normSess) return false;
+    return true;
+  };
+
   try {
+    if (typeof taskQueue?.hasActiveOrQueuedTask === "function") {
+      return taskQueue.hasActiveOrQueuedTask(matchesTask);
+    }
     const status = taskQueue?.getStatus?.();
     if (!status) return false;
-    const matchesTask = (item?: QueuedTaskItem | null): boolean => {
-      if (!item || item.jobType !== "SAVE_COMMENTS") return false;
-      if (item.status !== "RUNNING" && item.status !== "PENDING") return false;
-      const itemClass = String(item.classId || "").trim().toUpperCase();
-      if (itemClass !== normClass) return false;
-      if (normSess && String(item.sessionId || "").trim() !== normSess) return false;
-      return true;
-    };
     if (matchesTask(status.currentTask)) return true;
     if (Array.isArray(status.tasks) && status.tasks.some((t) => matchesTask(t))) {
       return true;

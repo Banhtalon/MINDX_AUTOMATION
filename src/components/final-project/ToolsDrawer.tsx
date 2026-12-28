@@ -61,6 +61,8 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
     students,
     studentPortalAutoDrive,
     handleTogglePortalAutoDrive,
+    studentPortalAutoWeb,
+    handleTogglePortalAutoWeb,
     handleStartStudentPortal,
     togglingStudentPortal,
     handleStopStudentPortal,
@@ -353,6 +355,26 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   />
                   <span>Tự động Up Drive khi HS nộp</span>
                 </label>
+
+                {isWebClassOrProduct && (
+                  <label
+                    title="Tự động đẩy bài Web (HTML) lên kho GitHub Pages đã cấu hình ngay khi học sinh nộp qua Cổng thu bài (độc lập với Tự động Up Drive)"
+                    className="inline-flex items-center space-x-1.5 text-xs font-semibold cursor-pointer px-2.5 py-1.5 rounded-lg border-2 border-[#0f172a] bg-white text-[#0f172a] shadow-[2px_2px_0px_#0f172a] dark:border-[#475569] dark:bg-[#141f38] dark:text-[#f8fafc] dark:shadow-[2px_2px_0px_#020617]"
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="spck-portal-auto-web-checkbox"
+                      checked={Boolean(studentPortalAutoWeb)}
+                      disabled={isAnyOperationBusy || isSessionLoadLocked}
+                      onChange={(e) =>
+                        !isSessionLoadLocked &&
+                        handleTogglePortalAutoWeb(e.target.checked)
+                      }
+                      className="rounded border-[#0f172a] dark:border-slate-500 accent-blue-600"
+                    />
+                    <span>Tự đẩy Web khi HS nộp</span>
+                  </label>
+                )}
 
                 {!studentPortalRunning ? (
                   <button

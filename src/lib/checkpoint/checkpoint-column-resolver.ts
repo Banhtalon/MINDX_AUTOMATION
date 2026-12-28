@@ -294,8 +294,132 @@ export interface RubricLike {
   lessonKind?: "CHECKPOINT" | "HOMEWORK";
 }
 
+export interface RubricScopeValidationResult {
+  valid: boolean;
+  reason?: string;
+  resolvedLessonKind?: "CHECKPOINT" | "HOMEWORK";
+}
+
 export function isHomeworkRubricId(rubricId?: string | null): boolean {
   return /_HW_\d+$/i.test(String(rubricId || "").trim());
+}
+
+/**
+ * Deterministically infers a rubric's lesson kind (`CHECKPOINT` vs `HOMEWORK`).
+ * Returns `null` if `lessonKind` is an invalid non-empty value or contradicts a `*_HW_XX` rubricId.
+ */
+export function inferRubricLessonKind(
+  rubric: Partial<RubricLike> | null | undefined
+): "CHECKPOINT" | "HOMEWORK" | null {
+  if (!rubric || typeof rubric !== "object") return null;
+
+  const hasLessonKind = rubric.lessonKind !== undefined && rubric.lessonKind !== null;
+  if (hasLessonKind && typeof rubric.lessonKind !== "string") {
+    return null;
+  }
+  const rawKind = hasLessonKind ? String(rubric.lessonKind).trim().toUpperCase() : "";
+  const isHwId = isHomeworkRubricId(rubric.rubricId);
+
+  if (rawKind) {
+    if (rawKind !== "CHECKPOINT" && rawKind !== "HOMEWORK") {
+      return null;
+    }
+    if (rawKind === "CHECKPOINT" && isHwId) {
+      return null;
+    }
+    return rawKind as "CHECKPOINT" | "HOMEWORK";
+  }
+
+  if (isHwId) return "HOMEWORK";
+  const sessNum = Number(rubric.sessionNumber);
+  if (sessNum === 5 || sessNum === 9) {
+    return "CHECKPOINT";
+  }
+  if (Number.isInteger(sessNum) && sessNum >= 1) {
+    return "HOMEWORK";
+  }
+  return null;
+}
+
+/**
+ * Validates that a rubric strictly matches the target grading scope:
+ * course (`classCode` or `courseCode`), `sessionNumber`, and `lessonKind` (when specified).
+ */
+export function validateRubricMatchesTarget(
+  rubric: Partial<RubricLike> | null | undefined,
+  target: {
+    classCode?: string;
+    courseCode?: string;
+    sessionNumber: number;
+    lessonKind?: "CHECKPOINT" | "HOMEWORK";
+  }
+): RubricScopeValidationResult {
+  if (!rubric || typeof rubric !== "object") {
+    return { valid: false, reason: "Barem chấm điểm không hợp lệ." };
+  }
+
+  const rubricIdLabel = String(rubric.rubricId || "").trim();
+  const rubricCourse = String(rubric.courseCode || "").trim().toUpperCase();
+  const targetClass = String(target.classCode || "").trim().toUpperCase();
+  const targetCourse = String(target.courseCode || "").trim().toUpperCase();
+
+  if (!rubricCourse) {
+    return {
+      valid: false,
+      reason: `Barem '${rubricIdLabel}' thiếu mã khóa học (courseCode).`,
+    };
+  }
+
+  if (targetClass) {
+    if (!matchesCourseTokenPure(targetClass, rubricCourse)) {
+      return {
+        valid: false,
+        reason: `Barem '${rubricIdLabel}' thuộc khóa '${rubricCourse}', không khớp với lớp '${targetClass}'.`,
+      };
+    }
+  } else if (targetCourse) {
+    if (rubricCourse !== targetCourse) {
+      return {
+        valid: false,
+        reason: `Barem '${rubricIdLabel}' thuộc khóa '${rubricCourse}', không khớp với khóa '${targetCourse}'.`,
+      };
+    }
+  } else {
+    return {
+      valid: false,
+      reason: "Thiếu mã lớp (classCode) hoặc mã khóa học (courseCode) mục tiêu để đối chiếu Barem.",
+    };
+  }
+
+  const rubricSession = Number(rubric.sessionNumber);
+  const targetSession = Number(target.sessionNumber);
+  if (
+    !Number.isInteger(rubricSession) ||
+    !Number.isInteger(targetSession) ||
+    rubricSession !== targetSession
+  ) {
+    return {
+      valid: false,
+      reason: `Barem '${rubricIdLabel}' thuộc Buổi ${rubric.sessionNumber ?? "?"}, không khớp với Buổi ${target.sessionNumber}.`,
+    };
+  }
+
+  const resolvedKind = inferRubricLessonKind(rubric);
+  if (!resolvedKind) {
+    return {
+      valid: false,
+      reason: `Barem '${rubricIdLabel}' có loại bài (lessonKind) không hợp lệ hoặc mâu thuẫn với mã Barem.`,
+    };
+  }
+
+  if (target.lessonKind && resolvedKind !== target.lessonKind) {
+    return {
+      valid: false,
+      reason: `Barem '${rubricIdLabel}' thuộc loại '${resolvedKind}', không khớp với mục tiêu chấm '${target.lessonKind}' (Buổi ${targetSession}).`,
+    };
+  }
+
+  return { valid: true, resolvedLessonKind: resolvedKind };
 }
 
 /**
@@ -318,7 +442,8 @@ export function buildCanonicalRubricId(
 /**
  * Resolves the authoritative rubric for a class/course + session + lessonKind,
  * keeping full backward compatibility with legacy `<COURSE>_SESSION_XX` rubrics
- * while strictly isolating Homework 5/9 from Checkpoint CP1/CP2 (`_SESSION_05` / `_SESSION_09`).
+ * while strictly isolating Homework 5/9 from Checkpoint CP1/CP2 (`_SESSION_05` / `_SESSION_09`)
+ * and failing closed whenever an explicit `rubricId` does not exist or mismatches target scope.
  */
 export function resolveRubricForTarget<T extends RubricLike>(
   allRubrics: T[],
@@ -332,53 +457,57 @@ export function resolveRubricForTarget<T extends RubricLike>(
 ): T | null {
   if (!Array.isArray(allRubrics) || allRubrics.length === 0) return null;
 
-  const cleanRubricId = String(params.rubricId || "").trim();
-  if (cleanRubricId) {
-    const exactById = allRubrics.find((r) => r.rubricId === cleanRubricId);
-    if (exactById) return exactById;
-  }
-
   const classCode = String(params.classCode || "").trim().toUpperCase();
   const courseCode = String(params.courseCode || "").trim().toUpperCase();
   const sessionNumber = Number(params.sessionNumber);
+  const targetScope = {
+    classCode,
+    courseCode,
+    sessionNumber,
+    lessonKind: params.lessonKind,
+  };
+
+  const cleanRubricId = String(params.rubricId || "").trim();
+  if (cleanRubricId) {
+    const exactById = allRubrics.find((r) => r.rubricId === cleanRubricId);
+    if (!exactById) return null;
+    const scopeCheck = validateRubricMatchesTarget(exactById, targetScope);
+    return scopeCheck.valid ? exactById : null;
+  }
+
   const sorted = [...allRubrics].sort(
     (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
   );
 
-  const courseMatches = (r: T) =>
-    classCode
-      ? matchesCourseTokenPure(classCode, r.courseCode)
-      : Boolean(courseCode) && String(r.courseCode || "").trim().toUpperCase() === courseCode;
-
-  const sameCourseSession = sorted.filter(
-    (r) => courseMatches(r) && Number(r.sessionNumber) === sessionNumber
+  const matchingRubrics = sorted.filter(
+    (r) => validateRubricMatchesTarget(r, targetScope).valid
   );
-  if (sameCourseSession.length === 0) return null;
+  if (matchingRubrics.length === 0) return null;
 
-  const isHwRubric = (r: T) => r.lessonKind === "HOMEWORK" || isHomeworkRubricId(r.rubricId);
+  const isDedicatedHw = (r: T) => r.lessonKind === "HOMEWORK" || isHomeworkRubricId(r.rubricId);
   const isCpSessionNum = sessionNumber === 5 || sessionNumber === 9;
 
   if (params.lessonKind === "HOMEWORK") {
-    const dedicatedHw = sameCourseSession.find((r) => isHwRubric(r));
-    if (dedicatedHw) return dedicatedHw;
-    if (isCpSessionNum) {
-      // Never fall back to CP1/CP2 rubric (`_SESSION_05` / `_SESSION_09`) for regular Homework 5/9
-      return null;
-    }
-    const legacyRegular = sameCourseSession.find((r) => r.lessonKind !== "CHECKPOINT");
-    return legacyRegular || null;
+    return matchingRubrics.find((r) => isDedicatedHw(r)) || matchingRubrics[0] || null;
   }
 
   if (params.lessonKind === "CHECKPOINT") {
-    const cpRubric = sameCourseSession.find((r) => !isHwRubric(r));
-    return cpRubric || null;
+    return (
+      matchingRubrics.find((r) => r.lessonKind === "CHECKPOINT") ||
+      matchingRubrics[0] ||
+      null
+    );
   }
 
-  // Legacy unspecified lessonKind: preserve prior behavior (prefer non-HW on session 5/9)
+  // Legacy unspecified lessonKind: preserve prior behavior (prefer CHECKPOINT on session 5/9)
   if (isCpSessionNum) {
-    return sameCourseSession.find((r) => !isHwRubric(r)) || sameCourseSession[0] || null;
+    return (
+      matchingRubrics.find((r) => inferRubricLessonKind(r) === "CHECKPOINT") ||
+      matchingRubrics[0] ||
+      null
+    );
   }
-  return sameCourseSession.find((r) => isHwRubric(r)) || sameCourseSession[0] || null;
+  return matchingRubrics.find((r) => isDedicatedHw(r)) || matchingRubrics[0] || null;
 }
 
 /**

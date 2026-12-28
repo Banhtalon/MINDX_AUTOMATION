@@ -908,8 +908,21 @@ async function runIsolatedTsxScriptAsync(
     MINDX_LMS_CLASS_IDS_PATH: path.join(configDir, "lms_class_ids.json"),
   };
 
-  const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
-  const useDirectTsx = fs.existsSync(tsxCli);
+  const repoTsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
+  const scriptRealDir = (() => {
+    try {
+      return path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+    } catch {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  })();
+  const selfRepoTsxCli = path.resolve(scriptRealDir, "..", "node_modules", "tsx", "dist", "cli.mjs");
+  const tsxCli = fs.existsSync(repoTsxCli)
+    ? repoTsxCli
+    : fs.existsSync(selfRepoTsxCli)
+      ? selfRepoTsxCli
+      : "";
+  const useDirectTsx = Boolean(tsxCli);
 
   try {
     const result = await new Promise<{ ok: boolean; output: string }>((resolve) => {
@@ -971,22 +984,39 @@ export async function runCoreIsolatedTestSuites(
   repoRoot: string,
   suites: readonly string[] = CORE_ISOLATED_TEST_SUITES
 ): Promise<GateCheckResult> {
+  const totalRequired = suites.length;
+  if (totalRequired === 0) {
+    return {
+      id: "GATE-02C",
+      name: "Core & Feature Isolated Test Suites",
+      status: "FAIL",
+      detail: "0 required isolated test suites configured (refusing fail-open PASS).",
+    };
+  }
+
   const presentSuites: string[] = [];
   const absentSuites: string[] = [];
   for (const rel of suites) {
-    if (fs.existsSync(path.join(repoRoot, rel))) {
+    const fullPath = path.join(repoRoot, rel);
+    let isFile = false;
+    try {
+      isFile = fs.statSync(fullPath).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (isFile) {
       presentSuites.push(rel);
     } else {
       absentSuites.push(rel);
     }
   }
 
-  if (presentSuites.length === 0) {
+  if (absentSuites.length > 0) {
     return {
       id: "GATE-02C",
       name: "Core & Feature Isolated Test Suites",
-      status: "PASS",
-      detail: `0/${suites.length} optional isolated suites present in workspace.`,
+      status: "FAIL",
+      detail: `Missing ${absentSuites.length}/${totalRequired} required isolated suite(s) (${presentSuites.length}/${totalRequired} present): ${absentSuites.join(", ")}.`,
     };
   }
 
@@ -1006,10 +1036,6 @@ export async function runCoreIsolatedTestSuites(
 
   const failed = results.filter((r) => !r.ok);
   const totalElapsedMs = results.reduce((sum, r) => sum + r.elapsedMs, 0);
-  const absentNote =
-    absentSuites.length > 0
-      ? ` (not present yet: ${absentSuites.map((s) => path.basename(s)).join(", ")})`
-      : "";
 
   if (failed.length > 0) {
     const failSummary = failed
@@ -1019,7 +1045,7 @@ export async function runCoreIsolatedTestSuites(
       id: "GATE-02C",
       name: "Core & Feature Isolated Test Suites",
       status: "FAIL",
-      detail: `${failed.length}/${presentSuites.length} isolated suite(s) failed: ${failSummary}`,
+      detail: `${failed.length}/${totalRequired} required isolated suite(s) failed: ${failSummary}`,
     };
   }
 
@@ -1027,7 +1053,7 @@ export async function runCoreIsolatedTestSuites(
     id: "GATE-02C",
     name: "Core & Feature Isolated Test Suites",
     status: "PASS",
-    detail: `${presentSuites.length}/${presentSuites.length} isolated suites PASS (MINDX_DISABLE_SCHEDULER=1, os.tmpdir(), cum ${totalElapsedMs}ms): ${presentSuites.map((s) => path.basename(s)).join(", ")}${absentNote}.`,
+    detail: `${presentSuites.length}/${totalRequired} isolated suites PASS (MINDX_DISABLE_SCHEDULER=1, os.tmpdir(), cum ${totalElapsedMs}ms): ${presentSuites.map((s) => path.basename(s)).join(", ")}.`,
   };
 }
 

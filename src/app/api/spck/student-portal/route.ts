@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { type SpckSessionSlotNumber } from "@/lib/db/sqlite";
+import {
+  isValidGithubHttpsRepoUrl,
+  normalizeGithubRepoUrl,
+} from "@/lib/github/spck-web-deployer";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { studentPortalManager } from "@/lib/student-portal/student-portal-server";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
@@ -100,6 +104,34 @@ export async function POST(req: Request) {
       });
     }
 
+    if (action === "toggle_auto_web") {
+      const enabled = Boolean(body?.autoDeployWeb);
+      const rawWebRepoUrl = String(body?.webRepoUrl || "").trim();
+      let safeWebRepoUrl: string | undefined;
+      if (rawWebRepoUrl) {
+        if (isValidGithubHttpsRepoUrl(rawWebRepoUrl)) {
+          safeWebRepoUrl = normalizeGithubRepoUrl(rawWebRepoUrl);
+        } else if (enabled) {
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                "Đường dẫn GitHub Repository không hợp lệ (chỉ chấp nhận https://github.com/<owner>/<repo>).",
+            },
+            { status: 400 }
+          );
+        }
+      }
+      const portalStatus = studentPortalManager.setAutoDeployWeb(
+        enabled,
+        safeWebRepoUrl
+      );
+      return NextResponse.json({
+        success: true,
+        portalStatus,
+      });
+    }
+
     if (action === "restore_backup") {
       const studentId = String(body?.studentId || "").trim();
       if (!classId || !studentId) {
@@ -136,12 +168,33 @@ export async function POST(req: Request) {
       );
     }
 
+    const autoDeployWeb =
+      typeof body?.autoDeployWeb === "boolean" ? body.autoDeployWeb : false;
+    const rawWebRepoUrl = String(body?.webRepoUrl || "").trim();
+    let safeWebRepoUrl: string | undefined;
+    if (rawWebRepoUrl) {
+      if (isValidGithubHttpsRepoUrl(rawWebRepoUrl)) {
+        safeWebRepoUrl = normalizeGithubRepoUrl(rawWebRepoUrl);
+      } else if (autoDeployWeb) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Đường dẫn GitHub Repository không hợp lệ (chỉ chấp nhận https://github.com/<owner>/<repo>).",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     const portalStatus = await studentPortalManager.startPortal({
       classId,
       folderPath: String(body?.folderPath || "").trim() || undefined,
       driveFolderUrl: String(body?.driveFolderUrl || "").trim() || undefined,
       autoUploadDrive:
         typeof body?.autoUploadDrive === "boolean" ? body.autoUploadDrive : false,
+      autoDeployWeb,
+      webRepoUrl: safeWebRepoUrl,
       sessionNumber: sessionSlot,
       requireTeacherConfirmation:
         body?.requireTeacherConfirmation === true ? true : false,

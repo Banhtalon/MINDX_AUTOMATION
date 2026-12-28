@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import {
+  ConfigFileCorruptError,
   getCoursesSyllabus,
   getGradingRubrics,
   getQuickTags,
@@ -17,6 +18,7 @@ import {
   type QuickTagCategory,
   type ZaloTemplate,
 } from "@/lib/db/json-config";
+import { isHomeworkRubricId } from "@/lib/checkpoint/checkpoint-column-resolver";
 import { getDefaultCheckpointSessions } from "@/lib/quick-tags";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
@@ -190,6 +192,17 @@ export async function GET(req: Request) {
       updatedAtBySection,
     });
   } catch (err) {
+    if (err instanceof ConfigFileCorruptError) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CONFIG_FILE_CORRUPT",
+          fileName: err.fileName,
+          error: sanitizeErrorMessage(err),
+        },
+        { status: 500 }
+      );
+    }
     return NextResponse.json(
       {
         success: false,
@@ -593,6 +606,41 @@ export async function POST(req: Request) {
           );
         }
 
+        let lessonKind: GradingRubric["lessonKind"];
+        if (rawRubric.lessonKind !== undefined && rawRubric.lessonKind !== null) {
+          if (typeof rawRubric.lessonKind !== "string") {
+            return NextResponse.json(
+              {
+                success: false,
+                error: `Loại bài chấm (lessonKind) của Barem '${rubricId}' phải là chuỗi 'CHECKPOINT' hoặc 'HOMEWORK'.`,
+              },
+              { status: 400 }
+            );
+          }
+          const normalizedKind = rawRubric.lessonKind.trim().toUpperCase();
+          if (normalizedKind !== "") {
+            if (normalizedKind !== "CHECKPOINT" && normalizedKind !== "HOMEWORK") {
+              return NextResponse.json(
+                {
+                  success: false,
+                  error: `Loại bài chấm (lessonKind='${rawRubric.lessonKind}') của Barem '${rubricId}' không hợp lệ. Chỉ chấp nhận 'CHECKPOINT' hoặc 'HOMEWORK'.`,
+                },
+                { status: 400 }
+              );
+            }
+            if (normalizedKind === "CHECKPOINT" && isHomeworkRubricId(rubricId)) {
+              return NextResponse.json(
+                {
+                  success: false,
+                  error: `Barem '${rubricId}' mang hậu tố bài tập về nhà (_HW_) nhưng lại gắn loại 'CHECKPOINT'.`,
+                },
+                { status: 400 }
+              );
+            }
+            lessonKind = normalizedKind;
+          }
+        }
+
         const rubricIdKey = rubricId.toUpperCase();
         if (seenRubricIds.has(rubricIdKey)) {
           return NextResponse.json(
@@ -705,6 +753,7 @@ export async function POST(req: Request) {
           rubricId,
           courseCode,
           sessionNumber,
+          ...(lessonKind ? { lessonKind } : {}),
           assignmentTitle,
           assignmentPrompt,
           maxTotalScore,
@@ -967,6 +1016,17 @@ export async function POST(req: Request) {
       { status: 400 }
     );
   } catch (err) {
+    if (err instanceof ConfigFileCorruptError) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CONFIG_FILE_CORRUPT",
+          fileName: err.fileName,
+          error: sanitizeErrorMessage(err),
+        },
+        { status: 500 }
+      );
+    }
     return NextResponse.json(
       {
         success: false,

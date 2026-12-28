@@ -32,7 +32,10 @@ import {
   studentRepo,
   type SpckSessionNumber,
 } from "../db/sqlite";
-import { SpckWebDeployer } from "../github/spck-web-deployer";
+import {
+  resolveDefaultSpckWebRepoUrl,
+  SpckWebDeployer,
+} from "../github/spck-web-deployer";
 import { captureClassAppScreenshotsAndSelectThumbnails } from "../local-files/spck-app-screenshotter";
 import {
   buildAutoSuggestedSpckBaseTitle,
@@ -87,6 +90,8 @@ export interface StudentPortalStatus {
   rootFolderPath: string;
   driveFolderUrl: string;
   autoUploadDrive: boolean;
+  autoDeployWeb: boolean;
+  webRepoUrl: string;
   sessionToken: string;
   port: number;
   localUrl: string;
@@ -104,8 +109,14 @@ export interface StartStudentPortalOptions {
   folderPath?: string;
   driveFolderUrl?: string;
   autoUploadDrive?: boolean;
+  autoDeployWeb?: boolean;
+  webRepoUrl?: string;
   requireTeacherConfirmation?: boolean;
   sessionNumber?: SpckSessionNumber;
+}
+
+function resolveDefaultPortalDriveFolderUrl(): string {
+  return process.env.SPCK_DRIVE_FOLDER_URL?.trim() || DEFAULT_SPCK_DRIVE_FOLDER_URL;
 }
 
 interface IncomingStudentFilePayload {
@@ -1213,8 +1224,12 @@ class StudentPortalManager {
   private classId = "";
   private className = "";
   private rootFolderPath = "";
-  private driveFolderUrl = DEFAULT_SPCK_DRIVE_FOLDER_URL;
+  private driveFolderUrl = resolveDefaultPortalDriveFolderUrl();
+  private hasCustomDriveFolderUrl = false;
   private autoUploadDrive = false;
+  private autoDeployWeb = false;
+  private webRepoUrl = resolveDefaultSpckWebRepoUrl();
+  private hasCustomWebRepoUrl = false;
   private requireTeacherConfirmation = true;
   private activeSessionNumber: SpckSessionNumber = 12;
   private sessionToken = "";
@@ -1237,7 +1252,10 @@ class StudentPortalManager {
         running: boolean;
         pendingRerun: boolean;
         driveFolderUrl: string;
+        webRepoUrl: string;
         runFullAutoPrep?: boolean;
+        runAutoUploadDrive?: boolean;
+        runAutoDeployWeb?: boolean;
       }
     >();
 
@@ -1264,6 +1282,15 @@ class StudentPortalManager {
     const primaryShareUrl =
       this.publicTunnelUrl || this.lanUrl || this.localUrl || "";
 
+    const effectiveDriveFolderUrl =
+      this.isRunning || this.hasCustomDriveFolderUrl
+        ? this.driveFolderUrl
+        : resolveDefaultPortalDriveFolderUrl();
+    const effectiveWebRepoUrl =
+      this.isRunning || this.hasCustomWebRepoUrl
+        ? this.webRepoUrl
+        : resolveDefaultSpckWebRepoUrl();
+
     return {
       isRunning:
         this.isRunning &&
@@ -1274,8 +1301,10 @@ class StudentPortalManager {
       classId: this.classId,
       className: this.className,
       rootFolderPath: this.rootFolderPath,
-      driveFolderUrl: this.driveFolderUrl,
+      driveFolderUrl: effectiveDriveFolderUrl,
       autoUploadDrive: this.autoUploadDrive,
+      autoDeployWeb: this.autoDeployWeb,
+      webRepoUrl: effectiveWebRepoUrl,
       sessionToken: this.sessionToken,
       port: this.port,
       localUrl: this.localUrl,
@@ -1293,6 +1322,17 @@ class StudentPortalManager {
     this.autoUploadDrive = Boolean(enabled);
     if (driveFolderUrl && driveFolderUrl.trim()) {
       this.driveFolderUrl = driveFolderUrl.trim();
+      this.hasCustomDriveFolderUrl = true;
+    }
+    this.bumpStateVersion();
+    return this.getStatus();
+  }
+
+  public setAutoDeployWeb(enabled: boolean, webRepoUrl?: string): StudentPortalStatus {
+    this.autoDeployWeb = Boolean(enabled);
+    if (webRepoUrl && webRepoUrl.trim()) {
+      this.webRepoUrl = webRepoUrl.trim();
+      this.hasCustomWebRepoUrl = true;
     }
     this.bumpStateVersion();
     return this.getStatus();
@@ -1338,6 +1378,7 @@ class StudentPortalManager {
       let changed = false;
       if (options.driveFolderUrl?.trim() && this.driveFolderUrl !== options.driveFolderUrl.trim()) {
         this.driveFolderUrl = options.driveFolderUrl.trim();
+        this.hasCustomDriveFolderUrl = true;
         changed = true;
       }
       if (
@@ -1345,6 +1386,18 @@ class StudentPortalManager {
         this.autoUploadDrive !== options.autoUploadDrive
       ) {
         this.autoUploadDrive = options.autoUploadDrive;
+        changed = true;
+      }
+      if (
+        typeof options.autoDeployWeb === "boolean" &&
+        this.autoDeployWeb !== options.autoDeployWeb
+      ) {
+        this.autoDeployWeb = options.autoDeployWeb;
+        changed = true;
+      }
+      if (options.webRepoUrl?.trim() && this.webRepoUrl !== options.webRepoUrl.trim()) {
+        this.webRepoUrl = options.webRepoUrl.trim();
+        this.hasCustomWebRepoUrl = true;
         changed = true;
       }
       if (
@@ -1377,9 +1430,15 @@ class StudentPortalManager {
     this.className = sessions[0]?.className || normalizedClassId;
     this.rootFolderPath = safeRootDir;
     this.driveFolderUrl =
-      options.driveFolderUrl?.trim() || DEFAULT_SPCK_DRIVE_FOLDER_URL;
+      options.driveFolderUrl?.trim() || resolveDefaultPortalDriveFolderUrl();
+    this.hasCustomDriveFolderUrl = Boolean(options.driveFolderUrl?.trim());
     this.autoUploadDrive =
       typeof options.autoUploadDrive === "boolean" ? options.autoUploadDrive : false;
+    this.autoDeployWeb =
+      typeof options.autoDeployWeb === "boolean" ? options.autoDeployWeb : false;
+    this.webRepoUrl =
+      options.webRepoUrl?.trim() || resolveDefaultSpckWebRepoUrl();
+    this.hasCustomWebRepoUrl = Boolean(options.webRepoUrl?.trim());
     this.requireTeacherConfirmation =
       typeof options.requireTeacherConfirmation === "boolean"
         ? options.requireTeacherConfirmation
@@ -1435,6 +1494,8 @@ class StudentPortalManager {
     const wasRunning = this.isRunning || Boolean(this.server);
     this.portalGeneration++;
     this.isRunning = false;
+    this.hasCustomDriveFolderUrl = false;
+    this.hasCustomWebRepoUrl = false;
     this.tunnelStatus = "STOPPED";
     this.publicTunnelUrl = null;
     if (wasRunning) {
@@ -1859,6 +1920,7 @@ class StudentPortalManager {
           classId: this.classId,
           className: this.className,
           autoUploadDrive: this.autoUploadDrive,
+          autoDeployWeb: this.autoDeployWeb,
           students: studentItems,
         })
       );
@@ -2870,7 +2932,7 @@ class StudentPortalManager {
             )} KB) vào ${canonicalStudentFolder} (chờ giáo viên xác nhận).`
           : `[StudentPortal] Học viên ${student.fullName} (${student.studentId}) đã nộp ${writtenFilesCount} file (${Math.round(
               totalRawBytes / 1024
-            )} KB) vào ${canonicalStudentFolder} — tự động chạy chuẩn bị ảnh/Web/Drive.`,
+            )} KB) vào ${canonicalStudentFolder} — tự động chạy chuẩn bị ảnh${this.autoDeployWeb ? "/Web" : ""}${this.autoUploadDrive ? "/Drive" : ""}.`,
       });
 
       if (shouldRunAutoPrep) {
@@ -2878,7 +2940,7 @@ class StudentPortalManager {
           activeClassId,
           student.studentId,
           this.driveFolderUrl,
-          { runFullAutoPrep: true }
+          { runFullAutoPrep: true, webRepoUrl: this.webRepoUrl }
         ).catch(() => {});
       }
 
@@ -3074,9 +3136,11 @@ class StudentPortalManager {
     const normalizedStudentId = String(studentId || "").trim();
     this.clearUnconfirmedSubmission(normalizedClassId, normalizedStudentId);
     const sub = this.submissions.get(normalizedStudentId);
+    const shouldQueueDrive = this.autoUploadDrive;
+    const shouldQueueWeb = this.autoDeployWeb && isWebOrCsGithubTrack(normalizedClassId);
     if (
       !this.isRunning ||
-      !this.autoUploadDrive ||
+      (!shouldQueueDrive && !shouldQueueWeb) ||
       !normalizedClassId ||
       !normalizedStudentId ||
       this.classId !== normalizedClassId ||
@@ -3084,13 +3148,22 @@ class StudentPortalManager {
     ) {
       return;
     }
-    if (sub && sub.driveStatus === "IDLE") {
-      sub.driveStatus = "QUEUED";
-      this.bumpStateVersion();
+    const canQueueDriveNow =
+      shouldQueueDrive && sub !== undefined && sub.driveStatus === "IDLE";
+    if (sub && (canQueueDriveNow || shouldQueueWeb)) {
+      if (canQueueDriveNow) {
+        sub.driveStatus = "QUEUED";
+        this.bumpStateVersion();
+      }
       this.uploadSingleStudentToDriveInBackground(
         normalizedClassId,
         normalizedStudentId,
-        this.driveFolderUrl
+        this.driveFolderUrl,
+        {
+          runAutoUploadDrive: canQueueDriveNow,
+          runAutoDeployWeb: shouldQueueWeb,
+          webRepoUrl: this.webRepoUrl,
+        }
       ).catch(() => {});
     }
   }
@@ -3339,18 +3412,36 @@ class StudentPortalManager {
     classId: string,
     studentId: string,
     driveFolderUrl: string,
-    options?: { runFullAutoPrep?: boolean }
+    options?: {
+      runFullAutoPrep?: boolean;
+      runAutoUploadDrive?: boolean;
+      runAutoDeployWeb?: boolean;
+      webRepoUrl?: string;
+    }
   ): Promise<void> {
     const stateKey = `${classId}::${studentId}`;
+    const targetWebRepoUrl =
+      options?.webRepoUrl?.trim() || this.webRepoUrl || resolveDefaultSpckWebRepoUrl();
+    const requestRunDrive =
+      typeof options?.runAutoUploadDrive === "boolean"
+        ? options.runAutoUploadDrive
+        : true;
     const existingState = this.driveUploadStateByStudent.get(stateKey);
     if (existingState?.running) {
       existingState.pendingRerun = true;
       existingState.driveFolderUrl = driveFolderUrl;
+      existingState.webRepoUrl = targetWebRepoUrl;
       if (options?.runFullAutoPrep) {
         existingState.runFullAutoPrep = true;
       }
+      if (requestRunDrive) {
+        existingState.runAutoUploadDrive = true;
+      }
+      if (options?.runAutoDeployWeb) {
+        existingState.runAutoDeployWeb = true;
+      }
       const sub = this.submissions.get(studentId);
-      if (sub && this.autoUploadDrive) {
+      if (sub && this.autoUploadDrive && requestRunDrive) {
         sub.driveStatus = "UPLOADING";
         sub.driveError = undefined;
         this.bumpStateVersion();
@@ -3362,7 +3453,10 @@ class StudentPortalManager {
       running: true,
       pendingRerun: false,
       driveFolderUrl,
+      webRepoUrl: targetWebRepoUrl,
       runFullAutoPrep: Boolean(options?.runFullAutoPrep),
+      runAutoUploadDrive: requestRunDrive,
+      runAutoDeployWeb: Boolean(options?.runAutoDeployWeb),
     };
     this.driveUploadStateByStudent.set(stateKey, state);
     const startGen = this.portalGeneration;
@@ -3371,7 +3465,11 @@ class StudentPortalManager {
       while (true) {
         state.pendingRerun = false;
         const currentDriveFolderUrl = state.driveFolderUrl;
+        const currentWebRepoUrl = state.webRepoUrl || this.webRepoUrl || resolveDefaultSpckWebRepoUrl();
         const runFullAutoPrep = Boolean(state.runFullAutoPrep);
+        const runAutoUploadDrive = Boolean(state.runAutoUploadDrive);
+        const shouldRunDriveThisPass = runAutoUploadDrive && this.autoUploadDrive;
+        const runAutoDeployWeb = Boolean(state.runAutoDeployWeb);
         const targetSession = this.activeSessionNumber;
         const prePrepRec = spckUploadRepo.findOne(classId, studentId);
         const prePrepDigestInfo = prePrepRec?.localFolderPath
@@ -3409,8 +3507,12 @@ class StudentPortalManager {
         }
 
         // 2. Auto-deploy to GitHub Pages for Web (JSB/JSA/JSI) and CS (CSA/CSI) when `.html` exists
-        //    (only when `autoUploadDrive` is enabled; in classroom fast-intake mode, batch sync runs on Close & Sync)
-        if (runFullAutoPrep && this.autoUploadDrive && isWebOrCsGithubTrack(classId)) {
+        //    (strictly decoupled from `autoUploadDrive`: runs ONLY when `this.autoDeployWeb` is explicitly enabled)
+        if (
+          (runFullAutoPrep || runAutoDeployWeb) &&
+          this.autoDeployWeb &&
+          isWebOrCsGithubTrack(classId)
+        ) {
           try {
             const webRes = await SequentialTaskQueue.getInstance().enqueue({
               id: `portal_web_${classId}_${studentId}_${Date.now()}`,
@@ -3420,6 +3522,7 @@ class StudentPortalManager {
               execute: async () =>
                 SpckWebDeployer.deployClassWebSpckToGithubPages({
                   classId,
+                  repoUrl: currentWebRepoUrl || undefined,
                   studentIds: [studentId],
                   sessionNumber: targetSession,
                   syncAllUnverifiedSessions: true,
@@ -3437,7 +3540,7 @@ class StudentPortalManager {
         }
 
         // 3. Auto-upload versioned `.zip` bundle (+ standalone Slide/Video) to Google Drive
-        if (!this.autoUploadDrive) {
+        if (!shouldRunDriveThisPass) {
           this.syncStudentUnverifiedSessionDrafts(classId, studentId, undefined, 1);
           this.bumpStateVersion();
         } else {
@@ -3511,7 +3614,7 @@ class StudentPortalManager {
               ? computeStudentFolderContentDigest(latestRec.localFolderPath)
               : null;
             const driveDigestVerified =
-              !this.autoUploadDrive ||
+              !shouldRunDriveThisPass ||
               Boolean(
                 postDigestInfo?.digest &&
                   latestRec.lastPreppedFolderDigest === postDigestInfo.digest

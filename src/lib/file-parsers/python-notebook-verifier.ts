@@ -19,6 +19,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import AdmZip from "adm-zip";
 import { assertPathAllowed } from "../security/path-allowlist";
+import { resolveConfigDir } from "../db/json-config";
 import { detectExtensionForExtensionlessBuffer } from "./code-reader";
 
 const MAX_SANDBOX_TIMEOUT_MS = 6000;
@@ -473,20 +474,20 @@ export function resolveRubricDatasetFiles(
   if (!isValidSafeRubricId(rubricId)) return [];
   const safeId = String(rubricId).trim();
   try {
-    const configRoot = process.env.MINDX_CONFIG_DIR?.trim()
-      ? path.resolve(process.cwd(), process.env.MINDX_CONFIG_DIR.trim())
-      : path.resolve(process.cwd(), "data", "config");
-    const datasetsBase = path.resolve(configRoot, "checkpoint-datasets");
+    const configRoot = assertPathAllowed(resolveConfigDir());
+    const datasetsBase = assertPathAllowed(path.resolve(configRoot, "checkpoint-datasets"));
     const candidateDir = path.resolve(datasetsBase, safeId);
-    if (
-      !candidateDir
-        .toLowerCase()
-        .startsWith((datasetsBase + path.sep).toLowerCase())
-    ) {
+    const normBase =
+      process.platform === "win32" ? datasetsBase.toLowerCase() : datasetsBase;
+    const normCandidate =
+      process.platform === "win32" ? candidateDir.toLowerCase() : candidateDir;
+    if (!normCandidate.startsWith(normBase + path.sep)) {
       return [];
     }
     const dsDir = assertPathAllowed(candidateDir);
-    if (!fs.existsSync(dsDir) || !fs.statSync(dsDir).isDirectory()) return [];
+    if (!fs.existsSync(dsDir)) return [];
+    const dsStat = fs.lstatSync(dsDir);
+    if (!dsStat.isDirectory() || dsStat.isSymbolicLink()) return [];
 
     const out: Array<{ fileName: string; buffer: Buffer }> = [];
     for (const entry of fs.readdirSync(dsDir)) {

@@ -180,6 +180,7 @@ export default function FinalProjectPage() {
   const [studentPortalTunnelProvider, setStudentPortalTunnelProvider] =
     useState<string>("");
   const [studentPortalAutoDrive, setStudentPortalAutoDrive] = useState<boolean>(false);
+  const [studentPortalAutoWeb, setStudentPortalAutoWeb] = useState<boolean>(false);
   const [studentPortalSubmissions, setStudentPortalSubmissions] = useState<
     Array<{
       studentId: string;
@@ -4482,6 +4483,8 @@ export default function FinalProjectPage() {
           setStudentPortalTunnelProvider,
           studentPortalAutoDrive,
           setStudentPortalAutoDrive,
+          studentPortalAutoWeb,
+          setStudentPortalAutoWeb,
           studentPortalSubmissions,
           setStudentPortalSubmissions,
           togglingStudentPortal,

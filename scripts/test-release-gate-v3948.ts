@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  CORE_ISOLATED_TEST_SUITES,
   auditApiRoutesAndClientSecrets,
   auditFixtureVault,
   compareProtectedHashSnapshots,
@@ -22,6 +23,7 @@ import {
   evaluateScopeAlignment,
   parseCliArgs,
   parseYamlFrontmatter,
+  runCoreIsolatedTestSuites,
   snapshotProtectedHashes,
   validateRuleAndSkillConfig,
   validateRuleLoadingEvidence,
@@ -160,10 +162,15 @@ function formatGateCliFailure(
     .join(" | ");
 }
 
-function run() {
+async function run() {
   let passed = 0;
   const check = (name: string, fn: () => void) => {
     fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  };
+  const checkAsync = async (name: string, fn: () => Promise<void>) => {
+    await fn();
     passed++;
     console.log(`  PASS  ${name}`);
   };
@@ -501,7 +508,69 @@ function run() {
     }
   });
 
-  console.log(`\n✅ PASS ${passed}/6 Release Verification Gate tests.`);
+  await checkAsync("[RG-07] GATE-02C runCoreIsolatedTestSuites fails closed on missing/failing suites (0/7, 6/7, 1-fail -> FAIL; 7/7 -> PASS)", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rg07-"));
+    try {
+      const total = CORE_ISOLATED_TEST_SUITES.length;
+      const writeStubs = (dir: string, suites: readonly string[], failing?: string) => {
+        for (const rel of suites) {
+          const full = path.join(dir, rel);
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(
+            full,
+            failing === rel
+              ? `console.error("RG07_FAIL_${path.basename(rel)}"); process.exit(1);\n`
+              : `console.log("RG07_OK_${path.basename(rel)}"); process.exit(0);\n`,
+            "utf8"
+          );
+        }
+      };
+
+      // 0/7 missing -> FAIL naming all missing suites
+      const emptyDir = path.join(tmp, "empty");
+      fs.mkdirSync(emptyDir, { recursive: true });
+      const resZero = await runCoreIsolatedTestSuites(emptyDir);
+      assert.equal(resZero.status, "FAIL", `0/${total} MUST FAIL, got ${resZero.status}: ${resZero.detail}`);
+      for (const s of CORE_ISOLATED_TEST_SUITES) {
+        assert.ok(resZero.detail.includes(path.basename(s)), `0/${total} detail must list ${path.basename(s)}`);
+      }
+
+      // 6/7 partial -> FAIL naming the missing suite
+      const partialDir = path.join(tmp, "partial");
+      fs.mkdirSync(partialDir, { recursive: true });
+      const omitted = CORE_ISOLATED_TEST_SUITES[total - 1];
+      writeStubs(partialDir, CORE_ISOLATED_TEST_SUITES.slice(0, total - 1));
+      const resPartial = await runCoreIsolatedTestSuites(partialDir);
+      assert.equal(resPartial.status, "FAIL", `6/${total} MUST FAIL, got ${resPartial.status}: ${resPartial.detail}`);
+      assert.ok(resPartial.detail.includes(path.basename(omitted)), `6/${total} detail must list ${path.basename(omitted)}`);
+      assert.ok(resPartial.detail.includes(`/${total}`), `6/${total} detail must show denominator /${total}`);
+
+      // 7/7 passing -> PASS
+      const fullDir = path.join(tmp, "full-pass");
+      fs.mkdirSync(fullDir, { recursive: true });
+      writeStubs(fullDir, CORE_ISOLATED_TEST_SUITES);
+      const resFull = await runCoreIsolatedTestSuites(fullDir);
+      assert.equal(resFull.status, "PASS", `7/${total} MUST PASS, got ${resFull.status}: ${resFull.detail}`);
+      assert.ok(resFull.detail.includes(`${total}/${total}`), `7/${total} detail must show ${total}/${total}`);
+
+      // 7/7 with 1 failing suite -> FAIL
+      const failDir = path.join(tmp, "full-fail");
+      fs.mkdirSync(failDir, { recursive: true });
+      const broken = CORE_ISOLATED_TEST_SUITES[1];
+      writeStubs(failDir, CORE_ISOLATED_TEST_SUITES, broken);
+      const resFail = await runCoreIsolatedTestSuites(failDir);
+      assert.equal(resFail.status, "FAIL", `Failing suite MUST FAIL, got ${resFail.status}: ${resFail.detail}`);
+      assert.ok(resFail.detail.includes(path.basename(broken)), `Failing detail must list ${path.basename(broken)}`);
+      assert.ok(resFail.detail.includes(`1/${total}`), `Failing detail must show 1/${total}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  console.log(`\n✅ PASS ${passed}/7 Release Verification Gate tests.`);
 }
 
-run();
+run().catch((err) => {
+  console.error("❌ Release Verification Gate test suite failed:", err);
+  process.exit(1);
+});

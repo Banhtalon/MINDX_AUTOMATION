@@ -44,6 +44,7 @@ package-lock.json.bak
 /data/config/gxgames_guest_licence.plist
 /data/config/admin_auto_sync_schedule.json
 /data/config/outbound_dispatch_guard.json
+/data/config/spck-web-slug-maps/
 /data/config/*.tmp
 
 # Environment variables & secrets

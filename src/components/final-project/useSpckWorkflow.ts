@@ -106,6 +106,81 @@ export {
   updateSpckRowInList,
 };
 
+export const DEFAULT_SPCK_DRIVE_FOLDER_URL_UI =
+  "https://drive.google.com/drive/folders/1Xl8OZ7i1bOKf7000xbUBYLPcxVb2qvRD";
+
+export const DEFAULT_SPCK_WEB_REPO_URL_UI =
+  "https://github.com/Banhtalon/WEB_PRODUCT_SHOW.git";
+
+export const DEFAULT_SPCK_WEB_PAGES_BASE_URL_UI =
+  "https://banhtalon.github.io/WEB_PRODUCT_SHOW";
+
+/**
+ * Client-side counterpart of `deriveGithubPagesBaseUrl` (matches server normalization 100%).
+ * Preserves dots in repository names (e.g., `school.web.git` -> `https://org.github.io/school.web`),
+ * strips only trailing `.git` and trailing `/`, and handles `<owner>.github.io` user/org root repos.
+ */
+export function deriveGithubPagesBaseUrlClient(repoUrl: string): string {
+  const trimmed = String(repoUrl || "").trim();
+  const withoutQuery = trimmed.split(/[?#]/)[0].replace(/\/+$/, "");
+  const match = withoutQuery.match(
+    /(?:^|\/\/|@)(?:www\.)?github\.com[:/]([^/\s]+)\/([^/\s]+)$/i
+  );
+  if (!match) {
+    return DEFAULT_SPCK_WEB_PAGES_BASE_URL_UI;
+  }
+  const owner = match[1].trim().toLowerCase();
+  let repo = match[2].trim();
+  if (/\.git$/i.test(repo)) {
+    repo = repo.slice(0, -4);
+  }
+  if (!owner || !repo || owner === "." || owner === ".." || repo === "." || repo === "..") {
+    return DEFAULT_SPCK_WEB_PAGES_BASE_URL_UI;
+  }
+  if (repo.toLowerCase() === `${owner}.github.io`) {
+    return `https://${owner}.github.io`;
+  }
+  return `https://${owner}.github.io/${repo}`;
+}
+
+export function isUrlForTargetGithubPagesClient(
+  rawUrl: string,
+  targetRepoUrl: string,
+  classId: string
+): boolean {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  if (!normalizedClassId) return false;
+  const pagesBaseUrl = deriveGithubPagesBaseUrlClient(
+    targetRepoUrl || DEFAULT_SPCK_WEB_REPO_URL_UI
+  );
+  try {
+    const parsedLink = new URL(String(rawUrl || "").trim());
+    const parsedBase = new URL(pagesBaseUrl);
+    if (parsedLink.origin !== parsedBase.origin) {
+      return false;
+    }
+    const basePath = parsedBase.pathname.replace(/\/+$/, "");
+    const expectedPrefix = `${basePath}/${encodeURIComponent(normalizedClassId)}/`;
+    return (
+      parsedLink.pathname.startsWith(expectedPrefix) &&
+      parsedLink.pathname.length > expectedPrefix.length
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function hasRelatedLinkForTargetGithubPages(
+  relatedLinksText: string,
+  targetRepoUrl: string,
+  classId: string
+): boolean {
+  const links = parseRelatedLinksFromText(relatedLinksText || "");
+  return links.some((link) =>
+    isUrlForTargetGithubPagesClient(link.url, targetRepoUrl, classId)
+  );
+}
+
 export function mergePortalRecordIntoUiRow(
   row: ScannedFolderUIItem,
   rec: SpckRecordRow
@@ -249,6 +324,8 @@ export interface SpckWorkflowHookParams {
   setStudentPortalTunnelProvider: React.Dispatch<React.SetStateAction<string>>;
   studentPortalAutoDrive: boolean;
   setStudentPortalAutoDrive: React.Dispatch<React.SetStateAction<boolean>>;
+  studentPortalAutoWeb?: boolean;
+  setStudentPortalAutoWeb?: React.Dispatch<React.SetStateAction<boolean>>;
   studentPortalSubmissions: StudentPortalSubmissionUI[];
   setStudentPortalSubmissions: React.Dispatch<
     React.SetStateAction<StudentPortalSubmissionUI[]>
@@ -402,9 +479,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     setBannerMessage,
     scanningTeacherClasses,
     driveFolderUrl,
+    setDriveFolderUrl,
     uploadingDrive,
     setUploadingDrive,
     webRepoUrl,
+    setWebRepoUrl,
     deployingWeb,
     setDeployingWeb,
     deployingGxGames,
@@ -439,6 +518,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     setStudentPortalTunnelProvider,
     studentPortalAutoDrive,
     setStudentPortalAutoDrive,
+    studentPortalAutoWeb: studentPortalAutoWebParam,
+    setStudentPortalAutoWeb: setStudentPortalAutoWebParam,
     setStudentPortalSubmissions,
     setTogglingStudentPortal,
     setShowPortalQr,
@@ -479,6 +560,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     loadedSessionNumber = null,
     classLoadError = null,
   } = params;
+
+  const [fallbackStudentPortalAutoWeb, setFallbackStudentPortalAutoWeb] =
+    useState<boolean>(false);
+  const studentPortalAutoWeb =
+    studentPortalAutoWebParam ?? fallbackStudentPortalAutoWeb;
+  const setStudentPortalAutoWeb =
+    setStudentPortalAutoWebParam ?? setFallbackStudentPortalAutoWeb;
+  const latestIsWebClassRef = useRef<boolean>(false);
+  const hasHydratedServerDefaultsRef = useRef<boolean>(false);
 
   const isSessionLoadLocked = useMemo(() => {
     const normSelectedClass = String(selectedClassId || "").trim().toUpperCase();
@@ -2143,9 +2233,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     }
 
     setDeployingWeb(true);
+    const repoDisplayLabel = (() => {
+      const normalized = webRepoUrl.trim().split(/[?#]/)[0].replace(/\/+$/, "");
+      const m = normalized.match(
+        /(?:^|\/\/|@)(?:www\.)?github\.com[:/]([^/\s]+)\/([^/\s]+)$/i
+      );
+      if (!m) return "Banhtalon/WEB_PRODUCT_SHOW";
+      return `${m[1]}/${m[2].replace(/\.git$/i, "")}`;
+    })();
     setBannerMessage({
       type: "warning",
-      text: `Đang đẩy thư mục Web của ${idsToDeploy.length} học viên lên GitHub Pages (Banhtalon/WEB_PRODUCT_SHOW) và tự động gắn Link Web Live...`,
+      text: `Đang đẩy thư mục Web của ${idsToDeploy.length} học viên lên GitHub Pages (${repoDisplayLabel}) và tự động gắn Link Web Live...`,
     });
 
     const flushedRows = [...activeRows];
@@ -3566,6 +3664,39 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           prev === nextAutoDrive ? prev : nextAutoDrive
         );
       }
+      if (nextRunning && typeof pStatus.autoDeployWeb === "boolean") {
+        const nextAutoWeb = pStatus.autoDeployWeb;
+        setStudentPortalAutoWeb((prev) =>
+          prev === nextAutoWeb ? prev : nextAutoWeb
+        );
+      }
+      if (!hasHydratedServerDefaultsRef.current) {
+        hasHydratedServerDefaultsRef.current = true;
+        if (
+          typeof setWebRepoUrl === "function" &&
+          typeof pStatus.webRepoUrl === "string" &&
+          pStatus.webRepoUrl.trim()
+        ) {
+          const srvWebRepo = pStatus.webRepoUrl.trim();
+          setWebRepoUrl((prev) =>
+            prev.trim() === "" || prev.trim() === DEFAULT_SPCK_WEB_REPO_URL_UI
+              ? srvWebRepo
+              : prev
+          );
+        }
+        if (
+          typeof setDriveFolderUrl === "function" &&
+          typeof pStatus.driveFolderUrl === "string" &&
+          pStatus.driveFolderUrl.trim()
+        ) {
+          const srvDriveUrl = pStatus.driveFolderUrl.trim();
+          setDriveFolderUrl((prev) =>
+            prev.trim() === "" || prev.trim() === DEFAULT_SPCK_DRIVE_FOLDER_URL_UI
+              ? srvDriveUrl
+              : prev
+          );
+        }
+      }
       if (Array.isArray(pStatus.submissions)) {
         const nextSubmissions = pStatus.submissions;
         setStudentPortalSubmissions((prev) =>
@@ -3588,8 +3719,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     },
     [
       selectedClassId,
+      setDriveFolderUrl,
       setFolderPathInput,
       setStudentPortalAutoDrive,
+      setStudentPortalAutoWeb,
+      setWebRepoUrl,
       setStudentPortalLanUrl,
       setStudentPortalLocalUrl,
       setStudentPortalPublicUrl,
@@ -3644,6 +3778,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           folderPath: folderPathInput.trim(),
           driveFolderUrl: driveFolderUrl.trim(),
           autoUploadDrive: studentPortalAutoDrive,
+          autoDeployWeb: latestIsWebClassRef.current ? studentPortalAutoWeb : false,
+          webRepoUrl: webRepoUrl.trim(),
         }),
       });
       const data = await res.json();
@@ -3688,9 +3824,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         hydrateRowsFromDb(data.records, latestStudentsRef.current, reqSessionNum);
       }
 
+      const autoSteps: string[] = ["lưu vào máy Thầy"];
+      if (pStatus.autoDeployWeb) autoSteps.push("đẩy Web GitHub Pages");
+      if (pStatus.autoUploadDrive) autoSteps.push("tải lên Google Drive");
       setBannerMessage({
         type: "success",
-        text: `Đã mở Cổng Cho Học Sinh Nộp Bài lớp ${reqClassId}! Hãy bấm "Copy Link Nộp Bài" để gửi cho học sinh. Khi học sinh nộp bài, sản phẩm sẽ tự lưu vào máy Thầy và tự động tải lên Google Drive!`,
+        text: `Đã mở Cổng Cho Học Sinh Nộp Bài lớp ${reqClassId}! Hãy bấm "Copy Link Nộp Bài" để gửi cho học sinh. Khi học sinh nộp bài, sản phẩm sẽ tự ${autoSteps.join(" + ")}.`,
       });
     } catch (err) {
       if (
@@ -3855,6 +3994,36 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
       if (res.ok && data?.success && data.portalStatus) {
         latestApplyPortalStatusRef.current(data.portalStatus);
+      }
+    } catch {}
+  };
+
+  const handleTogglePortalAutoWeb = async (enabled: boolean) => {
+    if (guardSessionWriteLocked("Thay đổi tự động đẩy Web Cổng thu bài")) return;
+    const reqClassUpper = String(selectedClassId || "").trim().toUpperCase();
+    setStudentPortalAutoWeb(enabled);
+    if (!studentPortalRunning) return;
+    try {
+      const res = await fetch("/api/spck/student-portal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "toggle_auto_web",
+          autoDeployWeb: enabled,
+          webRepoUrl: webRepoUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (reqClassUpper && !isCurrentPortalUiClassMatch(reqClassUpper)) {
+        return;
+      }
+      if (res.ok && data?.success && data.portalStatus) {
+        latestApplyPortalStatusRef.current(data.portalStatus);
+      } else if (!res.ok && data?.error) {
+        setBannerMessage({
+          type: "error",
+          text: data.error,
+        });
       }
     } catch {}
   };
@@ -6561,6 +6730,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     return hasWebOrCsGithubCode || (!hasNonWebTrackCode && hasHtmlFiles);
   }, [selectedClassId, selectedClassMeta, rows]);
 
+  latestIsWebClassRef.current = isWebClassOrProduct;
+
   const isAppOrGameProduct = useMemo(() => {
     const classText = `${selectedClassId} ${selectedClassMeta?.className || ""}`.toUpperCase();
     const hasAppClassCode = /\b(PTA|PTI|PTB|CSI|CSA|CSB|GMA|GMI|GMB|GA|GB|GI|SB|SA|SI|GAME|APP|PYTHON|SCRATCH)[A-Z0-9]*\b/.test(
@@ -7321,7 +7492,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       .filter(
         (r) =>
           rowHasHtml(r) &&
-          (hasRowFileDrift(r) || !/Link Web Chạy Thử|github\.io/i.test(r.relatedLinksText || ""))
+          (hasRowFileDrift(r) ||
+            !hasRelatedLinkForTargetGithubPages(
+              r.relatedLinksText || "",
+              webRepoUrl.trim(),
+              scanClassId
+            ))
       )
       .map((r) => r.assignedStudentId)
       .filter(Boolean);
@@ -8773,6 +8949,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     handleStartStudentPortal,
     handleStopStudentPortal,
     handleTogglePortalAutoDrive,
+    studentPortalAutoWeb,
+    setStudentPortalAutoWeb,
+    handleTogglePortalAutoWeb,
     loadSession14Evals,
     handleSaveSession14EvalDraft,
     handleReloadConflictSession14Eval,

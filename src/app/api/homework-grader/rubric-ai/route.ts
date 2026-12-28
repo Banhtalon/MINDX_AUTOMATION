@@ -4,7 +4,9 @@ import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import {
+  ConfigFileCorruptError,
   getGradingRubrics,
+  resolveConfigDir,
   saveGradingRubrics,
   type GradingRubric,
 } from "@/lib/db/json-config";
@@ -34,12 +36,14 @@ function getCheckpointDatasetDir(rubricId: string): string {
     throw new Error(`Mã Barem (rubricId='${rubricId}') không hợp lệ.`);
   }
   const safeId = String(rubricId).trim();
-  const configRoot = process.env.MINDX_CONFIG_DIR?.trim()
-    ? path.resolve(process.cwd(), process.env.MINDX_CONFIG_DIR.trim())
-    : path.resolve(process.cwd(), "data", "config");
-  const datasetsBase = path.resolve(configRoot, "checkpoint-datasets");
+  const configRoot = assertPathAllowed(resolveConfigDir());
+  const datasetsBase = assertPathAllowed(path.resolve(configRoot, "checkpoint-datasets"));
   const candidateDir = path.resolve(datasetsBase, safeId);
-  if (!candidateDir.toLowerCase().startsWith((datasetsBase + path.sep).toLowerCase())) {
+  const normBase =
+    process.platform === "win32" ? datasetsBase.toLowerCase() : datasetsBase;
+  const normCandidate =
+    process.platform === "win32" ? candidateDir.toLowerCase() : candidateDir;
+  if (!normCandidate.startsWith(normBase + path.sep)) {
     throw new Error(`[Security Exception] Đường dẫn dataset '${rubricId}' không hợp lệ.`);
   }
   return assertPathAllowed(candidateDir);
@@ -112,6 +116,17 @@ export async function GET(req: Request) {
       },
     });
   } catch (err: any) {
+    if (err instanceof ConfigFileCorruptError) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CONFIG_FILE_CORRUPT",
+          fileName: err.fileName,
+          error: sanitizeErrorMessage(err),
+        },
+        { status: 500 }
+      );
+    }
     return NextResponse.json(
       { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
@@ -163,6 +178,15 @@ export async function POST(req: Request) {
           success: false,
           error:
             "Mã Barem (rubricId) không hợp lệ (chỉ cho phép chữ cái, chữ số, '_' hoặc '-', độ dài 2..64 ký tự).",
+        },
+        { status: 400 }
+      );
+    }
+    if (lessonKind === "CHECKPOINT" && isHomeworkRubricId(rubricId)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Mã Barem '${rubricId}' mang hậu tố bài tập về nhà (_HW_) nhưng lại chọn loại 'CHECKPOINT'.`,
         },
         { status: 400 }
       );
@@ -345,6 +369,9 @@ export async function POST(req: Request) {
         );
       }
 
+      // Fail-closed pre-check before spending Gemini API tokens when grading_rubrics.json is corrupt
+      getGradingRubrics();
+
       const generated = await generateCheckpointRubricWithAi({
         courseCode,
         sessionNumber,
@@ -366,18 +393,14 @@ export async function POST(req: Request) {
       };
     }
 
-    if (pendingDatasetWrite) {
-      fs.mkdirSync(pendingDatasetWrite.dsDir, { recursive: true });
-      fs.writeFileSync(
-        assertPathAllowed(path.join(pendingDatasetWrite.dsDir, pendingDatasetWrite.safeName)),
-        pendingDatasetWrite.buf
-      );
-    }
-
+    // Read & validate grading_rubrics.json BEFORE writing pendingDatasetWrite to disk
+    // so a corrupt grading_rubrics.json causes ZERO disk writes (neither dataset nor rubrics mutated).
+    // Then write the dataset BEFORE committing saveGradingRubrics (rolling back dataset on save failure)
+    // so a failed dataset write never leaves a rubric saved without its dataset.
     const allRubrics = getGradingRubrics();
     const finalIsHw = lessonKind === "HOMEWORK" || isHomeworkRubricId(finalRubric.rubricId);
     const existingIdx = allRubrics.findIndex((r) => {
-      if (r.rubricId === finalRubric.rubricId) return true;
+      if (r.rubricId.toUpperCase() === finalRubric.rubricId.toUpperCase()) return true;
       if (r.courseCode.toUpperCase() !== courseCode || Number(r.sessionNumber) !== sessionNumber) {
         return false;
       }
@@ -392,7 +415,52 @@ export async function POST(req: Request) {
     } else {
       allRubrics.push(finalRubric);
     }
-    saveGradingRubrics(allRubrics);
+
+    let wroteDatasetPath: string | null = null;
+    let prevDatasetBytes: Buffer | null = null;
+    let createdDatasetDir = false;
+    if (pendingDatasetWrite) {
+      const targetDsFile = assertPathAllowed(
+        path.join(pendingDatasetWrite.dsDir, pendingDatasetWrite.safeName)
+      );
+      if (fs.existsSync(targetDsFile)) {
+        const st = fs.lstatSync(targetDsFile);
+        if (st.isSymbolicLink()) {
+          throw new Error(
+            "[Security Exception] Không cho phép ghi đè symlink trong thư mục dataset."
+          );
+        }
+        if (st.isFile()) {
+          prevDatasetBytes = fs.readFileSync(targetDsFile);
+        }
+      }
+      const dirExistedBefore = fs.existsSync(pendingDatasetWrite.dsDir);
+      fs.mkdirSync(pendingDatasetWrite.dsDir, { recursive: true });
+      createdDatasetDir = !dirExistedBefore;
+      fs.writeFileSync(targetDsFile, pendingDatasetWrite.buf);
+      wroteDatasetPath = targetDsFile;
+    }
+
+    try {
+      saveGradingRubrics(allRubrics);
+    } catch (saveErr) {
+      if (wroteDatasetPath) {
+        try {
+          if (prevDatasetBytes !== null) {
+            fs.writeFileSync(wroteDatasetPath, prevDatasetBytes);
+          } else {
+            fs.unlinkSync(wroteDatasetPath);
+            if (createdDatasetDir && pendingDatasetWrite) {
+              const remaining = fs.readdirSync(pendingDatasetWrite.dsDir);
+              if (remaining.length === 0) {
+                fs.rmdirSync(pendingDatasetWrite.dsDir);
+              }
+            }
+          }
+        } catch {}
+      }
+      throw saveErr;
+    }
 
     const datasetFiles = resolveRubricDatasetFiles(finalRubric.rubricId).map((d) => d.fileName);
 
@@ -404,6 +472,17 @@ export async function POST(req: Request) {
       },
     });
   } catch (err: any) {
+    if (err instanceof ConfigFileCorruptError) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "CONFIG_FILE_CORRUPT",
+          fileName: err.fileName,
+          error: sanitizeErrorMessage(err),
+        },
+        { status: 500 }
+      );
+    }
     return NextResponse.json(
       { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
