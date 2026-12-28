@@ -2,11 +2,21 @@ import type { GoogleFormMappingDto, GoogleFormProfileDto } from "./types";
 
 export const ZALO_SURVEY_KEY = "zalo-class-survey";
 
-// Mapping edits create new rows even when the profile version stays the same.
+// Mapping edits or profile changes must invalidate stale client revisions even within the same second.
 export function quickFormRevision(profile: GoogleFormProfileDto, mappings: GoogleFormMappingDto[]) {
+  const campusEntries = Object.entries(profile.campusAutoMap || {}).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
   return JSON.stringify([
-    profile.id, profile.formId, profile.configVersion, profile.updatedAt,
-    mappings.map(m => [m.id, m.updatedAt, m.sortOrder]),
+    profile.id,
+    profile.formId,
+    profile.formUrl,
+    profile.configVersion,
+    profile.studentNameQuestion,
+    profile.classCodeQuestion,
+    campusEntries,
+    profile.updatedAt,
+    mappings.map((m) => [m.id, m.question, m.fieldType, m.value, m.sortOrder, m.updatedAt]),
   ]);
 }
 

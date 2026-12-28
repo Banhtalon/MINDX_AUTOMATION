@@ -893,6 +893,646 @@ async function auditGoogleFormInteractive(
     await page.unroute("**/api/google-form/fetch-lms-students", okFetch200Handler);
     await page.unroute("**/api/google-form/simulate", okSimulate200Handler);
   }
+
+  // ---------------------------------------------------------------------------
+  // D. QuickClassForm (zalo-class-survey) Light/Dark + 1280x800 & 390x844
+  //    WCAG AA & Overflow Audit (0 real submits!)
+  // ---------------------------------------------------------------------------
+  const quickProfile = {
+    id: 2,
+    profileKey: "zalo-class-survey",
+    label: "Khảo sát cuối khóa MindX (Zalo)",
+    formId: "1FAIpQLSeMockZaloQuickAudit1234567",
+    formUrl:
+      "https://docs.google.com/forms/d/e/1FAIpQLSeMockZaloQuickAudit1234567/viewform",
+    configVersion: 1,
+    studentNameQuestion: "Tên của em là?",
+    classCodeQuestion: "Mã lớp của em là?",
+    campusAutoMap: { VT: "Vũng Tàu - 205A Lê Hồng Phong" },
+    isActive: true,
+    createdAt: "2026-12-27 08:00:00",
+    updatedAt: "2026-12-27 08:00:00",
+  };
+  const quickMappings = Array.from({ length: 10 }, (_, i) => ({
+    id: 201 + i,
+    profileId: 2,
+    configVersion: 1,
+    question: `Câu hỏi khảo sát chuẩn #${i + 1}`,
+    fieldType: i === 0 ? "select" : i === 5 || i === 9 ? "text" : "radio",
+    value: i === 0 ? "Vũng Tàu - 205A Lê Hồng Phong" : `Đáp án chuẩn ${i + 1}`,
+    sortOrder: i,
+    createdAt: "2026-12-27 08:00:00",
+    updatedAt: "2026-12-27 08:00:00",
+  }));
+  const quickUnresolvedUnknown = {
+    id: 9901,
+    submissionUuid: "sub-unknown-audit-01",
+    batchId: "batch-unknown-audit-01",
+    profileId: 2,
+    formId: quickProfile.formId,
+    periodKey: "2026-W52",
+    executionMode: "production",
+    lmsStudentId: "STU_UNK_01",
+    studentName: "Học viên Cần Đối Chiếu",
+    actualClassId: "cls-pta13",
+    actualClassCode: "VT-C4K-PTA13",
+    obligationClassId: "cls-pta13",
+    status: "UNKNOWN",
+    message: "Cần đối chiếu thủ công",
+    screenshotPath: null,
+    createdAt: "2026-12-27 09:00:00",
+    updatedAt: "2026-12-27 09:00:00",
+  };
+
+  let mockQuickLocked = false;
+  let mockQuickRunningBatch = false;
+  let triggerQuickPoll404 = false;
+  let quickPostCalls = 0;
+
+  const mockRunningBatch = {
+    batchId: "batch-running-audit-01",
+    profileId: 2,
+    formId: quickProfile.formId,
+    periodKey: "2026-W52",
+    executionMode: "production",
+    status: "RUNNING",
+    totalRows: 2,
+    completedRows: 1,
+    createdAt: "2026-12-27 09:30:00",
+    updatedAt: "2026-12-27 09:30:10",
+  };
+  const mockRunningSubmissions = [
+    {
+      id: 9902,
+      submissionUuid: "sub-run-audit-01",
+      batchId: mockRunningBatch.batchId,
+      profileId: 2,
+      formId: quickProfile.formId,
+      periodKey: "2026-W52",
+      executionMode: "production",
+      lmsStudentId: "STU_RUN_01",
+      studentName: "Học viên Đang Nộp",
+      actualClassId: "cls-pta13",
+      actualClassCode: "VT-C4K-PTA13",
+      obligationClassId: "cls-pta13",
+      status: "SUBMITTING",
+      message: "Đang gửi...",
+      screenshotPath: null,
+      createdAt: "2026-12-27 09:30:00",
+      updatedAt: "2026-12-27 09:30:10",
+    },
+    {
+      id: 9903,
+      submissionUuid: "sub-cancel-audit-02",
+      batchId: mockRunningBatch.batchId,
+      profileId: 2,
+      formId: quickProfile.formId,
+      periodKey: "2026-W52",
+      executionMode: "production",
+      lmsStudentId: "STU_RUN_02",
+      studentName: "Học viên Đã Hủy",
+      actualClassId: "cls-pta13",
+      actualClassCode: "VT-C4K-PTA13",
+      obligationClassId: "cls-pta13",
+      status: "CANCELLED_NOT_STARTED",
+      message: "Dừng khẩn cấp bởi giáo viên",
+      screenshotPath: null,
+      createdAt: "2026-12-27 09:30:00",
+      updatedAt: "2026-12-27 09:30:10",
+    },
+  ];
+
+  const quickConfigHandler = async (route: any) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        success: true,
+        profile: quickProfile,
+        profiles: [mockProfile, quickProfile],
+        mappings: quickMappings,
+        suggestedClasses: ["VT-C4K-PTA13", "VT-ROB-ARMI13"],
+        outboundGuardStatus: mockQuickLocked ? "LOCKED" : "ALLOWED",
+        outboundGuardLocked: mockQuickLocked,
+        outboundGuardReason: mockQuickLocked
+          ? "Đang khóa gửi để kiểm tra cảnh báo UI."
+          : null,
+      }),
+    });
+  };
+  const quickHistoryHandler = async (route: any) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        success: true,
+        submissions: [quickUnresolvedUnknown],
+        batches: mockQuickRunningBatch ? [mockRunningBatch] : [],
+        unresolvedUnknowns: [quickUnresolvedUnknown],
+      }),
+    });
+  };
+  const quickSubmitGetHandler = async (route: any) => {
+    if (route.request().method() !== "GET") {
+      quickPostCalls += 1;
+      await route.abort("blockedbyclient");
+      return;
+    }
+    if (!triggerQuickPoll404) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: true,
+          batch: mockRunningBatch,
+          submissions: mockRunningSubmissions,
+        }),
+      });
+    } else {
+      await route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: false,
+          error: "Không tìm thấy đợt nộp. Kiểm tra lịch sử.",
+        }),
+      });
+    }
+  };
+  const blockQuickSubmitHandler = async (route: any) => {
+    quickPostCalls += 1;
+    await route.abort("blockedbyclient");
+  };
+
+  await page.route("**/api/google-form/config", quickConfigHandler);
+  await page.route("**/api/google-form/history*", quickHistoryHandler);
+  await page.route("**/api/google-form/submit*", quickSubmitGetHandler);
+  await page.route("**/api/google-form/quick", blockQuickSubmitHandler);
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${baseUrl}/google-form`, {
+      waitUntil: "domcontentloaded",
+      timeout: 45000,
+    });
+    await page.evaluate(
+      (t) => document.documentElement.setAttribute("data-theme", t),
+      theme
+    );
+    await page.waitForSelector('[data-testid="gf-quick-submit"]', {
+      state: "visible",
+      timeout: 15000,
+    });
+    await page.waitForSelector('[data-testid="gf-quick-unknown-badge"]', {
+      state: "visible",
+      timeout: 10000,
+    });
+
+    // Select a class chip so yellow chip styling & enabled submit CTA are audited
+    await page.click('[data-testid="gf-quick-class-chip-VT-C4K-PTA13"]');
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(250);
+
+    const screenshotDir = process.env.MINDX_UI_SCREENSHOT_DIR || "";
+    if (screenshotDir) {
+      await page.screenshot({
+        path: path.join(screenshotDir, `quick-class-form-${theme}.png`),
+        fullPage: false,
+      });
+    }
+
+    for (const qVp of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(qVp);
+      await page.waitForTimeout(200);
+
+      const quickAudit = await page.evaluate(() => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+        type Rgba = { r: number; g: number; b: number; a: number };
+        const parseRgba = (str: string): Rgba | null => {
+          if (!str || str === "transparent") return null;
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = str;
+          ctx.fillRect(0, 0, 1, 1);
+          const d = ctx.getImageData(0, 0, 1, 1).data;
+          return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+        };
+        const blendOver = (fg: Rgba, bg: Rgba): Rgba => ({
+          r: Math.round(fg.r * fg.a + bg.r * (1 - fg.a)),
+          g: Math.round(fg.g * fg.a + bg.g * (1 - fg.a)),
+          b: Math.round(fg.b * fg.a + bg.b * (1 - fg.a)),
+          a: 1,
+        });
+        const relLum = (c: { r: number; g: number; b: number }) => {
+          const lin = [c.r, c.g, c.b].map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+        };
+        const contrastRatio = (a: Rgba, b: Rgba) => {
+          const fg = a.a < 0.99 ? blendOver(a, b) : a;
+          const l1 = relLum(fg);
+          const l2 = relLum(b);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const getEffectiveBg = (el: Element | null): Rgba => {
+          const layers: Rgba[] = [];
+          let cur: Element | null = el;
+          let base: Rgba = { r: 255, g: 255, b: 255, a: 1 };
+          while (cur) {
+            const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a > 0.01) {
+              if (bg.a >= 0.99) {
+                base = { r: bg.r, g: bg.g, b: bg.b, a: 1 };
+                break;
+              }
+              layers.push(bg);
+            }
+            cur = cur.parentElement;
+          }
+          let acc = base;
+          for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i], acc);
+          return acc;
+        };
+
+        const checkEl = (selector: string) => {
+          const el = document.querySelector(selector) as HTMLElement | null;
+          if (!el) return { found: false, contrast: 0, text: "" };
+          const cs = getComputedStyle(el);
+          const fg = parseRgba(cs.color);
+          const bg = getEffectiveBg(el);
+          return {
+            found: true,
+            contrast: fg && bg ? Number(contrastRatio(fg, bg).toFixed(2)) : 0,
+            text: (el.textContent || "").trim(),
+          };
+        };
+
+        const manualInput = document.querySelector(
+          'input[aria-label="Mã lớp khác"]'
+        ) as HTMLInputElement | null;
+        const manualCs = manualInput ? getComputedStyle(manualInput) : null;
+        const manualBorderWidth = manualCs
+          ? parseFloat(manualCs.borderTopWidth || "0")
+          : 0;
+        const manualBorderColor = manualCs ? manualCs.borderTopColor : "";
+        const manualBorderParsed = parseRgba(manualBorderColor);
+
+        const selectedChip = document.querySelector(
+          '[data-testid="gf-quick-class-chip-VT-C4K-PTA13"]'
+        ) as HTMLElement | null;
+        const selectedChipBg = selectedChip
+          ? getComputedStyle(selectedChip).backgroundColor
+          : "";
+
+        return {
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          h1: checkEl("main h1"),
+          h2: checkEl("main h2"),
+          submitBtn: checkEl('[data-testid="gf-quick-submit"]'),
+          submitDisabled: Boolean(
+            (
+              document.querySelector(
+                '[data-testid="gf-quick-submit"]'
+              ) as HTMLButtonElement | null
+            )?.disabled
+          ),
+          historyBtn: checkEl('[data-testid="gf-quick-history-btn"]'),
+          advancedBtn: checkEl('[data-testid="gf-quick-advanced-btn"]'),
+          unknownBadge: checkEl('[data-testid="gf-quick-unknown-badge"]'),
+          selectedChip: checkEl('[data-testid="gf-quick-class-chip-VT-C4K-PTA13"]'),
+          selectedChipBg,
+          selectedChipPressed: selectedChip?.getAttribute("aria-pressed") || null,
+          manualBorderWidth,
+          manualBorderAlpha: manualBorderParsed ? manualBorderParsed.a : 0,
+          manualInput: checkEl('input[aria-label="Mã lớp khác"]'),
+        };
+      });
+
+      const qTag = `${tag} QuickClassForm ${qVp.width}x${qVp.height}`;
+      assert.ok(
+        quickAudit.overflow <= 1,
+        `${qTag} tràn ngang ${quickAudit.overflow}px`
+      );
+      assert.equal(quickAudit.h1.found, true, `${qTag} thiếu h1`);
+      assert.ok(
+        quickAudit.h1.contrast >= 4.5,
+        `${qTag} h1 contrast < 4.5 (${quickAudit.h1.contrast})`
+      );
+      assert.equal(quickAudit.h2.found, true, `${qTag} thiếu h2`);
+      assert.ok(
+        quickAudit.h2.contrast >= 4.5,
+        `${qTag} h2 contrast < 4.5 (${quickAudit.h2.contrast})`
+      );
+      assert.equal(quickAudit.submitBtn.found, true, `${qTag} thiếu nút gf-quick-submit`);
+      assert.equal(
+        quickAudit.submitDisabled,
+        false,
+        `${qTag} nút gf-quick-submit phải bật khi đã chọn lớp`
+      );
+      assert.ok(
+        quickAudit.submitBtn.contrast >= 4.5,
+        `${qTag} nút gf-quick-submit contrast < 4.5 (${quickAudit.submitBtn.contrast})`
+      );
+      assert.ok(
+        quickAudit.historyBtn.contrast >= 4.5,
+        `${qTag} nút Lịch sử contrast < 4.5 (${quickAudit.historyBtn.contrast})`
+      );
+      assert.ok(
+        quickAudit.advancedBtn.contrast >= 4.5,
+        `${qTag} nút Nâng cao contrast < 4.5 (${quickAudit.advancedBtn.contrast})`
+      );
+      assert.equal(
+        quickAudit.unknownBadge.found,
+        true,
+        `${qTag} thiếu gf-quick-unknown-badge`
+      );
+      assert.equal(
+        quickAudit.unknownBadge.text,
+        "1",
+        `${qTag} gf-quick-unknown-badge phải hiển thị '1', nhận '${quickAudit.unknownBadge.text}'`
+      );
+      assert.ok(
+        quickAudit.unknownBadge.contrast >= 4.5,
+        `${qTag} gf-quick-unknown-badge contrast < 4.5 (${quickAudit.unknownBadge.contrast})`
+      );
+      assert.equal(
+        quickAudit.selectedChipPressed,
+        "true",
+        `${qTag} chip lớp đã chọn phải có aria-pressed="true"`
+      );
+      assert.equal(
+        quickAudit.selectedChipBg,
+        "rgb(250, 204, 21)",
+        `${qTag} chip lớp đã chọn phải tô vàng Neo #facc15, nhận ${quickAudit.selectedChipBg}`
+      );
+      assert.ok(
+        quickAudit.selectedChip.contrast >= 4.5,
+        `${qTag} chip lớp đã chọn contrast < 4.5 (${quickAudit.selectedChip.contrast})`
+      );
+      assert.ok(
+        quickAudit.manualBorderWidth >= 2 && quickAudit.manualBorderAlpha > 0.5,
+        `${qTag} ô 'Mã lớp khác' phải có viền rõ >= 2px (width=${quickAudit.manualBorderWidth}, alpha=${quickAudit.manualBorderAlpha})`
+      );
+      assert.ok(
+        quickAudit.manualInput.contrast >= 4.5,
+        `${qTag} ô 'Mã lớp khác' contrast < 4.5 (${quickAudit.manualInput.contrast})`
+      );
+    }
+
+    // Verify Nâng cao -> Advanced view -> ← Nộp theo lớp switches back cleanly
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.click('[data-testid="gf-quick-advanced-btn"]');
+    await page.waitForSelector('[data-testid="gf-open-config-btn"]', {
+      state: "visible",
+      timeout: 10000,
+    });
+    await page.click('[data-testid="gf-quick-back-btn"]');
+    await page.waitForSelector('[data-testid="gf-quick-submit"]', {
+      state: "visible",
+      timeout: 10000,
+    });
+
+    // Verify locked alert WCAG AA contrast >= 4.5 & no overflow
+    mockQuickLocked = true;
+    await page.goto(`${baseUrl}/google-form`, {
+      waitUntil: "domcontentloaded",
+      timeout: 45000,
+    });
+    await page.evaluate(
+      (t) => document.documentElement.setAttribute("data-theme", t),
+      theme
+    );
+    await page.waitForSelector('[data-testid="gf-quick-inactive-alert"]', {
+      state: "visible",
+      timeout: 15000,
+    });
+    const alertAudit = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+      type Rgba = { r: number; g: number; b: number; a: number };
+      const parseRgba = (str: string): Rgba | null => {
+        if (!str || str === "transparent") return null;
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = str;
+        ctx.fillRect(0, 0, 1, 1);
+        const d = ctx.getImageData(0, 0, 1, 1).data;
+        return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+      };
+      const blendOver = (fg: Rgba, bg: Rgba): Rgba => ({
+        r: Math.round(fg.r * fg.a + bg.r * (1 - fg.a)),
+        g: Math.round(fg.g * fg.a + bg.g * (1 - fg.a)),
+        b: Math.round(fg.b * fg.a + bg.b * (1 - fg.a)),
+        a: 1,
+      });
+      const relLum = (c: { r: number; g: number; b: number }) => {
+        const lin = [c.r, c.g, c.b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+      };
+      const contrastRatio = (a: Rgba, b: Rgba) => {
+        const fg = a.a < 0.99 ? blendOver(a, b) : a;
+        const l1 = relLum(fg);
+        const l2 = relLum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const getEffectiveBg = (el: Element | null): Rgba => {
+        const layers: Rgba[] = [];
+        let cur: Element | null = el;
+        let base: Rgba = { r: 255, g: 255, b: 255, a: 1 };
+        while (cur) {
+          const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+          if (bg && bg.a > 0.01) {
+            if (bg.a >= 0.99) {
+              base = { r: bg.r, g: bg.g, b: bg.b, a: 1 };
+              break;
+            }
+            layers.push(bg);
+          }
+          cur = cur.parentElement;
+        }
+        let acc = base;
+        for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i], acc);
+        return acc;
+      };
+
+      const alertEl = document.querySelector(
+        '[data-testid="gf-quick-inactive-alert"]'
+      ) as HTMLElement | null;
+      const fg = alertEl ? parseRgba(getComputedStyle(alertEl).color) : null;
+      const bg = alertEl ? getEffectiveBg(alertEl) : null;
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        text: (alertEl?.textContent || "").trim(),
+        contrast: fg && bg ? Number(contrastRatio(fg, bg).toFixed(2)) : 0,
+      };
+    });
+    assert.ok(
+      alertAudit.overflow <= 1,
+      `${tag} QuickClassForm locked alert tràn ngang ${alertAudit.overflow}px`
+    );
+    assert.ok(
+      alertAudit.text.includes("Đang khóa gửi"),
+      `${tag} QuickClassForm locked alert sai nội dung: ${alertAudit.text}`
+    );
+    assert.ok(
+      alertAudit.contrast >= 4.5,
+      `${tag} QuickClassForm locked alert contrast < 4.5 (${alertAudit.contrast})`
+    );
+
+    // Verify reload restores active RUNNING batch (Finding #3), renders CANCELLED_NOT_STARTED
+    // message (Finding #6), and surfaces pollError while unfreezing Submit on terminal 4xx (Finding #4)
+    mockQuickLocked = false;
+    mockQuickRunningBatch = true;
+    triggerQuickPoll404 = false;
+    await page.goto(`${baseUrl}/google-form`, {
+      waitUntil: "domcontentloaded",
+      timeout: 45000,
+    });
+    await page.evaluate(
+      (t) => document.documentElement.setAttribute("data-theme", t),
+      theme
+    );
+    await page.waitForSelector('[data-testid="gf-quick-batch-card"]', {
+      state: "visible",
+      timeout: 15000,
+    });
+    await page.waitForFunction(
+      () =>
+        (
+          document.querySelector('[data-testid="gf-quick-batch-card"]')
+            ?.textContent || ""
+        ).includes("Dừng khẩn cấp bởi giáo viên"),
+      { timeout: 10000 }
+    );
+    const restoredAudit = await page.evaluate(() => {
+      const btn = document.querySelector(
+        '[data-testid="gf-quick-submit"]'
+      ) as HTMLButtonElement | null;
+      const card = document.querySelector(
+        '[data-testid="gf-quick-batch-card"]'
+      ) as HTMLElement | null;
+      return {
+        disabled: Boolean(btn?.disabled),
+        btnText: (btn?.textContent || "").trim(),
+        cardText: (card?.textContent || "").trim(),
+      };
+    });
+    assert.equal(
+      restoredAudit.disabled,
+      true,
+      `${tag} QuickClassForm phải khóa nút nộp khi khôi phục đợt đang chạy`
+    );
+    assert.ok(
+      restoredAudit.btnText.includes("Đang nộp"),
+      `${tag} nút nộp phải hiển thị trạng thái Đang nộp, nhận '${restoredAudit.btnText}'`
+    );
+    assert.ok(
+      restoredAudit.cardText.includes("Dừng khẩn cấp bởi giáo viên"),
+      `${tag} khung tiến độ phải hiển thị lý do CANCELLED_NOT_STARTED`
+    );
+
+    // Wait for next poll (404) -> pollError renders with WCAG AA >= 4.5 & fieldset/submit unlocks
+    triggerQuickPoll404 = true;
+    await page.waitForSelector('[data-testid="gf-quick-poll-error"]', {
+      state: "visible",
+      timeout: 10000,
+    });
+    const pollErrContrast = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+      type Rgba = { r: number; g: number; b: number; a: number };
+      const parseRgba = (str: string): Rgba | null => {
+        if (!str || str === "transparent") return null;
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = str;
+        ctx.fillRect(0, 0, 1, 1);
+        const d = ctx.getImageData(0, 0, 1, 1).data;
+        return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+      };
+      const blendOver = (fg: Rgba, bg: Rgba): Rgba => ({
+        r: Math.round(fg.r * fg.a + bg.r * (1 - fg.a)),
+        g: Math.round(fg.g * fg.a + bg.g * (1 - fg.a)),
+        b: Math.round(fg.b * fg.a + bg.b * (1 - fg.a)),
+        a: 1,
+      });
+      const relLum = (c: { r: number; g: number; b: number }) => {
+        const lin = [c.r, c.g, c.b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+      };
+      const contrastRatio = (a: Rgba, b: Rgba) => {
+        const fg = a.a < 0.99 ? blendOver(a, b) : a;
+        const l1 = relLum(fg);
+        const l2 = relLum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const getEffectiveBg = (el: Element | null): Rgba => {
+        const layers: Rgba[] = [];
+        let cur: Element | null = el;
+        let base: Rgba = { r: 255, g: 255, b: 255, a: 1 };
+        while (cur) {
+          const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+          if (bg && bg.a > 0.01) {
+            if (bg.a >= 0.99) {
+              base = { r: bg.r, g: bg.g, b: bg.b, a: 1 };
+              break;
+            }
+            layers.push(bg);
+          }
+          cur = cur.parentElement;
+        }
+        let acc = base;
+        for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i], acc);
+        return acc;
+      };
+      const el = document.querySelector(
+        '[data-testid="gf-quick-poll-error"]'
+      ) as HTMLElement | null;
+      const fg = el ? parseRgba(getComputedStyle(el).color) : null;
+      const bg = el ? getEffectiveBg(el) : null;
+      return fg && bg ? Number(contrastRatio(fg, bg).toFixed(2)) : 0;
+    });
+    assert.ok(
+      pollErrContrast >= 4.5,
+      `${tag} QuickClassForm pollError contrast < 4.5 (${pollErrContrast})`
+    );
+    await page.click('[data-testid="gf-quick-class-chip-VT-C4K-PTA13"]');
+    const unlockedAfterPollErr = await page.evaluate(
+      () =>
+        !(
+          document.querySelector(
+            '[data-testid="gf-quick-submit"]'
+          ) as HTMLButtonElement | null
+        )?.disabled
+    );
+    assert.equal(
+      unlockedAfterPollErr,
+      true,
+      `${tag} QuickClassForm không được kẹt nút nộp sau khi pollError xuất hiện`
+    );
+
+    assert.equal(quickPostCalls, 0, `${tag} KHÔNG ĐƯỢC gửi POST /api/google-form/quick khi audit UI`);
+  } finally {
+    await page.unroute("**/api/google-form/config", quickConfigHandler);
+    await page.unroute("**/api/google-form/history*", quickHistoryHandler);
+    await page.unroute("**/api/google-form/submit*", quickSubmitGetHandler);
+    await page.unroute("**/api/google-form/quick", blockQuickSubmitHandler);
+  }
 }
 
 async function main() {
@@ -1541,10 +2181,10 @@ async function main() {
         );
       }
 
-      // 3. /google-form interactive audit (error/empty state, MappingConfigModal WCAG AA & fit, 200 simulated rows)
+      // 3. /google-form interactive audit (error/empty state, MappingConfigModal WCAG AA & fit, 200 simulated rows, QuickClassForm)
       await auditGoogleFormInteractive(page, baseUrl, theme);
       console.log(
-        `  ✓ [${theme.toUpperCase()}] /google-form interactive audit PASS (empty/error, MappingConfigModal WCAG AA + fit, 200 rows)`
+        `  ✓ [${theme.toUpperCase()}] /google-form interactive audit PASS (empty/error, MappingConfigModal WCAG AA + fit, 200 rows, QuickClassForm 1280/390)`
       );
 
       await context.close();

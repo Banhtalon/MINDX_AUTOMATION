@@ -103,6 +103,7 @@ export const CORE_ISOLATED_TEST_SUITES = [
   "scripts/test-admin-auto-sync-scheduler.ts",
   "scripts/test-admin-email-and-scheduler.ts",
   "scripts/test-google-form-roster-and-submitter.ts",
+  "scripts/test-google-form-quick.ts",
 ] as const;
 
 const REQUIRED_WORKSPACE_RULES = [

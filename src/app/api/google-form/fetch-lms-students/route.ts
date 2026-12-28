@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { googleFormRepo } from "@/lib/db/sqlite";
+import { recoverOrphanedGoogleFormSubmittingRowsIfIdle } from "@/lib/google-form/form-submitter";
 import { validatePeriodKey } from "@/lib/google-form/idempotency";
 import {
   detectGoogleFormRosterConflicts,
@@ -79,6 +80,7 @@ export async function POST(req: Request) {
       centerCode,
       centreIds,
       httpOnlyNoPlaywright: true,
+      allowDirectAuthBootstrap: true,
     });
 
     if (!fetchRes.ok) {
@@ -130,6 +132,10 @@ export async function POST(req: Request) {
       skipDbLookup = !formId;
     }
 
+    if (!skipDbLookup) {
+      recoverOrphanedGoogleFormSubmittingRowsIfIdle();
+    }
+
     const conflictCheck = detectGoogleFormRosterConflicts({
       students: fetchRes.students,
       formId: formId || "UNCONFIGURED_FORM",
@@ -137,6 +143,17 @@ export async function POST(req: Request) {
       executionMode: "production",
       skipDbLookup,
     });
+
+    if (!conflictCheck.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: conflictCheck.code || "CONFLICT_CHECK_FAILED",
+          error: conflictCheck.error || "Không kiểm tra được xung đột danh sách học viên.",
+        },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
+    }
 
     return NextResponse.json(
       {

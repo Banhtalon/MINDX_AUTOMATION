@@ -19,7 +19,18 @@ const LOCAL_TEST_PUBLISHED_PATH_REGEX = /^\/forms\/d\/e\/([A-Za-z0-9_-]{4,160})\
 const LOCAL_TEST_DIRECT_PATH_REGEX = /^\/forms\/d\/([A-Za-z0-9_-]{4,160})\/viewform\/?$/;
 const LOCAL_TEST_SIMPLE_PATH_REGEX = /^\/forms\/([A-Za-z0-9_-]{2,160})(\/viewform)?\/?$/;
 
-const ALLOWED_GOOGLE_FORM_QUERY_KEYS = new Set(["usp", "hl", "pli", "embedded", "fbzx"]);
+const ALLOWED_GOOGLE_FORM_QUERY_KEYS = new Set([
+  "usp",
+  "hl",
+  "pli",
+  "embedded",
+  "fbzx",
+  "vc",
+  "c",
+  "w",
+  "flr",
+  "ouid",
+]);
 
 const SUSPICIOUS_QUERY_KEY_REGEX =
   /^(redirect|url|next|continue|goto|return|dest|destination|target|callback|q|r|entry\..+)$/i;

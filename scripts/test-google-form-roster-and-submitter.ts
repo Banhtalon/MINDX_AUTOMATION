@@ -350,11 +350,40 @@ function startMockGoogleFormServer(): Promise<{
     notifyArrived: () => void;
     waitRelease: Promise<void>;
   } | null = null;
+  let flakyLoadCount = 0;
 
   const server = http.createServer((req, res) => {
     totalRequests += 1;
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = reqUrl.pathname;
+
+    if (req.method === "GET" && pathname === "/short-form/ok") {
+      res.writeHead(302, { Location: "/forms/d/e/form_public_load_data/viewform" });
+      res.end();
+      return;
+    }
+    if (req.method === "GET" && pathname === "/short-form/evil") {
+      res.writeHead(302, { Location: "https://evil.example.com/forms/d/e/phish/viewform" });
+      res.end();
+      return;
+    }
+    if (req.method === "GET" && pathname === "/short-form/login") {
+      res.writeHead(302, { Location: "https://accounts.google.com/ServiceLogin" });
+      res.end();
+      return;
+    }
+    if (req.method === "GET" && pathname === "/short-form/loop") {
+      res.writeHead(302, { Location: "/short-form/loop" });
+      res.end();
+      return;
+    }
+    if (req.method === "GET" && pathname === "/short-form/share-params") {
+      res.writeHead(302, {
+        Location: "/forms/d/e/form_public_load_data/viewform?vc=0&c=0&w=1&flr=0&ouid=123456",
+      });
+      res.end();
+      return;
+    }
 
     if (pathname === "/ServiceLogin") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -382,6 +411,79 @@ function startMockGoogleFormServer(): Promise<{
     const viewMatch = pathname.match(/^\/forms\/d\/e\/([A-Za-z0-9_-]+)\/viewform\/?$/);
     if (req.method === "GET" && viewMatch) {
       const formId = viewMatch[1];
+      if (formId === "form_public_load_data") {
+        const publicLoadData = [
+          null,
+          [
+            null,
+            [
+              [101, "Họ và tên giáo viên đứng lớp", null, 2, [[1000, [["Thầy A"], ["Cô B"]], 1]]],
+              [102, "Em cảm thấy không khí lớp học hôm nay thế nào?", null, 2, [[10002, [["Vui"], ["Bình thường"]], 1]]],
+              [103, "Đánh giá cơ sở vật chất của trung tâm", null, 2, [[10003, [["Tốt"], ["Khá"]], 1]]],
+              [104, "Tên của em là? *", null, 0, [[1001, null, 1]]],
+              [105, "Mã lớp của em là? *", null, 0, [[1002, null, 1]]],
+              [106, "Chuyển trang", null, 8, null],
+              [107, "Ảnh minh họa", null, 11, null],
+              [108, "Video hướng dẫn", null, 12, null],
+              [
+                109,
+                "Cơ sở trường MindX mà em đang học",
+                null,
+                3,
+                [[1003, [["Vũng Tàu - 205A Lê Hồng Phong"], ["HCM - Phan Văn Trị"]], 1]],
+              ],
+              [
+                110,
+                "Hình thức tham dự Demo Day",
+                null,
+                2,
+                [[1004, [["Trực tiếp tại cơ sở"], ["Trực tuyến (Online)"]], 1]],
+              ],
+              [
+                111,
+                "Ghi chú thiết bị mang theo (nhiều lựa chọn)",
+                null,
+                4,
+                [[1005, [["Laptop"], ["Sạc"]], 0]],
+              ],
+            ],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "Phiếu đăng ký Demo Day hành chính",
+          ],
+        ];
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          `<!doctype html><html><head><title>Phiếu đăng ký Demo Day</title></head><body><a href="https://accounts.google.com/ServiceLogin?continue=https://docs.google.com/forms/">Sign in to Google to save your progress</a><script>/* FB_PUBLIC_LOAD_DATA_ = */ window.__decoy = [1, 2]; var FB_PUBLIC_LOAD_DATA_ = ${JSON.stringify(publicLoadData)};</script></body></html>`
+        );
+        return;
+      }
+      if (formId === "form_503_captcha") {
+        res.writeHead(503, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          `<!doctype html><html><body><div class="g-recaptcha" data-captcha-blocked="true"><iframe src="https://www.google.com/recaptcha/api2/anchor?k=503"></iframe></div></body></html>`
+        );
+        return;
+      }
+      if (formId === "form_huge_body") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("x".repeat(2 * 1024 * 1024 + 4096));
+        return;
+      }
+      if (formId === "form_flaky_once") {
+        flakyLoadCount += 1;
+        if (flakyLoadCount === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(buildMultiPageFormHtml({ formId, mode: "normal_custom_confirm" }));
+        return;
+      }
       if (formId === "form_login_wall") {
         res.writeHead(302, { Location: "/ServiceLogin?from=form_login_wall" });
         res.end();
@@ -546,7 +648,17 @@ async function run() {
       reconcileAndUnlockOutboundDispatch,
       recordOutboundDispatchWatermark,
     } = await import("../src/lib/db/sqlite-backup");
-    const { hashRequestIdempotencyKey } = await import("../src/lib/google-form/idempotency");
+    const {
+      computeApprovedBatchSnapshotHash,
+      hashRequestIdempotencyKey,
+    } = await import("../src/lib/google-form/idempotency");
+    const {
+      readZaloLocks,
+      zaloLockFile,
+      zaloLockKey,
+    } = await import("../src/lib/google-form/zalo-locks");
+    const { toGoogleFormMappingDto, toGoogleFormProfileDto } = await import("../src/lib/db/sqlite");
+    const { buildPlannedFieldsForStudent } = await import("../src/lib/google-form/form-submitter");
     const { taskQueue } = await import("../src/lib/queue/task-queue");
 
     const configRoute = await import("../src/app/api/google-form/config/route");
@@ -3377,6 +3489,1193 @@ async function run() {
       "T23 (ITEM #9): reconcileUnknownSubmission atomically recomputes parent google_form_batches.status (COMPLETED/FAILED/CANCELLED)"
     );
 
+    // =========================================================================
+    // T24 (v3.9.70): Read-only Google Form Inspector (`FB_PUBLIC_LOAD_DATA_`, short link resolve,
+    //                DOM fallback, and strict SSRF / login / CAPTCHA fail-closed rejection)
+    // =========================================================================
+    const inspectRoute = await import("../src/app/api/google-form/inspect/route");
+    const {
+      detectSuggestedQuestionRole,
+      resolveAndInspectGoogleFormUrl,
+    } = await import("../src/lib/google-form/form-inspector");
+
+    // 24a: Short link redirect with share query params -> resolves to canonical /viewform,
+    //      skips decoy comment + type 8/11/12, and never misclassifies evaluative/teacher/radio questions!
+    const inspShortRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/short-form/share-params`,
+        }),
+      })
+    );
+    assert.equal(inspShortRes.status, 200);
+    const inspShortJson = await inspShortRes.json();
+    assert.equal(inspShortJson.success, true);
+    assert.equal(inspShortJson.inspection.resolvedFromShortLink, true);
+    assert.equal(inspShortJson.inspection.formId, "form_public_load_data");
+    assert.equal(inspShortJson.inspection.source, "html_payload");
+    assert.equal(inspShortJson.inspection.title, "Phiếu đăng ký Demo Day hành chính");
+    assert.equal(inspShortJson.inspection.suggestedStudentNameQuestion, "Tên của em là?");
+    assert.equal(inspShortJson.inspection.suggestedClassCodeQuestion, "Mã lớp của em là?");
+    assert.equal(
+      inspShortJson.inspection.suggestedCampusQuestion,
+      "Cơ sở trường MindX mà em đang học"
+    );
+    // Presentation blocks (type 8, 11, 12) skipped -> 8 actual questions (7 supported + 1 unsupported checkbox)
+    assert.equal(inspShortJson.inspection.questions.length, 8);
+    // P1-2 explicit trap matrix for detectSuggestedQuestionRole
+    assert.equal(
+      detectSuggestedQuestionRole("Em cảm thấy không khí lớp học hôm nay thế nào?", "text"),
+      null
+    );
+    assert.equal(
+      detectSuggestedQuestionRole("Đánh giá lớp học (1-5)", "text"),
+      null
+    );
+    assert.equal(
+      detectSuggestedQuestionRole("Họ và tên giáo viên đứng lớp", "text"),
+      null
+    );
+    assert.equal(
+      detectSuggestedQuestionRole("Họ và tên phụ huynh", "text"),
+      null
+    );
+    assert.equal(
+      detectSuggestedQuestionRole("Đánh giá cơ sở vật chất của trung tâm", "radio"),
+      null
+    );
+    assert.equal(
+      detectSuggestedQuestionRole("Họ và tên học viên", "radio"),
+      null,
+      "radio/select MUST NEVER be suggested as studentName"
+    );
+    assert.equal(
+      detectSuggestedQuestionRole("Mã lớp", "select"),
+      null,
+      "select MUST NEVER be suggested as classCode"
+    );
+    const campusQ = inspShortJson.inspection.questions.find(
+      (q: any) => q.question === "Cơ sở trường MindX mà em đang học"
+    );
+    assert.equal(campusQ.fieldType, "select");
+    assert.deepEqual(campusQ.options, [
+      "Vũng Tàu - 205A Lê Hồng Phong",
+      "HCM - Phan Văn Trị",
+    ]);
+    const radioQ = inspShortJson.inspection.questions.find(
+      (q: any) => q.question === "Hình thức tham dự Demo Day"
+    );
+    assert.equal(radioQ.fieldType, "radio");
+    assert.deepEqual(radioQ.options, ["Trực tiếp tại cơ sở", "Trực tuyến (Online)"]);
+    const checkboxQ = inspShortJson.inspection.questions.find(
+      (q: any) => q.fieldType === "unsupported"
+    );
+    assert.equal(checkboxQ.supported, false);
+
+    // 24a2 (P2-4): Production forms.gle -> docs.google.com with ?vc=0&c=0&w=1&flr=0&ouid=123456 passes cleanly
+    const mockShareFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u === "https://forms.gle/AbCdEf12") {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location:
+              "https://docs.google.com/forms/d/e/1FAIpQLSe1234567890/viewform?vc=0&c=0&w=1&flr=0&ouid=123456",
+          },
+        });
+      }
+      return new Response(
+        `<!doctype html><html><body><script>var FB_PUBLIC_LOAD_DATA_ = [null,[null,[[1,"Họ và tên học viên",null,0,[[11,null,1]]]],null,null,null,null,null,null,"Form thật"]];</script></body></html>`,
+        { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+      );
+    };
+    const shareRes = await resolveAndInspectGoogleFormUrl("https://forms.gle/AbCdEf12", {
+      fetchImpl: mockShareFetch,
+    });
+    assert.equal(shareRes.ok, true, "forms.gle with standard Google share query params MUST pass");
+    if (shareRes.ok) {
+      assert.equal(
+        shareRes.inspection.formUrl,
+        "https://docs.google.com/forms/d/e/1FAIpQLSe1234567890/viewform"
+      );
+    }
+
+    // 24a3 (P2-1): Stalled body stream aborts within timeout & mid-body error returns 502 NETWORK_ERROR (not uncaught 500!)
+    const stalledStart = Date.now();
+    const stalledRes = await resolveAndInspectGoogleFormUrl(
+      "https://docs.google.com/forms/d/e/1FAIpQLSeStall12345/viewform",
+      {
+        timeoutMs: 1000,
+        fetchImpl: async () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("<html><body>"));
+                // intentionally never closes to test body-phase deadline enforcement
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          ),
+      }
+    );
+    const stalledElapsed = Date.now() - stalledStart;
+    assert.equal(stalledRes.ok, false);
+    if (!stalledRes.ok) {
+      assert.equal(stalledRes.httpStatus, 502);
+      assert.equal(stalledRes.code, "NETWORK_ERROR");
+    }
+    assert.ok(
+      stalledElapsed < 2500,
+      `Body-phase timeout MUST abort promptly, took ${stalledElapsed}ms`
+    );
+
+    const dropBodyRes = await resolveAndInspectGoogleFormUrl(
+      "https://docs.google.com/forms/d/e/1FAIpQLSeDrop123456/viewform",
+      {
+        timeoutMs: 2000,
+        fetchImpl: async () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("<html>"));
+                controller.error(new Error("ECONNRESET mid-body"));
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          ),
+      }
+    );
+    assert.equal(dropBodyRes.ok, false);
+    if (!dropBodyRes.ok) {
+      assert.equal(dropBodyRes.httpStatus, 502);
+      assert.equal(dropBodyRes.code, "NETWORK_ERROR");
+    }
+
+    // 24a4: Response > 2 MB -> 502 RESPONSE_TOO_LARGE; redirect loop > 3 hops -> 400 TOO_MANY_REDIRECTS
+    const hugeRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_huge_body/viewform`,
+        }),
+      })
+    );
+    assert.equal(hugeRes.status, 502);
+    assert.equal((await hugeRes.json()).code, "RESPONSE_TOO_LARGE");
+
+    const loopRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/short-form/loop`,
+        }),
+      })
+    );
+    assert.equal(loopRes.status, 400);
+    assert.equal((await loopRes.json()).code, "TOO_MANY_REDIRECTS");
+
+    // 24b: DOM fallback parser on loopback mock form without FB_PUBLIC_LOAD_DATA_
+    const inspDomRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+        }),
+      })
+    );
+    assert.equal(inspDomRes.status, 200);
+    const inspDomJson = await inspDomRes.json();
+    assert.equal(inspDomJson.success, true);
+    assert.equal(inspDomJson.inspection.source, "html_dom");
+    assert.ok(inspDomJson.inspection.questions.length >= 3);
+
+    // 24c: Adversarial SSRF redirect to external domain MUST be rejected (400 UNSAFE_REDIRECT)
+    const inspEvilRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/short-form/evil`,
+        }),
+      })
+    );
+    assert.equal(inspEvilRes.status, 400);
+    const inspEvilJson = await inspEvilRes.json();
+    assert.equal(inspEvilJson.code, "UNSAFE_REDIRECT");
+
+    // 24d: Login wall redirect & CAPTCHA page MUST be rejected fail-closed (403)
+    const inspLoginRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/short-form/login`,
+        }),
+      })
+    );
+    assert.equal(inspLoginRes.status, 403);
+    assert.equal((await inspLoginRes.json()).code, "LOGIN_REQUIRED");
+
+    const inspCaptchaRes = await inspectRoute.POST(
+      makeLocalRequest("/api/google-form/inspect", {
+        method: "POST",
+        body: JSON.stringify({
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_captcha/viewform`,
+        }),
+      })
+    );
+    assert.equal(inspCaptchaRes.status, 403);
+    assert.equal((await inspCaptchaRes.json()).code, "CAPTCHA_BLOCKED");
+
+    // 24e: Metadata IP / non-Google URL & non-localhost request rejected
+    const ssrfMeta = await resolveAndInspectGoogleFormUrl("http://169.254.169.254/latest/meta-data", {
+      allowLocalTestOrigin: true,
+    });
+    assert.equal(ssrfMeta.ok, false);
+    assert.equal(ssrfMeta.code, "INVALID_URL");
+
+    const remoteInspectReq = new Request("http://192.168.1.99:3000/api/google-form/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", host: "192.168.1.99:3000" },
+      body: JSON.stringify({ formUrl: `${mockServer.baseUrl}/short-form/ok` }),
+    });
+    assert.equal((await inspectRoute.POST(remoteInspectReq)).status, 403);
+    check(
+      "T24 (v3.9.70): Read-only Form Inspector parses FB_PUBLIC_LOAD_DATA_ & DOM fallback, resolves short links, blocks SSRF/login/CAPTCHA"
+    );
+
+    // =========================================================================
+    // T25 (v3.9.70): Multi-profile creation (starts blank, 0 mappings), switching & teacherClassGroups
+    // =========================================================================
+    const { adminCenterRepo } = await import("../src/lib/db/sqlite");
+    adminCenterRepo.upsertClass({
+      classCode: "VT-C4K-JSB99",
+      centerCode: "205ALHP",
+      lmsClassId: "lms_t25_active",
+      courseName: "JSB99",
+      blockType: "CODING",
+      isMakeupClass: 0,
+      status: "RUNNING",
+      startDate: "2026-10-01",
+      endDate: "2027-01-20",
+      currentSessionNumber: 6,
+      currentSessionDate: "2026-12-27",
+      timeSlot: "14:00 - 16:00",
+      mainTeacher: "Thầy Minh Quân",
+      assistantTeacher: "Cô Lan Anh",
+      specialEvent: "",
+      activeStudentCount: 8,
+      teachingStudentCount: 8,
+      weeklyOpsJson: "{}",
+      btvnSummaryJson: "{}",
+      spckAuditJson: "{}",
+      spckTasksJson: "{}",
+      earlyWarningsJson: "[]",
+      lmsReportCardSnapshotJson: "{}",
+      btvnSyncStatus: "IDLE",
+      btvnSyncedAt: null,
+      btvnLastError: "",
+      spckTasksSyncStatus: "IDLE",
+      spckTasksSyncedAt: null,
+      spckTasksLastError: "",
+      lastScannedAt: new Date().toISOString(),
+      lastError: "",
+    });
+    adminCenterRepo.upsertClass({
+      classCode: "VT-C4K-OLD01",
+      centerCode: "205ALHP",
+      lmsClassId: "lms_t25_finished",
+      courseName: "OLD01",
+      blockType: "CODING",
+      isMakeupClass: 0,
+      status: "FINISHED",
+      startDate: "2026-06-01",
+      endDate: "2026-09-20",
+      currentSessionNumber: 14,
+      currentSessionDate: "2026-09-20",
+      timeSlot: "14:00 - 16:00",
+      mainTeacher: "Thầy Minh Quân",
+      assistantTeacher: "",
+      specialEvent: "",
+      activeStudentCount: 0,
+      teachingStudentCount: 0,
+      weeklyOpsJson: "{}",
+      btvnSummaryJson: "{}",
+      spckAuditJson: "{}",
+      spckTasksJson: "{}",
+      earlyWarningsJson: "[]",
+      lmsReportCardSnapshotJson: "{}",
+      btvnSyncStatus: "IDLE",
+      btvnSyncedAt: null,
+      btvnLastError: "",
+      spckTasksSyncStatus: "IDLE",
+      spckTasksSyncedAt: null,
+      spckTasksLastError: "",
+      lastScannedAt: new Date().toISOString(),
+      lastError: "",
+    });
+    const beforeCfg = await (
+      await configRoute.GET(makeLocalRequest("/api/google-form/config"))
+    ).json();
+    assert.equal(beforeCfg.success, true);
+    assert.ok(Array.isArray(beforeCfg.suggestedClassDetails));
+    assert.ok(Array.isArray(beforeCfg.teacherClassGroups));
+    const minhQuanGroup = beforeCfg.teacherClassGroups.find(
+      (g: any) => g.teacherName === "Thầy Minh Quân"
+    );
+    assert.ok(minhQuanGroup, "teacherClassGroups must include active mainTeacher");
+    assert.deepEqual(
+      minhQuanGroup.classCodes,
+      ["VT-C4K-JSB99"],
+      "teacherClassGroups must include active classes and exclude FINISHED classes"
+    );
+    const lanAnhGroup = beforeCfg.teacherClassGroups.find(
+      (g: any) => g.teacherName === "Cô Lan Anh"
+    );
+    assert.ok(lanAnhGroup, "teacherClassGroups must include active assistantTeacher");
+    assert.deepEqual(lanAnhGroup.classCodes, ["VT-C4K-JSB99"]);
+    const origProfileId = beforeCfg.profile.id;
+
+    const createProfRes = await configRoute.PUT(
+      makeLocalRequest("/api/google-form/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          action: "CREATE_PROFILE",
+          label: "Form điểm danh Demo Day",
+          setActive: true,
+        }),
+      })
+    );
+    assert.equal(createProfRes.status, 200);
+    const createProfJson = await createProfRes.json();
+    assert.equal(createProfJson.success, true);
+    assert.equal(createProfJson.profile.label, "Form điểm danh Demo Day");
+    assert.equal(createProfJson.profile.formUrl, "", "New profile MUST start with empty formUrl");
+    assert.equal(createProfJson.mappings.length, 0, "New profile MUST start with 0 mappings");
+    assert.ok(createProfJson.profiles.length >= 2);
+    assert.equal(googleFormRepo.getActiveProfile()?.id, createProfJson.profile.id);
+
+    // Switch back to original profile
+    const switchBackRes = await configRoute.PUT(
+      makeLocalRequest("/api/google-form/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          action: "ACTIVATE_PROFILE",
+          profileId: origProfileId,
+        }),
+      })
+    );
+    assert.equal(switchBackRes.status, 200);
+    const switchBackJson = await switchBackRes.json();
+    assert.equal(switchBackJson.profile.id, origProfileId);
+    assert.equal(googleFormRepo.getActiveProfile()?.id, origProfileId);
+
+    // P2-2: Unknown action -> 400 (0 overwrite), missing profileId -> 404 (default profile untouched!), bad CREATE_PROFILE -> 400
+    const origUrlBeforeBadPut = googleFormRepo.getProfileById(origProfileId)?.formUrl;
+    const badActionRes = await configRoute.PUT(
+      makeLocalRequest("/api/google-form/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          action: "UNKNOWN_ACTION_TYPO",
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+        }),
+      })
+    );
+    assert.equal(badActionRes.status, 400, "Unknown action MUST be rejected with 400!");
+
+    const missingIdPutRes = await configRoute.PUT(
+      makeLocalRequest("/api/google-form/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          profileId: 999999,
+          formUrl: `${mockServer.baseUrl}/forms/d/e/form_public_load_data/viewform`,
+        }),
+      })
+    );
+    assert.equal(missingIdPutRes.status, 404, "Non-existent profileId MUST return 404!");
+    assert.equal(
+      googleFormRepo.getProfileById(origProfileId)?.formUrl,
+      origUrlBeforeBadPut,
+      "Missing profileId PUT MUST NEVER overwrite default profile!"
+    );
+
+    const badSetActiveRes = await configRoute.PUT(
+      makeLocalRequest("/api/google-form/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          action: "CREATE_PROFILE",
+          label: "Bad setActive",
+          setActive: "yes",
+        }),
+      })
+    );
+    assert.equal(badSetActiveRes.status, 400);
+
+    const controlOnlyLabelRes = await configRoute.PUT(
+      makeLocalRequest("/api/google-form/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          action: "CREATE_PROFILE",
+          label: "\u0000\u0007\n\t",
+        }),
+      })
+    );
+    assert.equal(controlOnlyLabelRes.status, 400);
+    check(
+      "T25 (v3.9.70): Multi-profile CREATE_PROFILE (blank, 0 mappings), ACTIVATE_PROFILE, teacherClassGroups & strict PUT action/profileId guards"
+    );
+
+    // =========================================================================
+    // T26 (v3.9.70): Pre-submit page-load retry (flaky network recovers on attempt 2)
+    //                & stop-aware inter-student pacing delay interrupts cleanly!
+    // =========================================================================
+    await setMockForm("form_flaky_once");
+    const postsBeforeFlaky = mockServer.submissions.length;
+    const stuFlaky = {
+      ...studentA,
+      lmsStudentId: "stu_v70_flaky_1",
+      studentName: "Trịnh Gia Huy",
+    };
+    const simFlaky = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuFlaky],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simFlaky.ok, true);
+    if (!simFlaky.ok || !simFlaky.approvedSnapshotHash) throw new Error("simFlaky failed");
+    const flakyRes = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuFlaky],
+      expectedApprovedSnapshotHash: simFlaky.approvedSnapshotHash,
+      confirmApproval: true,
+      requestIdempotencyKey: "req-v70-flaky-retry",
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      pageLoadMaxAttemptsForTest: 3,
+      pageLoadBackoffMsForTest: [50, 50],
+    });
+    assert.equal(flakyRes.ok, true);
+    if (flakyRes.ok) {
+      assert.equal(
+        flakyRes.submissions[0].status,
+        "SUCCESS",
+        `Pre-submit page-load retry must recover on attempt 2, got ${flakyRes.submissions[0].status}: ${flakyRes.submissions[0].message}`
+      );
+      assert.equal(mockServer.submissions.length, postsBeforeFlaky + 1);
+    }
+
+    // 26b: Stop-aware inter-student pacing delay stops student #2 cleanly when Stop Bot fires!
+    await setMockForm("form_multi_ok");
+    const postsBeforeDelay = mockServer.submissions.length;
+    const stuDelay1 = { ...studentA, lmsStudentId: "stu_v70_delay_1", studentName: "Lý Gia Khánh" };
+    const stuDelay2 = { ...studentA, lmsStudentId: "stu_v70_delay_2", studentName: "Lý Ngọc Hân" };
+    const simDelay = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuDelay1, stuDelay2],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simDelay.ok, true);
+    if (!simDelay.ok || !simDelay.approvedSnapshotHash) throw new Error("simDelay failed");
+    let delayStopWatcher: ReturnType<typeof setInterval> | null = null;
+    let delayStopTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const delayRes = await submitGoogleFormBatch({
+        executionMode: "production",
+        periodKey: "2026-W52",
+        students: [stuDelay1, stuDelay2],
+        expectedApprovedSnapshotHash: simDelay.approvedSnapshotHash,
+        confirmApproval: true,
+        requestIdempotencyKey: "req-v70-pacing-stop",
+        allowLocalTestOrigin: true,
+        headless: true,
+        dataDirOverride: tempRoot,
+        interStudentDelayMs: 4000,
+        onBeforeStudentForTest: (idx) => {
+          if (idx === 0) {
+            delayStopWatcher = setInterval(() => {
+              if (mockServer.submissions.length > postsBeforeDelay) {
+                if (delayStopWatcher) {
+                  clearInterval(delayStopWatcher);
+                  delayStopWatcher = null;
+                }
+                delayStopTimer = setTimeout(() => taskQueue.stopQueue(), 400);
+              }
+            }, 40);
+          }
+        },
+      });
+      assert.equal(delayRes.ok, true);
+      if (delayRes.ok) {
+        assert.equal(delayRes.submissions[0].status, "SUCCESS");
+        assert.equal(
+          delayRes.submissions[1].status,
+          "CANCELLED_NOT_STARTED",
+          "Emergency stop during inter-student pacing delay MUST cancel student #2!"
+        );
+        assert.equal(mockServer.submissions.length, postsBeforeDelay + 1);
+      }
+    } finally {
+      if (delayStopWatcher) clearInterval(delayStopWatcher);
+      if (delayStopTimer) clearTimeout(delayStopTimer);
+      taskQueue.resumeQueue();
+    }
+    // 26c (P1-1): HTTP 503 CAPTCHA page MUST NOT retry and MUST immediately cancel student #2 (exact 1 GET request!)
+    await setMockForm("form_503_captcha");
+    mockServer.resetCounts();
+    const stu503Cap1 = { ...studentA, lmsStudentId: "stu_v70_503_1", studentName: "Phan Minh Khôi" };
+    const stu503Cap2 = { ...studentA, lmsStudentId: "stu_v70_503_2", studentName: "Phan Bảo Ngọc" };
+    const sim503Cap = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stu503Cap1, stu503Cap2],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(sim503Cap.ok, true);
+    if (!sim503Cap.ok || !sim503Cap.approvedSnapshotHash) throw new Error("sim503Cap failed");
+    const res503Cap = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stu503Cap1, stu503Cap2],
+      expectedApprovedSnapshotHash: sim503Cap.approvedSnapshotHash,
+      confirmApproval: true,
+      requestIdempotencyKey: "req-v70-503-captcha",
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      pageLoadMaxAttemptsForTest: 3,
+      pageLoadBackoffMsForTest: [30, 30],
+    });
+    assert.equal(res503Cap.ok, true);
+    if (res503Cap.ok) {
+      assert.equal(res503Cap.submissions[0].status, "FAILED");
+      assert.match(
+        res503Cap.submissions[0].message,
+        /\[CAPTCHA_BLOCKED\]/,
+        `503 CAPTCHA MUST fail with [CAPTCHA_BLOCKED], got: ${res503Cap.submissions[0].message}`
+      );
+      assert.equal(
+        res503Cap.submissions[1].status,
+        "CANCELLED_NOT_STARTED",
+        "503 CAPTCHA MUST immediately cancel remaining students!"
+      );
+      assert.equal(
+        mockServer.requestCount(),
+        1,
+        `503 CAPTCHA MUST hit server EXACTLY 1 time (0 retries), got ${mockServer.requestCount()}`
+      );
+    }
+    check(
+      "T26 (v3.9.70): Pre-submit page-load retry recovers from transient drop, 503 CAPTCHA stops at 1 hit & pacing delay is stop-aware"
+    );
+
+    // =========================================================================
+    // T27 (v3.9.70): Direct Auth bootstrap guard NEVER falls back to Playwright!
+    // =========================================================================
+    const {
+      lmsHttpClient,
+      setLmsBootstrapHandlerForTest,
+      setLmsDirectAuthEnabledForTest,
+      setLmsHttpTransportForTest,
+    } = await import("../src/lib/lms/lms-http-client");
+    const prevLmsTokenDir = process.env.MINDX_LMS_TOKEN_DIR;
+    const emptyAuthDir = path.join(tempRoot, "empty-lms-tokens-t27");
+    fs.mkdirSync(emptyAuthDir, { recursive: true });
+    process.env.MINDX_LMS_TOKEN_DIR = emptyAuthDir;
+    let pwCalled = false;
+    setLmsDirectAuthEnabledForTest(false);
+    setLmsBootstrapHandlerForTest(async () => {
+      pwCalled = true;
+      throw new Error("Playwright MUST NOT be called when noPlaywrightBootstrap=true");
+    });
+    try {
+      await assert.rejects(
+        () =>
+          lmsHttpClient.getValidTokenRecord("TEACHER", {
+            noPlaywrightBootstrap: true,
+            allowDirectAuth: true,
+          }),
+        /\[Token Bootstrap Required\]/
+      );
+      assert.equal(pwCalled, false, "allowDirectAuth + noPlaywrightBootstrap MUST NEVER call Playwright when Direct Auth disabled!");
+
+      // Also verify with Direct Auth ENABLED + protocol mismatch -> STILL 0 Playwright calls!
+      setLmsDirectAuthEnabledForTest(true);
+      setLmsHttpTransportForTest(async () => ({
+        status: 404,
+        body: Buffer.from(JSON.stringify({ error: { message: "PROTOCOL_MISMATCH" } }), "utf8"),
+        headers: {},
+      }));
+      await assert.rejects(
+        () =>
+          lmsHttpClient.getValidTokenRecord("TEACHER", {
+            noPlaywrightBootstrap: true,
+            allowDirectAuth: true,
+          }),
+        /\[Token Bootstrap Required\]/
+      );
+      assert.equal(
+        pwCalled,
+        false,
+        "allowDirectAuth + noPlaywrightBootstrap MUST NEVER fall back to Playwright on Direct Auth protocol error!"
+      );
+    } finally {
+      setLmsHttpTransportForTest(null);
+      setLmsBootstrapHandlerForTest(null);
+      setLmsDirectAuthEnabledForTest(null);
+      if (prevLmsTokenDir === undefined) delete process.env.MINDX_LMS_TOKEN_DIR;
+      else process.env.MINDX_LMS_TOKEN_DIR = prevLmsTokenDir;
+    }
+    check(
+      "T27 (v3.9.70): getValidTokenRecord(noPlaywrightBootstrap+allowDirectAuth) NEVER falls back to Playwright"
+    );
+
+    // =========================================================================
+    // T28 (Finding #2): Shared Zalo-lock protection in Advanced simulate/submit + corrupt file fail-closed
+    // =========================================================================
+    await setMockForm("form_multi_ok");
+    const stuZaloLocked = {
+      ...studentA,
+      lmsStudentId: "stu_f2_zalo_locked",
+      studentName: "Nguyễn Zalo Đã Nộp",
+    };
+    const stuZaloFree = {
+      ...studentA,
+      lmsStudentId: "stu_f2_zalo_free",
+      studentName: "Nguyễn Zalo Chưa Nộp",
+    };
+    const zaloFile = zaloLockFile(tempRoot);
+    fs.mkdirSync(path.dirname(zaloFile), { recursive: true });
+    try {
+      // Pre-compute a valid production approvedSnapshotHash BEFORE writing the Zalo lock
+      // so we can prove direct submitGoogleFormBatch NEVER bypasses Zalo locks even with a valid hash!
+      const preZaloProfile = toGoogleFormProfileDto(googleFormRepo.getActiveProfile()!);
+      const preZaloMappings = googleFormRepo
+        .listMappings(preZaloProfile.id, preZaloProfile.configVersion)
+        .map(toGoogleFormMappingDto);
+      const plannedZalo = buildPlannedFieldsForStudent({
+        profile: preZaloProfile,
+        mappings: preZaloMappings,
+        student: stuZaloLocked,
+      });
+      const craftedValidHash = computeApprovedBatchSnapshotHash({
+        profileId: preZaloProfile.id,
+        profileKey: preZaloProfile.profileKey,
+        formId: "form_multi_ok",
+        formUrl: `${mockServer.baseUrl}/forms/d/e/form_multi_ok/viewform`,
+        configVersion: preZaloProfile.configVersion,
+        periodKey: "2026-W52",
+        executionMode: "production",
+        studentNameQuestion: preZaloProfile.studentNameQuestion,
+        classCodeQuestion: preZaloProfile.classCodeQuestion,
+        campusAutoMap: preZaloProfile.campusAutoMap,
+        mappings: preZaloMappings.map((m) => ({
+          question: m.question,
+          fieldType: m.fieldType,
+          value: m.value,
+          sortOrder: m.sortOrder,
+        })),
+        rows: [
+          {
+            actualClassId: stuZaloLocked.actualClassId,
+            actualClassCode: stuZaloLocked.actualClassCode,
+            obligationClassId: stuZaloLocked.obligationClassId,
+            lmsStudentId: stuZaloLocked.lmsStudentId,
+            studentName: stuZaloLocked.studentName,
+            campusValue: plannedZalo.campusValue,
+            answers: plannedZalo.answers,
+          },
+        ],
+      });
+
+      fs.writeFileSync(
+        zaloFile,
+        JSON.stringify([
+          zaloLockKey("form_multi_ok", "2026-W52", " vt-c4k-jsb16 ", "  nguyễn   zalo đã nộp "),
+        ]),
+        "utf8"
+      );
+      assert.equal(readZaloLocks(tempRoot).size, 1);
+
+      // Verifier P2: case-insensitive win32 path / lowercased tempRoot MUST read cleanly without "Invalid lock path"
+      if (process.platform === "win32") {
+        assert.equal(
+          readZaloLocks(tempRoot.toLowerCase()).size,
+          1,
+          "readZaloLocks(tempRoot.toLowerCase()) must succeed on Windows!"
+        );
+      }
+
+      // Verifier P2: isolated os.tmpdir() subdir WITHOUT ALLOWED_LOCAL_DIRS override MUST work cleanly
+      const isolatedNoAllowDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-zalo-noallow-"));
+      const prevAllowedDirs = process.env.ALLOWED_LOCAL_DIRS;
+      try {
+        process.env.ALLOWED_LOCAL_DIRS = "";
+        assert.equal(
+          readZaloLocks(isolatedNoAllowDir).size,
+          0,
+          "Missing Zalo lock file in os.tmpdir() without ALLOWED_LOCAL_DIRS must return empty Set!"
+        );
+        const isoLockPath = zaloLockFile(isolatedNoAllowDir);
+        fs.mkdirSync(path.dirname(isoLockPath), { recursive: true });
+        fs.writeFileSync(
+          isoLockPath,
+          JSON.stringify([zaloLockKey("form_multi_ok", "2026-W52", "VT-C4K-JSB16", "Test Temp")]),
+          "utf8"
+        );
+        assert.equal(
+          readZaloLocks(isolatedNoAllowDir).size,
+          1,
+          "Valid Zalo lock file in os.tmpdir() without ALLOWED_LOCAL_DIRS must read cleanly!"
+        );
+      } finally {
+        process.env.ALLOWED_LOCAL_DIRS = prevAllowedDirs;
+        fs.rmSync(isolatedNoAllowDir, { recursive: true, force: true });
+      }
+
+      // Verifier P2: symlink/junction escape rejection (both config dir junction & file symlink when OS allows)
+      const escapeHostDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-zalo-escape-src-"));
+      const junctionRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-zalo-junc-root-"));
+      const fileSymRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-zalo-fsym-root-"));
+      try {
+        const outsideLockFile = path.join(escapeHostDir, "google-form-zalo-locks.json");
+        fs.writeFileSync(outsideLockFile, JSON.stringify([]), "utf8");
+        const juncConfigPath = path.join(junctionRoot, "config");
+        fs.symlinkSync(
+          escapeHostDir,
+          juncConfigPath,
+          process.platform === "win32" ? "junction" : "dir"
+        );
+        assert.throws(
+          () => readZaloLocks(junctionRoot),
+          /Invalid lock path/,
+          "Symlink/junction config dir escaping dataDir MUST fail-closed!"
+        );
+        try {
+          fs.rmdirSync(juncConfigPath);
+        } catch {
+          fs.unlinkSync(juncConfigPath);
+        }
+
+        fs.mkdirSync(path.join(fileSymRoot, "config"), { recursive: true });
+        const fileSymPath = path.join(fileSymRoot, "config", "google-form-zalo-locks.json");
+        let fileSymlinkCreated = false;
+        try {
+          fs.symlinkSync(outsideLockFile, fileSymPath, "file");
+          fileSymlinkCreated = true;
+        } catch {
+          // On Windows without Developer Mode/Admin, file symlinks throw EPERM (junction test above still ran!)
+        }
+        if (fileSymlinkCreated) {
+          assert.throws(
+            () => readZaloLocks(fileSymRoot),
+            /Invalid lock path/,
+            "File symlink at google-form-zalo-locks.json MUST fail-closed!"
+          );
+        }
+      } finally {
+        fs.rmSync(junctionRoot, { recursive: true, force: true });
+        fs.rmSync(fileSymRoot, { recursive: true, force: true });
+        fs.rmSync(escapeHostDir, { recursive: true, force: true });
+      }
+
+      const conflictZalo = detectGoogleFormRosterConflicts({
+        students: [stuZaloLocked, stuZaloFree],
+        formId: "form_multi_ok",
+        periodKey: "2026-W52",
+        executionMode: "production",
+        dataDirOverride: tempRoot,
+      });
+      assert.equal(conflictZalo.ok, true);
+      assert.equal(conflictZalo.hasBlockingConflicts, true);
+      assert.deepEqual(conflictZalo.blockedRowIndices, [0]);
+      assert.equal(conflictZalo.resolvedStudents[0].lockedStatus, "SUCCESS");
+      assert.equal(conflictZalo.resolvedStudents[0].lockedBatchId, "ZALO_IMPORT");
+      assert.equal(conflictZalo.resolvedStudents[1].lockedStatus, null);
+      assert.ok(
+        conflictZalo.conflicts.some(
+          (c) =>
+            c.kind === "ALREADY_LOCKED_SUBMISSION" &&
+            c.message.includes("đã được khóa đối chiếu từ lịch sử Zalo")
+        )
+      );
+
+      const simZalo = simulateGoogleFormBatch({
+        executionMode: "production",
+        periodKey: "2026-W52",
+        students: [stuZaloLocked, stuZaloFree],
+        allowLocalTestOrigin: true,
+        dataDirOverride: tempRoot,
+      });
+      assert.equal(simZalo.ok, true);
+      if (simZalo.ok) {
+        assert.equal(simZalo.canApprove, false);
+        assert.equal(simZalo.previewRows[0].blocked, true);
+        assert.equal(simZalo.previewRows[1].blocked, false);
+      }
+
+      // Direct submitGoogleFormBatch with valid snapshot hash MUST STILL block Zalo-locked student (0 DB writes, 0 POSTs!)
+      const batchesBeforeZalo = countTable("google_form_batches");
+      const postsBeforeZalo = mockServer.submissions.length;
+      const directZaloSubmit = await submitGoogleFormBatch({
+        executionMode: "production",
+        periodKey: "2026-W52",
+        students: [stuZaloLocked],
+        confirmApproval: true,
+        requestIdempotencyKey: "req-f2-direct-zalo-bypass",
+        expectedApprovedSnapshotHash: craftedValidHash,
+        allowLocalTestOrigin: true,
+        headless: true,
+        dataDirOverride: tempRoot,
+        waitForCompletion: true,
+      });
+      assert.equal(directZaloSubmit.ok, false);
+      if (!directZaloSubmit.ok) {
+        assert.equal(directZaloSubmit.httpStatus, 409);
+        assert.equal(directZaloSubmit.code, "DUPLICATE_LOCKED_SUBMISSION");
+        assert.match(directZaloSubmit.error, /lịch sử Zalo/i);
+      }
+      assert.equal(countTable("google_form_batches"), batchesBeforeZalo);
+      assert.equal(mockServer.submissions.length, postsBeforeZalo);
+
+      // Corrupt Zalo locks file -> BOTH simulate & direct submit MUST fail-closed with 409 ZALO_LOCKS_UNREADABLE!
+      fs.writeFileSync(zaloFile, "{corrupt-zalo-json", "utf8");
+      const simCorruptZalo = simulateGoogleFormBatch({
+        executionMode: "production",
+        periodKey: "2026-W52",
+        students: [stuZaloFree],
+        allowLocalTestOrigin: true,
+        dataDirOverride: tempRoot,
+      });
+      assert.equal(simCorruptZalo.ok, false);
+      if (!simCorruptZalo.ok) {
+        assert.equal(simCorruptZalo.httpStatus, 409);
+        assert.equal(simCorruptZalo.code, "ZALO_LOCKS_UNREADABLE");
+      }
+      const routeSimCorrupt = await simulateRoute.POST(
+        makeLocalRequest("/api/google-form/simulate", {
+          method: "POST",
+          body: JSON.stringify({
+            executionMode: "production",
+            periodKey: "2026-W52",
+            students: [stuZaloFree],
+          }),
+        })
+      );
+      assert.equal(routeSimCorrupt.status, 409);
+
+      const submitCorruptZalo = await submitGoogleFormBatch({
+        executionMode: "production",
+        periodKey: "2026-W52",
+        students: [stuZaloLocked],
+        confirmApproval: true,
+        requestIdempotencyKey: "req-f2-corrupt-zalo",
+        expectedApprovedSnapshotHash: craftedValidHash,
+        allowLocalTestOrigin: true,
+        headless: true,
+        dataDirOverride: tempRoot,
+        waitForCompletion: true,
+      });
+      assert.equal(submitCorruptZalo.ok, false);
+      if (!submitCorruptZalo.ok) {
+        assert.equal(submitCorruptZalo.httpStatus, 409);
+        assert.equal(submitCorruptZalo.code, "ZALO_LOCKS_UNREADABLE");
+      }
+      assert.equal(countTable("google_form_batches"), batchesBeforeZalo);
+      assert.equal(mockServer.submissions.length, postsBeforeZalo);
+    } finally {
+      if (fs.existsSync(zaloFile)) fs.unlinkSync(zaloFile);
+    }
+    check(
+      "T28 (Finding #2): Shared Zalo-lock protection blocks Advanced simulate & direct submit and fails-closed on corrupt lock file"
+    );
+
+    // =========================================================================
+    // T29 (Finding #3): Concurrent duplicate batch blocked while earlier rows are PENDING;
+    //                   same-key replay still succeeds; CANCELLED_NOT_STARTED unlocks retry
+    // =========================================================================
+    await setMockForm("form_multi_ok");
+    const stuPendingDup = {
+      ...studentA,
+      lmsStudentId: "stu_f3_pending_dup",
+      studentName: "Đỗ Hoàng Phúc",
+    };
+    const simPendingDup = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simPendingDup.ok, true);
+    if (!simPendingDup.ok || !simPendingDup.approvedSnapshotHash) throw new Error("simPendingDup failed");
+    const pendingDupHash = simPendingDup.approvedSnapshotHash;
+
+    let releaseF3Blocker!: () => void;
+    const f3BlockerDone = new Promise<void>((resolve) => {
+      releaseF3Blocker = resolve;
+    });
+    const f3BlockerTask = taskQueue.enqueue({
+      id: "test-blocker-f3-pending",
+      jobType: "CUSTOM",
+      description: "Hold queue so batch #1 stays PENDING",
+      execute: async () => {
+        await f3BlockerDone;
+        return "done";
+      },
+    });
+
+    const f3Key1 = "req-f3-pending-batch-1";
+    const batch1Pending = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      confirmApproval: true,
+      requestIdempotencyKey: f3Key1,
+      expectedApprovedSnapshotHash: pendingDupHash,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: false,
+    });
+    assert.equal(batch1Pending.ok, true);
+    if (!batch1Pending.ok) throw new Error("batch1Pending failed");
+    assert.equal(batch1Pending.queued, true);
+    assert.equal(batch1Pending.submissions[0].status, "PENDING");
+
+    // While row is PENDING: simulate MUST see ALREADY_LOCKED_SUBMISSION (PENDING)!
+    const simWhilePending = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simWhilePending.ok, true);
+    if (simWhilePending.ok) {
+      assert.equal(simWhilePending.canApprove, false);
+      assert.ok(
+        simWhilePending.conflicts.some(
+          (c) => c.kind === "ALREADY_LOCKED_SUBMISSION" && c.message.includes("PENDING")
+        )
+      );
+    }
+
+    // While row is PENDING: a 2nd batch with a NEW requestIdempotencyKey MUST be blocked 409 (0 extra batches)!
+    const batchesBeforeF3Dup = countTable("google_form_batches");
+    const dupWhilePending = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-f3-pending-batch-2-new-key",
+      expectedApprovedSnapshotHash: pendingDupHash,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: false,
+    });
+    assert.equal(dupWhilePending.ok, false);
+    if (!dupWhilePending.ok) {
+      assert.equal(dupWhilePending.httpStatus, 409);
+      assert.equal(dupWhilePending.code, "DUPLICATE_LOCKED_SUBMISSION");
+    }
+    assert.equal(countTable("google_form_batches"), batchesBeforeF3Dup);
+
+    // Tier-1 exact double-click replay with the SAME key while PENDING STILL succeeds as replayed!
+    const replayWhilePending = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      confirmApproval: true,
+      requestIdempotencyKey: f3Key1,
+      expectedApprovedSnapshotHash: pendingDupHash,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: false,
+    });
+    assert.equal(replayWhilePending.ok, true);
+    if (replayWhilePending.ok) {
+      assert.equal(replayWhilePending.replayed, true);
+      assert.equal(replayWhilePending.batch.batchId, batch1Pending.batch.batchId);
+    }
+
+    // Cancel batch #1 -> CANCELLED_NOT_STARTED unlocks retry!
+    taskQueue.stopQueue();
+    releaseF3Blocker();
+    await f3BlockerTask;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(googleFormRepo.getBatch(batch1Pending.batch.batchId)?.status, "CANCELLED");
+    taskQueue.resumeQueue();
+
+    const simAfterPendingCancel = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simAfterPendingCancel.ok, true);
+    if (simAfterPendingCancel.ok) assert.equal(simAfterPendingCancel.canApprove, true);
+
+    const retryAfterCancel = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuPendingDup],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-f3-retry-after-cancel",
+      expectedApprovedSnapshotHash: pendingDupHash,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: true,
+    });
+    assert.equal(retryAfterCancel.ok, true);
+    if (retryAfterCancel.ok) {
+      assert.equal(retryAfterCancel.submissions[0].status, "SUCCESS");
+    }
+    check(
+      "T29 (Finding #3): PENDING rows block concurrent duplicate batches while preserving Tier-1 replay & unlocking after CANCELLED_NOT_STARTED"
+    );
+
+    // =========================================================================
+    // T30 (Finding #9): Fail-fast FORM_STRUCTURE_ERROR cancels remaining students in batch (1 GET, 0 POSTs)
+    // =========================================================================
+    await setMockForm("form_missing_option");
+    mockServer.resetCounts();
+    const postsBeforeF9 = mockServer.submissions.length;
+    const stuFse1 = {
+      ...studentA,
+      lmsStudentId: "stu_f9_fse_1",
+      studentName: "Trần Gia Hưng",
+    };
+    const stuFse2 = {
+      ...studentA,
+      lmsStudentId: "stu_f9_fse_2",
+      studentName: "Trần Ngọc Mai",
+    };
+    const simF9 = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuFse1, stuFse2],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simF9.ok, true);
+    if (!simF9.ok || !simF9.approvedSnapshotHash) throw new Error("simF9 failed");
+    const resF9 = await submitGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuFse1, stuFse2],
+      confirmApproval: true,
+      requestIdempotencyKey: "req-f9-failfast-structure",
+      expectedApprovedSnapshotHash: simF9.approvedSnapshotHash,
+      allowLocalTestOrigin: true,
+      headless: true,
+      dataDirOverride: tempRoot,
+      waitForCompletion: true,
+    });
+    assert.equal(resF9.ok, true);
+    if (resF9.ok) {
+      assert.equal(resF9.submissions[0].status, "FAILED");
+      assert.match(resF9.submissions[0].message, /\[FORM_STRUCTURE_ERROR\]/);
+      assert.equal(
+        resF9.submissions[1].status,
+        "CANCELLED_NOT_STARTED",
+        "Finding #9: Remaining students MUST be immediately CANCELLED_NOT_STARTED after FORM_STRUCTURE_ERROR!"
+      );
+      assert.match(resF9.submissions[1].message, /\[FORM_STRUCTURE_ERROR\]/);
+      assert.equal(
+        mockServer.requestCount(),
+        1,
+        `Finding #9: Expected exact 1 GET for fail-fast FORM_STRUCTURE_ERROR, got ${mockServer.requestCount()}`
+      );
+      assert.equal(mockServer.submissions.length, postsBeforeF9);
+    }
+    // Also verify FAILED row does NOT block retry in simulateGoogleFormBatch
+    const simAfterF9Fail = simulateGoogleFormBatch({
+      executionMode: "production",
+      periodKey: "2026-W52",
+      students: [stuFse1],
+      allowLocalTestOrigin: true,
+      dataDirOverride: tempRoot,
+    });
+    assert.equal(simAfterF9Fail.ok, true);
+    if (simAfterF9Fail.ok) assert.equal(simAfterF9Fail.canApprove, true);
+    check(
+      "T30 (Finding #9): Fail-fast FORM_STRUCTURE_ERROR marks student #1 FAILED & immediately cancels student #2 (1 GET, 0 POSTs)"
+    );
+
+    // =========================================================================
+    // T31 (Finding #10): Safe Google share query params on forms.gle short links
+    //                    canonicalize cleanly while rejecting suspicious/unknown params
+    // =========================================================================
+    const fetchedShortUrls: string[] = [];
+    const mockShortShareFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      fetchedShortUrls.push(u);
+      if (u === "https://forms.gle/AbCdEf12") {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: "https://docs.google.com/forms/d/e/1FAIpQLSe1234567890/viewform?usp=sf_link",
+          },
+        });
+      }
+      return new Response(
+        `<!doctype html><html><body><script>var FB_PUBLIC_LOAD_DATA_ = [null,[null,[[1,"Tên của em là?",null,0,[[11,null,1]]]],null,null,null,null,null,null,"Form rút gọn"]];</script></body></html>`,
+        { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+      );
+    };
+    const okShortParamRes = await resolveAndInspectGoogleFormUrl(
+      "https://forms.gle/AbCdEf12?usp=sf_link&hl=vi",
+      { fetchImpl: mockShortShareFetch }
+    );
+    assert.equal(okShortParamRes.ok, true, "forms.gle with ?usp=sf_link&hl=vi MUST resolve cleanly");
+    if (okShortParamRes.ok) {
+      assert.equal(okShortParamRes.inspection.resolvedFromShortLink, true);
+      assert.equal(okShortParamRes.inspection.formId, "1FAIpQLSe1234567890");
+    }
+    assert.equal(
+      fetchedShortUrls[0],
+      "https://forms.gle/AbCdEf12",
+      "forms.gle hop URL MUST be canonicalized without query params before fetching!"
+    );
+
+    let rejectedFetchCalled = false;
+    const rejectFetch: typeof fetch = async () => {
+      rejectedFetchCalled = true;
+      throw new Error("Fetch MUST NOT be called for rejected forms.gle query params!");
+    };
+    const evilShortParamRes = await resolveAndInspectGoogleFormUrl(
+      "https://forms.gle/AbCdEf12?redirect=https://evil.example",
+      { fetchImpl: rejectFetch }
+    );
+    assert.equal(evilShortParamRes.ok, false);
+    if (!evilShortParamRes.ok) {
+      assert.equal(evilShortParamRes.httpStatus, 400);
+      assert.equal(evilShortParamRes.code, "INVALID_URL");
+    }
+    const unknownShortParamRes = await resolveAndInspectGoogleFormUrl(
+      "https://forms.gle/AbCdEf12?foo=bar",
+      { fetchImpl: rejectFetch }
+    );
+    assert.equal(unknownShortParamRes.ok, false);
+    if (!unknownShortParamRes.ok) {
+      assert.equal(unknownShortParamRes.httpStatus, 400);
+      assert.equal(unknownShortParamRes.code, "INVALID_URL");
+    }
+    assert.equal(rejectedFetchCalled, false);
+    check(
+      "T31 (Finding #10): forms.gle allows safe Google share query params (canonicalized pre-fetch) & rejects suspicious/unknown params"
+    );
+
     // Final invariant: playwright-auth was NEVER created or touched!
     assert.equal(
       fs.existsSync(tempPwAuthDir),
@@ -3385,7 +4684,7 @@ async function run() {
     );
 
     console.log(
-      `\n🎉 ALL ${passed}/24 GOOGLE FORM BACKEND + REAL PLAYWRIGHT CHROMIUM TESTS PASSED (isolated in ${tempRoot})!`
+      `\n🎉 ALL ${passed}/32 GOOGLE FORM BACKEND + REAL PLAYWRIGHT CHROMIUM TESTS PASSED (isolated in ${tempRoot})!`
     );
   } finally {
     await new Promise<void>((resolve) => mockServer.server.close(() => resolve()));

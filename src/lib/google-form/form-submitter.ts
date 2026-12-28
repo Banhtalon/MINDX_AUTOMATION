@@ -50,6 +50,7 @@ import {
   normalizeGoogleFormObligationResolutions,
   type GoogleFormRosterConflict,
 } from "./lms-roster-fetcher";
+import { readZaloLocks, zaloLockKey } from "./zalo-locks";
 import {
   MAX_GOOGLE_FORM_STUDENTS_PER_BATCH,
   type GoogleFormBatchDto,
@@ -776,13 +777,14 @@ export function simulateGoogleFormBatch(
     periodKey: pkCheck.periodKey,
     executionMode,
     obligationResolutions: normRes.resolutions,
+    dataDirOverride: params.dataDirOverride,
   });
 
   if (!conflictResult.ok) {
     return {
       ok: false,
-      httpStatus: 400,
-      code: "CONFLICT_CHECK_FAILED",
+      httpStatus: conflictResult.code === "ZALO_LOCKS_UNREADABLE" ? 409 : 400,
+      code: conflictResult.code || "CONFLICT_CHECK_FAILED",
       error: conflictResult.error || "Không kiểm tra được danh sách học viên.",
     };
   }
@@ -904,12 +906,13 @@ class FormPreSubmitBlockError extends Error {
       | "FORM_STRUCTURE_ERROR"
       | "QUEUE_STOPPED",
     message: string,
-    abortRemainingBatch = false
+    abortRemainingBatch?: boolean
   ) {
     super(message);
     this.name = "FormPreSubmitBlockError";
     this.blockCode = blockCode;
-    this.abortRemainingBatch = abortRemainingBatch;
+    this.abortRemainingBatch =
+      abortRemainingBatch ?? blockCode === "FORM_STRUCTURE_ERROR";
   }
 }
 
@@ -1597,6 +1600,14 @@ export interface SubmitGoogleFormBatchParams {
   expectedApprovedSnapshotHash?: string;
   requestIdempotencyKey?: string;
   confirmApproval?: boolean;
+  /** Optional Quick-mode metadata stored inside approvedPayloadJson for Tier-1 replay verification (0 PII). */
+  quickRequestMeta?: {
+    revision: string;
+    classCodes: string[];
+    skipped: number;
+  };
+  /** Optional pacing delay (ms) between consecutive students (stop-aware). Defaults to 1500ms in real production, 0ms in dry-run/local-test. */
+  interStudentDelayMs?: number;
   /** Test/harness options */
   allowLocalTestOrigin?: boolean;
   headless?: boolean;
@@ -1608,6 +1619,8 @@ export interface SubmitGoogleFormBatchParams {
   screenshotFailureInjectForTest?: boolean;
   preSubmitDelayMsForTest?: number;
   submitScrollTimeoutMsForTest?: number;
+  pageLoadMaxAttemptsForTest?: number;
+  pageLoadBackoffMsForTest?: number[];
   injectGuardWriteFailureForTest?: boolean;
   onBeforeStudentForTest?: (index: number, submissionUuid: string) => Promise<void> | void;
 }
@@ -2069,6 +2082,15 @@ export async function submitGoogleFormBatch(
     totalRows: resolvedRows.length,
     mappings: mappingInputs,
     obligationResolutions: normRes.resolutions,
+    ...(params.quickRequestMeta
+      ? {
+          quickRequestMeta: {
+            revision: params.quickRequestMeta.revision,
+            classCodes: [...params.quickRequestMeta.classCodes].sort(),
+            skipped: params.quickRequestMeta.skipped,
+          },
+        }
+      : {}),
   });
 
   // P1-2: Before creating a new batch or checking queue-stopped, inspect any active non-CANCELLED Tier-1 requestKey.
@@ -2117,6 +2139,71 @@ export async function submitGoogleFormBatch(
       error:
         "Hàng đợi đang ở trạng thái Dừng khẩn cấp (Stop Bot). Vui lòng bấm 'Tiếp tục chạy' trước khi nộp.",
     };
+  }
+
+  // Production server lock #5: Shared Zalo-lock protection (fail-closed BEFORE any SQLite write!).
+  if (executionMode === "production" && formId && periodKey) {
+    let zaloLocks: Set<string>;
+    try {
+      zaloLocks = readZaloLocks(params.dataDirOverride);
+    } catch {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "ZALO_LOCKS_UNREADABLE",
+        error:
+          "Không đọc được dữ liệu khóa đối chiếu từ lịch sử Zalo (tệp bị lỗi hoặc không hợp lệ). Đã dừng an toàn trước khi nộp.",
+      };
+    }
+    if (zaloLocks.size > 0) {
+      const zaloConflicts: GoogleFormRosterConflict[] = [];
+      for (let idx = 0; idx < resolvedRows.length; idx++) {
+        const row = resolvedRows[idx];
+        if (
+          zaloLocks.has(
+            zaloLockKey(formId, periodKey, row.actualClassCode, row.studentName)
+          )
+        ) {
+          zaloConflicts.push({
+            conflictKey: `zalo-locked:${formId}:${periodKey}:${row.actualClassCode}:${row.lmsStudentId}:${idx}`,
+            kind: "ALREADY_LOCKED_SUBMISSION",
+            severity: "BLOCKING",
+            lmsStudentId: row.lmsStudentId,
+            studentName: row.studentName,
+            formId,
+            periodKey,
+            classes: [
+              {
+                actualClassId: row.actualClassId,
+                actualClassCode: row.actualClassCode,
+                obligationClassId: row.obligationClassId,
+                source: "EXISTING_SUBMISSION",
+                batchId: "ZALO_IMPORT",
+                status: "SUCCESS",
+              },
+              {
+                actualClassId: row.actualClassId,
+                actualClassCode: row.actualClassCode,
+                obligationClassId: row.obligationClassId,
+                source: "CURRENT_BATCH",
+              },
+            ],
+            resolved: false,
+            rowIndices: [idx],
+            message: `Học viên '${row.studentName}' (lớp ${row.actualClassCode}) đã được khóa đối chiếu từ lịch sử Zalo trong kỳ '${periodKey}' — chặn nộp trùng.`,
+          });
+        }
+      }
+      if (zaloConflicts.length > 0) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: "DUPLICATE_LOCKED_SUBMISSION",
+          conflicts: zaloConflicts,
+          error: `Chặn duyệt lô vì có ${zaloConflicts.length} học viên đã được khóa đối chiếu từ lịch sử Zalo trong kỳ '${periodKey}'.`,
+        };
+      }
+    }
   }
 
   // Atomic Tier-1 + Tier-2 + DB conflict check & batch creation inside BEGIN IMMEDIATE transaction
@@ -2406,36 +2493,118 @@ export async function submitGoogleFormBatch(
               context = await browser.newContext({
                 viewport: { width: 1440, height: 960 },
               });
-              const page = await context.newPage();
+              let page = await context.newPage();
 
-              await page.goto(formUrl, {
-                waitUntil: "domcontentloaded",
-                timeout: 25000,
-              });
+              // Safe pre-submit page-load retry (max 3 attempts; strictly BEFORE any SUBMITTING/write;
+              // NEVER retries QUEUE_STOPPED, LOGIN_REQUIRED, CAPTCHA_BLOCKED, or UNEXPECTED_REDIRECT!).
+              const maxLoadAttempts =
+                typeof params.pageLoadMaxAttemptsForTest === "number" &&
+                Number.isInteger(params.pageLoadMaxAttemptsForTest) &&
+                params.pageLoadMaxAttemptsForTest >= 1
+                  ? Math.min(5, params.pageLoadMaxAttemptsForTest)
+                  : 3;
+              const loadBackoffsMs =
+                Array.isArray(params.pageLoadBackoffMsForTest) &&
+                params.pageLoadBackoffMsForTest.length > 0
+                  ? params.pageLoadBackoffMsForTest
+                  : [1000, 2000];
 
-              if (isQueueEmergencyStopped(startEpoch)) {
-                googleFormRepo.finalizeSubmission({
-                  submissionUuid: sub.submissionUuid,
-                  status: "CANCELLED_NOT_STARTED",
-                  message: "Đã dừng khẩn cấp bởi giáo viên ngay sau khi mở biểu mẫu (chưa nộp).",
-                });
-                abortBatchAfterRow = true;
-                abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
-                break rowScope;
-              }
+              for (let loadAttempt = 1; loadAttempt <= maxLoadAttempts; loadAttempt++) {
+                if (isQueueEmergencyStopped(startEpoch)) {
+                  googleFormRepo.finalizeSubmission({
+                    submissionUuid: sub.submissionUuid,
+                    status: "CANCELLED_NOT_STARTED",
+                    message: "Đã dừng khẩn cấp bởi giáo viên trước khi tải biểu mẫu (chưa nộp).",
+                  });
+                  abortBatchAfterRow = true;
+                  abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
+                  break rowScope;
+                }
+                if (loadAttempt > 1) {
+                  await page.close().catch(() => {});
+                  page = await context.newPage();
+                }
+                try {
+                  const navRes = await runStopAwareAction({
+                    startEpoch,
+                    stopMessage:
+                      "Đã dừng khẩn cấp bởi giáo viên trong lúc tải biểu mẫu (chưa nộp).",
+                    action: () =>
+                      page.goto(formUrl, {
+                        waitUntil: "domcontentloaded",
+                        timeout: 25000,
+                      }),
+                  });
 
-              // Pre-fill safety: login wall, CAPTCHA, and redirected URL verification
-              await assertNoLoginOrCaptcha(page);
+                  if (isQueueEmergencyStopped(startEpoch)) {
+                    googleFormRepo.finalizeSubmission({
+                      submissionUuid: sub.submissionUuid,
+                      status: "CANCELLED_NOT_STARTED",
+                      message:
+                        "Đã dừng khẩn cấp bởi giáo viên ngay sau khi mở biểu mẫu (chưa nộp).",
+                    });
+                    abortBatchAfterRow = true;
+                    abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
+                    break rowScope;
+                  }
 
-              const finalUrlCheck = parseAndValidateGoogleFormUrl(page.url(), {
-                allowLocalTestOrigin,
-              });
-              if (!finalUrlCheck.ok || finalUrlCheck.formId !== formId) {
-                throw new FormPreSubmitBlockError(
-                  "UNEXPECTED_REDIRECT",
-                  "[UNEXPECTED_REDIRECT] Đường dẫn biểu mẫu sau chuyển hướng không khớp với Google Form đã duyệt.",
-                  true
-                );
+                  // Pre-fill safety FIRST (BEFORE checking 5xx retry!):
+                  // Google anti-bot `/sorry/index` CAPTCHA pages often return HTTP 503.
+                  // Login wall, CAPTCHA, and unexpected redirects MUST fail-closed on attempt 1
+                  // with 0 retries and immediately cancel remaining rows in the batch!
+                  await assertNoLoginOrCaptcha(page);
+
+                  const finalUrlCheck = parseAndValidateGoogleFormUrl(page.url(), {
+                    allowLocalTestOrigin,
+                  });
+                  if (!finalUrlCheck.ok || finalUrlCheck.formId !== formId) {
+                    throw new FormPreSubmitBlockError(
+                      "UNEXPECTED_REDIRECT",
+                      "[UNEXPECTED_REDIRECT] Đường dẫn biểu mẫu sau chuyển hướng không khớp với Google Form đã duyệt.",
+                      true
+                    );
+                  }
+
+                  if (navRes && navRes.status() >= 500) {
+                    throw new Error(`Google Form tạm thời trả mã HTTP ${navRes.status()}.`);
+                  }
+                  break;
+                } catch (loadErr) {
+                  if (loadErr instanceof FormPreSubmitBlockError) {
+                    throw loadErr;
+                  }
+                  if (loadAttempt >= maxLoadAttempts) {
+                    throw loadErr;
+                  }
+                  const backoffMs = Math.max(
+                    0,
+                    Number(
+                      loadBackoffsMs[Math.min(loadAttempt - 1, loadBackoffsMs.length - 1)] ?? 1000
+                    )
+                  );
+                  taskQueue.log({
+                    jobId: `gf-batch-${batchId}`,
+                    jobType: "GOOGLE_FORM_SUBMIT",
+                    classId: sub.actualClassCode,
+                    level: "WARN",
+                    message: `[${i + 1}/${createdSubmissions.length}] Lớp ${sub.actualClassCode}: tải trang Form lỗi lần ${loadAttempt}/${maxLoadAttempts}, thử lại sau ${backoffMs}ms (chưa nộp).`,
+                  });
+                  const waitEnd = Date.now() + backoffMs;
+                  while (Date.now() < waitEnd) {
+                    if (isQueueEmergencyStopped(startEpoch)) {
+                      googleFormRepo.finalizeSubmission({
+                        submissionUuid: sub.submissionUuid,
+                        status: "CANCELLED_NOT_STARTED",
+                        message:
+                          "Đã dừng khẩn cấp bởi giáo viên trong lúc chờ tải lại biểu mẫu (chưa nộp).",
+                      });
+                      abortBatchAfterRow = true;
+                      abortReasonForRemaining = "Đã dừng khẩn cấp bởi giáo viên.";
+                      break rowScope;
+                    }
+                    await sleep(Math.min(100, Math.max(10, waitEnd - Date.now())));
+                  }
+                }
               }
 
               // Fill all fields sequentially across pages
@@ -2990,6 +3159,34 @@ export async function submitGoogleFormBatch(
                 abortReasonForRemaining || "Lô nộp Form đã được dừng an toàn."
               );
               break;
+            }
+
+            // Stop-aware inter-student pacing delay (default 1500ms only on real production runs)
+            const effectiveInterDelayMs =
+              typeof params.interStudentDelayMs === "number" &&
+              Number.isFinite(params.interStudentDelayMs) &&
+              params.interStudentDelayMs >= 0
+                ? Math.min(15_000, Math.floor(params.interStudentDelayMs))
+                : executionMode === "production" && !allowLocalTestOrigin
+                  ? 1500
+                  : 0;
+            if (effectiveInterDelayMs > 0 && i < createdSubmissions.length - 1) {
+              const delayEnd = Date.now() + effectiveInterDelayMs;
+              let stoppedDuringDelay = false;
+              while (Date.now() < delayEnd) {
+                if (isQueueEmergencyStopped(startEpoch)) {
+                  stoppedDuringDelay = true;
+                  break;
+                }
+                await sleep(Math.min(100, Math.max(10, delayEnd - Date.now())));
+              }
+              if (stoppedDuringDelay) {
+                googleFormRepo.markPendingRowsCancelledNotStarted(
+                  batchId,
+                  "Đã dừng khẩn cấp bởi giáo viên trong khoảng nghỉ giữa các học viên."
+                );
+                break;
+              }
             }
           }
         }

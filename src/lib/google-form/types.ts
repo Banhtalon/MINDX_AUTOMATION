@@ -306,3 +306,46 @@ export type ValidatePeriodKeyResult =
       ok: false;
       error: string;
     };
+
+export type GoogleFormSuggestedQuestionRole =
+  | "studentName"
+  | "classCode"
+  | "campus"
+  | null;
+
+export interface GoogleFormInspectedQuestionDto {
+  question: string;
+  fieldType: GoogleFormFieldType | "unsupported";
+  supported: boolean;
+  rawTypeCode?: number;
+  required: boolean;
+  options: string[];
+  suggestedRole: GoogleFormSuggestedQuestionRole;
+}
+
+export interface GoogleFormInspectResultDto {
+  formUrl: string;
+  formId: string;
+  title: string;
+  questions: GoogleFormInspectedQuestionDto[];
+  suggestedStudentNameQuestion: string | null;
+  suggestedClassCodeQuestion: string | null;
+  suggestedCampusQuestion: string | null;
+  resolvedFromShortLink: boolean;
+  source: "html_payload" | "html_dom";
+}
+
+export interface GoogleFormSuggestedClassDto {
+  classCode: string;
+  className?: string;
+  courseName?: string;
+  teacherRole?: string;
+  isSubstitute?: boolean;
+  isMakeup?: boolean;
+  studentCount?: number;
+}
+
+export interface GoogleFormTeacherClassGroupDto {
+  teacherName: string;
+  classCodes: string[];
+}

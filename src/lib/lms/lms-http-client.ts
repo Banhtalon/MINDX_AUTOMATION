@@ -2945,6 +2945,7 @@ export class LmsHttpClient {
       staleCheckEpoch?: number;
       adoptNewerTokenIfAvailable?: boolean;
       noPlaywrightBootstrap?: boolean;
+      allowDirectAuth?: boolean;
     },
     fn: (startEpoch: number) => Promise<CachedLmsFirebaseToken>
   ): Promise<CachedLmsFirebaseToken> {
@@ -2953,6 +2954,7 @@ export class LmsHttpClient {
     const bootstrapMap = this.getBootstrapMap();
     const expectedCreds = resolveLmsCredentialsForRole(role);
     const allowAdopt = options.adoptNewerTokenIfAvailable !== false;
+    let retriedAfterBootstrapRequired = false;
 
     const canAdoptToken = (cand: CachedLmsFirebaseToken | null): cand is CachedLmsFirebaseToken => {
       if (!allowAdopt || !cand) return false;
@@ -2981,13 +2983,17 @@ export class LmsHttpClient {
           try {
             return await existingAuth;
           } catch (existingErr) {
+            const canRetryAuthLocally =
+              !options.noPlaywrightBootstrap ||
+              (Boolean(options.allowDirectAuth) && !retriedAfterBootstrapRequired);
             if (
-              !options.noPlaywrightBootstrap &&
+              canRetryAuthLocally &&
               (isLmsTokenBootstrapRequiredError(existingErr) ||
                 (existingErr as any)?.isPermanentRefreshError === true)
             ) {
-              // In-flight caller could not bootstrap (e.g. `noPlaywrightBootstrap: true` or refresh-only lock);
+              // In-flight caller could not bootstrap (e.g. `noPlaywrightBootstrap: true` without `allowDirectAuth`);
               // this caller permits Direct Auth / Playwright -> loop and acquire the lock cleanly.
+              retriedAfterBootstrapRequired = true;
               continue;
             }
             if (
@@ -4333,6 +4339,7 @@ export class LmsHttpClient {
       cachedApiKeyHint?: string;
       forceFreshApiKey?: boolean;
       rejectedApiKey?: string;
+      noPlaywrightFallback?: boolean;
     }
   ): Promise<CachedLmsFirebaseToken> {
     ensureQueueNotStopped();
@@ -4366,6 +4373,11 @@ export class LmsHttpClient {
         // Protocol / endpoint incompatibility or missing API key -> fall back cleanly to Playwright SSO bootstrap
       }
     }
+    if (options?.noPlaywrightFallback) {
+      throw new Error(
+        `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Không thể đăng nhập LMS (${role}) qua Direct Auth API ở chế độ không mở trình duyệt.`
+      );
+    }
     return await this.bootstrapFirebaseTokenViaPlaywrightUnlocked(role, startEpoch);
   }
 
@@ -4395,7 +4407,7 @@ export class LmsHttpClient {
    */
   public async getValidTokenRecord(
     role: LmsAuthRole,
-    options?: { forceRefresh?: boolean; noPlaywrightBootstrap?: boolean }
+    options?: { forceRefresh?: boolean; noPlaywrightBootstrap?: boolean; allowDirectAuth?: boolean }
   ): Promise<CachedLmsFirebaseToken> {
     ensureQueueNotStopped();
     const expectedCreds = resolveLmsCredentialsForRole(role);
@@ -4411,7 +4423,7 @@ export class LmsHttpClient {
       return initialCached;
     }
 
-    if (options?.noPlaywrightBootstrap && !initialCached) {
+    if (options?.noPlaywrightBootstrap && !options?.allowDirectAuth && !initialCached) {
       throw new Error(
         `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Chưa có Firebase token LMS (${role}) hợp lệ trên đĩa để chạy chế độ thuần API không trình duyệt.`
       );
@@ -4423,6 +4435,7 @@ export class LmsHttpClient {
       {
         adoptNewerTokenIfAvailable: !options?.forceRefresh,
         noPlaywrightBootstrap: Boolean(options?.noPlaywrightBootstrap),
+        allowDirectAuth: Boolean(options?.allowDirectAuth),
       },
       async (startEpoch) => {
         let cached = readCachedLmsToken(role);
@@ -4471,7 +4484,7 @@ export class LmsHttpClient {
               // -> NEVER delete cached token or trigger login loop!
               throw refreshErr;
             }
-            if (options?.noPlaywrightBootstrap) {
+            if (options?.noPlaywrightBootstrap && !options?.allowDirectAuth) {
               throw new Error(
                 `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Không gia hạn được Firebase token LMS (${role}) ở chế độ thuần API; cần đăng nhập lại trong hàng đợi.`
               );
@@ -4489,7 +4502,7 @@ export class LmsHttpClient {
           }
         }
 
-        if (options?.noPlaywrightBootstrap) {
+        if (options?.noPlaywrightBootstrap && !options?.allowDirectAuth) {
           throw new Error(
             `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Chưa có Firebase token LMS (${role}) hợp lệ trên đĩa để chạy chế độ thuần API không trình duyệt.`
           );
@@ -4499,6 +4512,7 @@ export class LmsHttpClient {
           cachedApiKeyHint: apiKeyHint,
           forceFreshApiKey,
           rejectedApiKey: rejectedApiKey || undefined,
+          noPlaywrightFallback: Boolean(options?.noPlaywrightBootstrap),
         });
       }
     );

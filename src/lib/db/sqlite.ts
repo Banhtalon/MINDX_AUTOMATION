@@ -16666,6 +16666,83 @@ export const googleFormRepo = {
       .all() as GoogleFormProfileRecord[];
   },
 
+  setActiveProfile(profileId: number): GoogleFormProfileRecord {
+    const cleanId = parsePositiveGoogleFormIntId(profileId);
+    if (cleanId === null) {
+      throw new Error("[googleFormRepo.setActiveProfile] profileId không hợp lệ.");
+    }
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const target = db
+        .prepare(`SELECT * FROM google_form_profiles WHERE id = ? LIMIT 1`)
+        .get(cleanId) as GoogleFormProfileRecord | undefined;
+      if (!target) {
+        throw new Error(
+          `[googleFormRepo.setActiveProfile] Không tìm thấy hồ sơ biểu mẫu id=${cleanId}.`
+        );
+      }
+      db.prepare(`UPDATE google_form_profiles SET isActive = 0`).run();
+      db.prepare(
+        `UPDATE google_form_profiles
+         SET isActive = 1, updatedAt = datetime('now','localtime')
+         WHERE id = ?`
+      ).run(cleanId);
+      return db
+        .prepare(`SELECT * FROM google_form_profiles WHERE id = ? LIMIT 1`)
+        .get(cleanId) as GoogleFormProfileRecord;
+    });
+  },
+
+  createProfile(input: {
+    label: string;
+    profileKey?: string;
+    setActive?: boolean;
+  }): GoogleFormProfileRecord {
+    const cleanLabel =
+      sanitizeGoogleFormText(input.label, 160) || GOOGLE_FORM_DEFAULT_PROFILE_LABEL;
+    const rawKey = sanitizeGoogleFormText(input.profileKey ?? "", 64)
+      .replace(/[^A-Za-z0-9_-]/g, "_")
+      .slice(0, 64);
+    const profileKey =
+      rawKey || `profile_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const shouldActivate = input.setActive !== false;
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const dup = db
+        .prepare(`SELECT id FROM google_form_profiles WHERE profileKey = ? LIMIT 1`)
+        .get(profileKey) as { id?: number } | undefined;
+      if (dup) {
+        throw new Error(
+          `[googleFormRepo.createProfile] Mã hồ sơ '${profileKey}' đã tồn tại.`
+        );
+      }
+      if (shouldActivate) {
+        db.prepare(`UPDATE google_form_profiles SET isActive = 0`).run();
+      }
+      const res = db
+        .prepare(`
+          INSERT INTO google_form_profiles (
+            profileKey, label, formId, formUrl, configVersion,
+            studentNameQuestion, classCodeQuestion, campusAutoMapJson, isActive,
+            createdAt, updatedAt
+          )
+          VALUES (?, ?, '', '', 1, ?, ?, ?, ?, datetime('now','localtime'), datetime('now','localtime'))
+        `)
+        .run(
+          profileKey,
+          cleanLabel,
+          GOOGLE_FORM_DEFAULT_STUDENT_NAME_QUESTION,
+          GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION,
+          GOOGLE_FORM_DEFAULT_CAMPUS_AUTO_MAP_JSON,
+          shouldActivate ? 1 : 0
+        );
+      return db
+        .prepare(`SELECT * FROM google_form_profiles WHERE id = ? LIMIT 1`)
+        .get(Number(res.lastInsertRowid)) as GoogleFormProfileRecord;
+    });
+  },
+
   saveProfile(input: GoogleFormSaveProfileInput): {
     profile: GoogleFormProfileRecord;
     versionBumped: boolean;
@@ -16677,6 +16754,11 @@ export const googleFormRepo = {
         existing = db
           .prepare(`SELECT * FROM google_form_profiles WHERE id = ? LIMIT 1`)
           .get(input.id) as GoogleFormProfileRecord | undefined;
+        if (!existing) {
+          throw new Error(
+            `[googleFormRepo.saveProfile] Không tìm thấy hồ sơ biểu mẫu id=${input.id}.`
+          );
+        }
       }
       const profileKey =
         sanitizeGoogleFormText(input.profileKey ?? existing?.profileKey ?? GOOGLE_FORM_DEFAULT_PROFILE_KEY, 64) ||
@@ -17406,9 +17488,10 @@ export const googleFormRepo = {
         };
       }
 
-      // 3. Check locked SUBMITTING/SUCCESS/UNKNOWN rows in DB (INCLUDING hiddenAt IS NOT NULL!)
+      // 3. Check locked PENDING/SUBMITTING/SUCCESS/UNKNOWN rows in DB (INCLUDING hiddenAt IS NOT NULL!)
       //    Match by either `obligationClassId` OR `actualClassId` so a makeup class row that
-      //    already fulfilled a shared primary obligation cannot be re-submitted under its own ID.
+      //    already fulfilled a shared primary obligation cannot be re-submitted under its own ID,
+      //    and concurrent duplicate batches cannot queue while earlier rows are still PENDING.
       const lockedStmt = db.prepare(`
         SELECT * FROM google_form_submissions
         WHERE executionMode = ?
@@ -17416,7 +17499,7 @@ export const googleFormRepo = {
           AND periodKey = ?
           AND lmsStudentId = ?
           AND (obligationClassId IN (?, ?) OR actualClassId IN (?, ?))
-          AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+          AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN')
         LIMIT 1
       `);
 
@@ -17470,7 +17553,7 @@ export const googleFormRepo = {
           code: "DUPLICATE_LOCKED_SUBMISSION",
           httpStatus: 409,
           conflicts: lockedConflicts,
-          error: `Chặn duyệt lô vì có ${lockedConflicts.length} học viên đã ở trạng thái khóa SUBMITTING/SUCCESS/UNKNOWN trong kỳ '${periodKey}'.`,
+          error: `Chặn duyệt lô vì có ${lockedConflicts.length} học viên đã ở trạng thái khóa PENDING/SUBMITTING/SUCCESS/UNKNOWN trong kỳ '${periodKey}'.`,
         };
       }
 
@@ -17532,14 +17615,17 @@ export const googleFormRepo = {
             const sharedOblId = resolution.obligationClassId?.trim() || "";
             const hasExistingLockedInGroup = existingRows.some(
               (e) =>
-                (e.status === "SUBMITTING" || e.status === "SUCCESS" || e.status === "UNKNOWN") &&
+                (e.status === "PENDING" ||
+                  e.status === "SUBMITTING" ||
+                  e.status === "SUCCESS" ||
+                  e.status === "UNKNOWN") &&
                 (e.obligationClassId === sharedOblId ||
                   resolution.actualClassIds.includes(e.actualClassId))
             );
             if (!sharedOblId) {
               reason = `Xác nhận gộp nghĩa vụ học bù cho '${stuRows[0].studentName}' bắt buộc phải chỉ định rõ obligationClassId của lớp chính.`;
             } else if (hasExistingLockedInGroup) {
-              reason = `Nghĩa vụ học bù gộp của '${stuRows[0].studentName}' đã có bản ghi khóa SUBMITTING/SUCCESS/UNKNOWN ở một trong các lớp liên quan.`;
+              reason = `Nghĩa vụ học bù gộp của '${stuRows[0].studentName}' đã có bản ghi khóa PENDING/SUBMITTING/SUCCESS/UNKNOWN ở một trong các lớp liên quan.`;
             } else if (stuRows.every((r) => r.obligationClassId === sharedOblId)) {
               isValidResolution = true;
             } else {
@@ -18061,7 +18147,7 @@ export const googleFormRepo = {
   },
 
   /**
-   * Returns all locked/active (`SUBMITTING`, `SUCCESS`, `UNKNOWN`) rows for a student in a `(formId, periodKey)`
+   * Returns all locked/active (`PENDING`, `SUBMITTING`, `SUCCESS`, `UNKNOWN`) rows for a student in a `(formId, periodKey)`
    * INCLUDING rows whose history has been hidden (`hiddenAt IS NOT NULL`).
    */
   findActiveOrLockedSubmissionsForStudent(params: {
@@ -18084,7 +18170,7 @@ export const googleFormRepo = {
             AND periodKey = ?
             AND lmsStudentId = ?
             AND executionMode = ?
-            AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+            AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN')
           ORDER BY id DESC
         `)
         .all(formId, periodKey, lmsStudentId, params.executionMode) as GoogleFormSubmissionRecord[];
@@ -18096,7 +18182,7 @@ export const googleFormRepo = {
         WHERE formId = ?
           AND periodKey = ?
           AND lmsStudentId = ?
-          AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+          AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN')
         ORDER BY id DESC
       `)
       .all(formId, periodKey, lmsStudentId) as GoogleFormSubmissionRecord[];

@@ -2,8 +2,10 @@ import { parseCentreIdsList } from "../config";
 import { googleFormRepo, type GoogleFormSubmissionRecord } from "../db/sqlite";
 import { lmsHttpClient } from "../lms/lms-http-client";
 import type { LmsAuthRole } from "../playwright/auth";
+import { sanitizeErrorMessage } from "../security/secret-redactor";
 import { normalizeVietnameseNamePreserveTones } from "../utils/vietnamese-match";
 import { validatePeriodKey } from "./idempotency";
+import { readZaloLocks, zaloLockKey } from "./zalo-locks";
 import {
   MAX_GOOGLE_FORM_STUDENTS_PER_BATCH,
   type GoogleFormConflictKind,
@@ -147,6 +149,11 @@ export interface FetchLmsRosterParams {
   lmsClientOverride?: LmsRosterClientAdapter;
   /** Default `true`: strictly HTTP-only, never launches Playwright or escalates role. */
   httpOnlyNoPlaywright?: boolean;
+  /**
+   * When `true` alongside `httpOnlyNoPlaywright`, permits pure HTTP Direct Auth token
+   * bootstrap/refresh if no cached token exists on disk (still 0 Playwright launches).
+   */
+  allowDirectAuthBootstrap?: boolean;
   maxPages?: number;
   itemsPerPage?: number;
 }
@@ -480,6 +487,22 @@ export async function fetchLmsActiveStudentsForGoogleForm(
 
   const noPlaywrightBootstrap = params.httpOnlyNoPlaywright !== false;
   const client: LmsRosterClientAdapter = params.lmsClientOverride ?? lmsHttpClient;
+
+  // Seamless pure-HTTP Direct Auth bootstrap when opted in (NEVER launches Playwright!).
+  if (params.allowDirectAuthBootstrap === true && client === lmsHttpClient) {
+    try {
+      await lmsHttpClient.getValidTokenRecord(role, {
+        noPlaywrightBootstrap: true,
+        allowDirectAuth: true,
+      });
+    } catch (authErr) {
+      return {
+        ok: false,
+        code: "PAGINATION_ERROR",
+        error: `Không thể xác thực phiên LMS (${role}) để lấy danh sách học viên: ${sanitizeErrorMessage(authErr)}`,
+      };
+    }
+  }
   const maxPages =
     typeof params.maxPages === "number" && Number.isInteger(params.maxPages) && params.maxPages >= 1
       ? Math.min(20, params.maxPages)
@@ -954,12 +977,15 @@ export interface DetectRosterConflictsParams {
     lmsStudentId: string;
     executionMode?: GoogleFormExecutionMode;
   }) => GoogleFormSubmissionRecord[];
-  /** When true, skips SQLite lookup (e.g., draft preview before periodKey is provided) */
+  /** When true, skips SQLite & Zalo lock lookup (e.g., draft preview before periodKey is provided) */
   skipDbLookup?: boolean;
+  /** Optional isolated dataDir override for reading Zalo lock files in tests */
+  dataDirOverride?: string;
 }
 
 export interface DetectRosterConflictsResult {
   ok: boolean;
+  code?: string;
   error?: string;
   studentsCount: number;
   hasBlockingConflicts: boolean;
@@ -1024,6 +1050,25 @@ export function detectGoogleFormRosterConflicts(
   const resolutionByStudent = new Map<string, GoogleFormObligationResolution>();
   for (const res of normRes.resolutions) {
     resolutionByStudent.set(res.lmsStudentId, res);
+  }
+
+  let zaloLocks = new Set<string>();
+  if (!params.skipDbLookup && formId && normalizedPeriodKey) {
+    try {
+      zaloLocks = readZaloLocks(params.dataDirOverride);
+    } catch {
+      return {
+        ok: false,
+        code: "ZALO_LOCKS_UNREADABLE",
+        error:
+          "Không đọc được dữ liệu khóa đối chiếu từ lịch sử Zalo (tệp bị lỗi hoặc không hợp lệ). Đã dừng an toàn trước khi duyệt/nộp.",
+        studentsCount: rawStudents.length,
+        hasBlockingConflicts: true,
+        conflicts: [],
+        resolvedStudents: [],
+        blockedRowIndices: [],
+      };
+    }
   }
 
   // Always check production locks against SQLite unless a specific executionMode is requested;
@@ -1275,7 +1320,10 @@ export function detectGoogleFormRosterConflicts(
         const sharedOblId = String(resolution.obligationClassId || "").trim();
         const hasExistingLockedInGroup = existingRows.some(
           (e) =>
-            (e.status === "SUBMITTING" || e.status === "SUCCESS" || e.status === "UNKNOWN") &&
+            (e.status === "PENDING" ||
+              e.status === "SUBMITTING" ||
+              e.status === "SUCCESS" ||
+              e.status === "UNKNOWN") &&
             (e.obligationClassId === sharedOblId ||
               resolution.actualClassIds.includes(e.actualClassId))
         );
@@ -1318,7 +1366,7 @@ export function detectGoogleFormRosterConflicts(
 
     const blockedReason =
       resolution && resolutionCoversAll && resolution.resolutionKind === "SHARED_MAKEUP_OBLIGATION"
-        ? `Nghĩa vụ học bù gộp của học viên '${studentName}' đã có bản ghi khóa SUBMITTING/SUCCESS/UNKNOWN ở lớp liên quan trong kỳ '${normalizedPeriodKey}'.`
+        ? `Nghĩa vụ học bù gộp của học viên '${studentName}' đã có bản ghi khóa PENDING/SUBMITTING/SUCCESS/UNKNOWN ở lớp liên quan trong kỳ '${normalizedPeriodKey}'.`
         : `Học viên '${studentName}' xuất hiện ở ${distinctActualClassIds.size} lớp khác nhau trong cùng kỳ '${normalizedPeriodKey}'. Bắt buộc giáo viên xác nhận rõ là 2 môn độc lập hay cùng 1 nghĩa vụ (chọn rõ lớp chính) trước khi duyệt.`;
 
     conflicts.push({
@@ -1372,57 +1420,105 @@ export function detectGoogleFormRosterConflicts(
     });
   }
 
-  // 5. Already-locked SQLite submissions (`SUBMITTING` | `SUCCESS` | `UNKNOWN`, INCLUDING hidden rows!)
+  // 5. Already-locked SQLite submissions (`PENDING` | `SUBMITTING` | `SUCCESS` | `UNKNOWN`, INCLUDING hidden rows!)
+  //    AND shared Zalo-lock protection across BOTH Quick and Advanced modes
   for (const idx of verifiedIndices) {
     const row = normalizedRows[idx];
     const existingRows = existingLockedByStudent.get(row.lmsStudentId) ?? [];
     const matchingLocked = existingRows.find(
       (ex) =>
-        (ex.status === "SUBMITTING" || ex.status === "SUCCESS" || ex.status === "UNKNOWN") &&
+        (ex.status === "PENDING" ||
+          ex.status === "SUBMITTING" ||
+          ex.status === "SUCCESS" ||
+          ex.status === "UNKNOWN") &&
         (ex.obligationClassId === row.obligationClassId ||
           ex.obligationClassId === row.actualClassId ||
           ex.actualClassId === row.obligationClassId ||
           ex.actualClassId === row.actualClassId)
     );
-    if (!matchingLocked) continue;
+    if (matchingLocked) {
+      blockedIndices.add(idx);
+      row.lockedStatus = matchingLocked.status;
+      row.lockedSubmissionUuid = matchingLocked.submissionUuid;
+      row.lockedBatchId = matchingLocked.batchId;
 
-    blockedIndices.add(idx);
-    row.lockedStatus = matchingLocked.status;
-    row.lockedSubmissionUuid = matchingLocked.submissionUuid;
-    row.lockedBatchId = matchingLocked.batchId;
+      conflicts.push({
+        conflictKey: `locked:${dbLookupMode}:${formId}:${normalizedPeriodKey}:${row.obligationClassId}:${row.lmsStudentId}:${idx}`,
+        kind: "ALREADY_LOCKED_SUBMISSION",
+        severity: "BLOCKING",
+        lmsStudentId: row.lmsStudentId,
+        studentName: row.studentName,
+        formId,
+        periodKey: normalizedPeriodKey,
+        classes: [
+          {
+            actualClassId: matchingLocked.actualClassId,
+            actualClassCode: matchingLocked.actualClassCode,
+            obligationClassId: matchingLocked.obligationClassId,
+            source: "EXISTING_SUBMISSION",
+            submissionUuid: matchingLocked.submissionUuid,
+            batchId: matchingLocked.batchId,
+            status: matchingLocked.status,
+            hiddenAt: matchingLocked.hiddenAt,
+          },
+          {
+            actualClassId: row.actualClassId,
+            actualClassCode: row.actualClassCode,
+            obligationClassId: row.obligationClassId,
+            source: "CURRENT_BATCH",
+          },
+        ],
+        resolved: false,
+        rowIndices: [idx],
+        message: `Học viên '${row.studentName}' đã bị khóa nộp trùng (${matchingLocked.status}${
+          matchingLocked.hiddenAt ? ", đã ẩn lịch sử" : ""
+        }) cho lớp ${matchingLocked.actualClassCode} trong kỳ '${normalizedPeriodKey}'.`,
+      });
+      continue;
+    }
 
-    conflicts.push({
-      conflictKey: `locked:${dbLookupMode}:${formId}:${normalizedPeriodKey}:${row.obligationClassId}:${row.lmsStudentId}:${idx}`,
-      kind: "ALREADY_LOCKED_SUBMISSION",
-      severity: "BLOCKING",
-      lmsStudentId: row.lmsStudentId,
-      studentName: row.studentName,
-      formId,
-      periodKey: normalizedPeriodKey,
-      classes: [
-        {
-          actualClassId: matchingLocked.actualClassId,
-          actualClassCode: matchingLocked.actualClassCode,
-          obligationClassId: matchingLocked.obligationClassId,
-          source: "EXISTING_SUBMISSION",
-          submissionUuid: matchingLocked.submissionUuid,
-          batchId: matchingLocked.batchId,
-          status: matchingLocked.status,
-          hiddenAt: matchingLocked.hiddenAt,
-        },
-        {
-          actualClassId: row.actualClassId,
-          actualClassCode: row.actualClassCode,
-          obligationClassId: row.obligationClassId,
-          source: "CURRENT_BATCH",
-        },
-      ],
-      resolved: false,
-      rowIndices: [idx],
-      message: `Học viên '${row.studentName}' đã bị khóa nộp trùng (${matchingLocked.status}${
-        matchingLocked.hiddenAt ? ", đã ẩn lịch sử" : ""
-      }) cho lớp ${matchingLocked.actualClassCode} trong kỳ '${normalizedPeriodKey}'.`,
-    });
+    if (
+      zaloLocks.size > 0 &&
+      formId &&
+      normalizedPeriodKey &&
+      zaloLocks.has(
+        zaloLockKey(formId, normalizedPeriodKey, row.actualClassCode, row.studentName)
+      )
+    ) {
+      blockedIndices.add(idx);
+      row.lockedStatus = "SUCCESS";
+      row.lockedSubmissionUuid = null;
+      row.lockedBatchId = "ZALO_IMPORT";
+
+      conflicts.push({
+        conflictKey: `zalo-locked:${formId}:${normalizedPeriodKey}:${row.actualClassCode}:${row.lmsStudentId}:${idx}`,
+        kind: "ALREADY_LOCKED_SUBMISSION",
+        severity: "BLOCKING",
+        lmsStudentId: row.lmsStudentId,
+        studentName: row.studentName,
+        formId,
+        periodKey: normalizedPeriodKey,
+        classes: [
+          {
+            actualClassId: row.actualClassId,
+            actualClassCode: row.actualClassCode,
+            obligationClassId: row.obligationClassId,
+            source: "EXISTING_SUBMISSION",
+            batchId: "ZALO_IMPORT",
+            status: "SUCCESS",
+          },
+          {
+            actualClassId: row.actualClassId,
+            actualClassCode: row.actualClassCode,
+            obligationClassId: row.obligationClassId,
+            source: "CURRENT_BATCH",
+          },
+        ],
+        resolved: false,
+        rowIndices: [idx],
+        message: `Học viên '${row.studentName}' (lớp ${row.actualClassCode}) đã được khóa đối chiếu từ lịch sử Zalo trong kỳ '${normalizedPeriodKey}' — chặn nộp trùng.`,
+      });
+    }
   }
 
   const hasBlockingConflicts = conflicts.some(

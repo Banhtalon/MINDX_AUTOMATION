@@ -29,6 +29,8 @@ import {
   type GoogleFormReconcileStatus,
   type GoogleFormRosterStudent,
   type GoogleFormSubmissionDto,
+  type GoogleFormSuggestedClassDto,
+  type GoogleFormTeacherClassGroupDto,
 } from "@/lib/google-form/types";
 import { EvidencePreviewModal } from "./EvidencePreviewModal";
 import { MappingConfigModal } from "./MappingConfigModal";
@@ -89,6 +91,70 @@ interface SimulatePreviewRow {
 interface SuggestedClassItem {
   classCode: string;
   label: string;
+  isSubstitute?: boolean;
+  isMakeup?: boolean;
+}
+
+function extractSafeFailedSubmissionsFromBatch(
+  submissions: GoogleFormSubmissionDto[]
+): {
+  failedRows: GoogleFormSubmissionDto[];
+  unknownCount: number;
+  successCount: number;
+} {
+  if (!Array.isArray(submissions) || submissions.length === 0) {
+    return { failedRows: [], unknownCount: 0, successCount: 0 };
+  }
+  const unsafeKeys = new Set<string>();
+  let unknownCount = 0;
+  let successCount = 0;
+
+  const makeActualKey = (sub: GoogleFormSubmissionDto): string =>
+    `act::${String(sub.lmsStudentId || "").trim().toLowerCase()}::${String(
+      sub.actualClassId || sub.actualClassCode || ""
+    )
+      .trim()
+      .toLowerCase()}`;
+
+  const makeObligationKey = (sub: GoogleFormSubmissionDto): string =>
+    `obl::${String(sub.lmsStudentId || "").trim().toLowerCase()}::${String(
+      sub.obligationClassId || sub.actualClassId || sub.actualClassCode || ""
+    )
+      .trim()
+      .toLowerCase()}`;
+
+  for (const sub of submissions) {
+    const st = String(sub.status || "").toUpperCase();
+    if (st === "UNKNOWN") unknownCount += 1;
+    else if (st === "SUCCESS" || st === "DRY_RUN_OK" || st === "SIMULATED") {
+      successCount += 1;
+    }
+    if (st !== "FAILED") {
+      unsafeKeys.add(makeActualKey(sub));
+      unsafeKeys.add(makeObligationKey(sub));
+    }
+  }
+
+  const failedRows: GoogleFormSubmissionDto[] = [];
+  const seen = new Set<string>();
+  for (const sub of submissions) {
+    if (String(sub.status || "").toUpperCase() !== "FAILED") continue;
+    if (!sub.lmsStudentId?.trim() || !sub.actualClassId?.trim()) continue;
+    const actKey = makeActualKey(sub);
+    const oblKey = makeObligationKey(sub);
+    if (
+      unsafeKeys.has(actKey) ||
+      unsafeKeys.has(oblKey) ||
+      seen.has(actKey) ||
+      seen.has(oblKey)
+    ) {
+      continue;
+    }
+    seen.add(actKey);
+    seen.add(oblKey);
+    failedRows.push(sub);
+  }
+  return { failedRows, unknownCount, successCount };
 }
 
 type OutboundGuardStatusCode =
@@ -158,26 +224,43 @@ function clearPersistedIdempotencyKey(scopeKey: string): void {
   }
 }
 
-function normalizeSuggestedClasses(raw: unknown): SuggestedClassItem[] {
+function normalizeSuggestedClasses(
+  raw: unknown,
+  rawDetails?: unknown
+): SuggestedClassItem[] {
+  const detailsByCode = new Map<string, GoogleFormSuggestedClassDto>();
+  if (Array.isArray(rawDetails)) {
+    for (const item of rawDetails) {
+      if (!isPlainObject(item)) continue;
+      const code = String(item.classCode || "").trim().toUpperCase();
+      if (!code) continue;
+      detailsByCode.set(code, item as unknown as GoogleFormSuggestedClassDto);
+    }
+  }
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const list: SuggestedClassItem[] = [];
   for (const item of raw) {
     let classCode = "";
-    let label = "";
     if (typeof item === "string") {
       classCode = item.trim().toUpperCase();
-      label = classCode;
     } else if (isPlainObject(item)) {
       classCode = String(item.classCode || item.code || item.name || "")
         .trim()
         .toUpperCase();
-      const course = String(item.courseName || "").trim();
-      label = course ? `${classCode}` : classCode;
     }
     if (!classCode || seen.has(classCode)) continue;
     seen.add(classCode);
-    list.push({ classCode, label });
+    const detail = detailsByCode.get(classCode);
+    const isSubstitute = Boolean(detail?.isSubstitute);
+    const isMakeup = Boolean(detail?.isMakeup || classCode.endsWith("-HB"));
+    const suffix = isSubstitute ? " · Dạy thay" : "";
+    list.push({
+      classCode,
+      label: `${classCode}${suffix}`,
+      isSubstitute,
+      isMakeup,
+    });
   }
   return list;
 }
@@ -320,8 +403,13 @@ export function GoogleFormWorkspace({
 
   // Config & Outbound Guard state
   const [profile, setProfile] = useState<GoogleFormProfileDto | null>(null);
+  const [profiles, setProfiles] = useState<GoogleFormProfileDto[]>([]);
   const [mappings, setMappings] = useState<GoogleFormMappingDto[]>([]);
   const [suggestedClasses, setSuggestedClasses] = useState<SuggestedClassItem[]>([]);
+  const [teacherClassGroups, setTeacherClassGroups] = useState<
+    GoogleFormTeacherClassGroupDto[]
+  >([]);
+  const [selectedAdminTeacher, setSelectedAdminTeacher] = useState("");
   const [outboundGuardStatus, setOutboundGuardStatus] =
     useState<OutboundGuardStatusCode>("ALLOWED");
   const [outboundGuardLocked, setOutboundGuardLocked] = useState(false);
@@ -329,11 +417,12 @@ export function GoogleFormWorkspace({
   const [guardNote, setGuardNote] = useState("");
   const [guardBusy, setGuardBusy] = useState(false);
 
-  // LMS Roster Fetch state
+  // LMS Roster Fetch state (default TEACHER so teachers fetch their own classes immediately)
   const [classCodesInput, setClassCodesInput] = useState("");
-  const [lmsRole, setLmsRole] = useState<"ADMIN" | "TEACHER">("ADMIN");
+  const [lmsRole, setLmsRole] = useState<"ADMIN" | "TEACHER">("TEACHER");
   const [fetchingLms, setFetchingLms] = useState(false);
   const [classSummaries, setClassSummaries] = useState<ClassFetchSummary[]>([]);
+  const didAutoFillClassesRef = useRef(false);
 
   // Main Roster Table & Conflict / Simulation state
   const [rows, setRows] = useState<RosterRowItem[]>(() =>
@@ -361,6 +450,7 @@ export function GoogleFormWorkspace({
   const [activeBatchSubmissions, setActiveBatchSubmissions] = useState<
     GoogleFormSubmissionDto[]
   >([]);
+  const [pollError, setPollError] = useState<string | null>(null);
 
   // History & UNKNOWN Reconciliation state
   const [historyOpen, setHistoryOpen] = useState(initialHistoryOpen);
@@ -388,6 +478,26 @@ export function GoogleFormWorkspace({
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
+  const pollGenRef = useRef(0);
+  const activeBatchRef = useRef<GoogleFormBatchDto | null>(null);
+  const activePollBatchIdRef = useRef<string | null>(null);
+  const restoringBatchIdRef = useRef<string | null>(null);
+  const pollErrorRef = useRef<string | null>(null);
+  const pollBatchStatusRef = useRef<
+    ((batchId: string, idemScopeKey?: string) => void) | null
+  >(null);
+  const loadHistoryRef = useRef<(() => Promise<void>) | null>(null);
+
+  const MAX_POLL_TRANSIENT_RETRIES = 10;
+
+  useEffect(() => {
+    activeBatchRef.current = activeBatch;
+  }, [activeBatch]);
+
+  useEffect(() => {
+    pollErrorRef.current = pollError;
+  }, [pollError]);
 
   const invalidateApproval = useCallback(() => {
     setApprovedSnapshotHash(null);
@@ -414,10 +524,37 @@ export function GoogleFormWorkspace({
       if (isPlainObject(data.profile)) {
         setProfile(data.profile as unknown as GoogleFormProfileDto);
       }
+      if (Array.isArray(data.profiles)) {
+        setProfiles(data.profiles as GoogleFormProfileDto[]);
+      }
       if (Array.isArray(data.mappings)) {
         setMappings(data.mappings as GoogleFormMappingDto[]);
       }
-      setSuggestedClasses(normalizeSuggestedClasses(data.suggestedClasses));
+      const nextSuggested = normalizeSuggestedClasses(
+        data.suggestedClasses,
+        data.suggestedClassDetails
+      );
+      setSuggestedClasses(nextSuggested);
+      if (Array.isArray(data.teacherClassGroups)) {
+        setTeacherClassGroups(
+          data.teacherClassGroups as GoogleFormTeacherClassGroupDto[]
+        );
+      }
+      if (
+        !didAutoFillClassesRef.current &&
+        (!initialStudents || initialStudents.length === 0) &&
+        nextSuggested.length > 0
+      ) {
+        didAutoFillClassesRef.current = true;
+        setClassCodesInput((prev) =>
+          prev.trim()
+            ? prev
+            : nextSuggested
+                .slice(0, 30)
+                .map((c) => c.classCode)
+                .join(", ")
+        );
+      }
       const guardSt = String(data.outboundGuardStatus || "ALLOWED").toUpperCase();
       setOutboundGuardStatus(guardSt as OutboundGuardStatusCode);
       setOutboundGuardLocked(Boolean(data.outboundGuardLocked));
@@ -429,7 +566,7 @@ export function GoogleFormWorkspace({
     } finally {
       setConfigLoaded(true);
     }
-  }, []);
+  }, [initialStudents]);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -437,30 +574,90 @@ export function GoogleFormWorkspace({
       const res = await fetch("/api/google-form/history?limit=120", {
         cache: "no-store",
       });
+      if (unmountedRef.current) return;
       const { ok, data } = await readApiJson(res);
-      if (!ok) return;
+      if (unmountedRef.current || !ok) return;
       if (Array.isArray(data.submissions)) {
         setHistorySubmissions(data.submissions as GoogleFormSubmissionDto[]);
       }
       if (Array.isArray(data.unresolvedUnknowns)) {
         setUnresolvedUnknowns(data.unresolvedUnknowns as GoogleFormSubmissionDto[]);
       }
+      if (Array.isArray(data.batches)) {
+        const runningBatch = (data.batches as GoogleFormBatchDto[]).find(
+          (b) => b && (b.status === "APPROVED" || b.status === "RUNNING")
+        );
+        const needsRestore =
+          Boolean(runningBatch) &&
+          restoringBatchIdRef.current !== runningBatch!.batchId &&
+          (activeBatchRef.current?.batchId !== runningBatch!.batchId ||
+            (activePollBatchIdRef.current !== runningBatch!.batchId &&
+              !pollErrorRef.current));
+        if (runningBatch && needsRestore && !unmountedRef.current) {
+          restoringBatchIdRef.current = runningBatch.batchId;
+          activeBatchRef.current = runningBatch;
+          pollErrorRef.current = null;
+          setPollError(null);
+          setActiveBatch(runningBatch);
+          try {
+            const subRes = await fetch(
+              `/api/google-form/submit?batchId=${encodeURIComponent(runningBatch.batchId)}`,
+              { cache: "no-store" }
+            );
+            if (unmountedRef.current) return;
+            const subJson = await readApiJson(subRes);
+            if (unmountedRef.current) return;
+            if (subJson.ok) {
+              if (isPlainObject(subJson.data.batch)) {
+                const latestBatch = subJson.data
+                  .batch as unknown as GoogleFormBatchDto;
+                activeBatchRef.current = latestBatch;
+                setActiveBatch(latestBatch);
+              }
+              if (Array.isArray(subJson.data.submissions)) {
+                setActiveBatchSubmissions(
+                  subJson.data.submissions as GoogleFormSubmissionDto[]
+                );
+              }
+            }
+          } catch {
+            // pollBatchStatus below will retry and surface any terminal error
+          } finally {
+            if (restoringBatchIdRef.current === runningBatch.batchId) {
+              restoringBatchIdRef.current = null;
+            }
+          }
+          if (unmountedRef.current) return;
+          const restoredStatus =
+            activeBatchRef.current?.status ?? runningBatch.status;
+          if (restoredStatus === "APPROVED" || restoredStatus === "RUNNING") {
+            pollBatchStatusRef.current?.(runningBatch.batchId);
+          }
+        }
+      }
     } catch {
       // ignore transient network errors
     } finally {
-      setHistoryLoading(false);
+      if (!unmountedRef.current) {
+        setHistoryLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadConfig();
-    void loadHistory();
-  }, [loadConfig, loadHistory]);
+    loadHistoryRef.current = loadHistory;
+  }, [loadHistory]);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      pollGenRef.current += 1;
+      activePollBatchIdRef.current = null;
+      restoringBatchIdRef.current = null;
       if (pollTimerRef.current) {
         clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
       }
     };
   }, []);
@@ -468,42 +665,106 @@ export function GoogleFormWorkspace({
   // Poll active batch until terminal
   const pollBatchStatus = useCallback(
     (batchId: string, idemScopeKey?: string) => {
+      if (unmountedRef.current) return;
+      pollErrorRef.current = null;
+      setPollError(null);
       if (pollTimerRef.current) {
         clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
       }
-      pollTimerRef.current = setTimeout(async () => {
-        try {
-          const res = await fetch(
-            `/api/google-form/submit?batchId=${encodeURIComponent(batchId)}`,
-            { cache: "no-store" }
-          );
-          const { ok, data } = await readApiJson(res);
-          if (!ok || !isPlainObject(data.batch)) {
-            if (res.status >= 500) pollBatchStatus(batchId, idemScopeKey);
-            else setBannerError("Không tìm thấy đợt nộp. Kiểm tra lịch sử.");
-            return;
-          }
-          const nextBatch = data.batch as unknown as GoogleFormBatchDto;
-          setActiveBatch(nextBatch);
-          if (Array.isArray(data.submissions)) {
-            setActiveBatchSubmissions(data.submissions as GoogleFormSubmissionDto[]);
-          }
-          if (nextBatch.status === "APPROVED" || nextBatch.status === "RUNNING") {
-            pollBatchStatus(batchId, idemScopeKey);
-          } else {
-            if (idemScopeKey) {
-              clearPersistedIdempotencyKey(idemScopeKey);
+      activePollBatchIdRef.current = batchId;
+      const pollGen = ++pollGenRef.current;
+
+      const scheduleNext = (consecutiveErrors: number) => {
+        if (unmountedRef.current || pollGenRef.current !== pollGen) return;
+        pollTimerRef.current = setTimeout(async () => {
+          if (unmountedRef.current || pollGenRef.current !== pollGen) return;
+          try {
+            const res = await fetch(
+              `/api/google-form/submit?batchId=${encodeURIComponent(batchId)}`,
+              { cache: "no-store" }
+            );
+            if (unmountedRef.current || pollGenRef.current !== pollGen) return;
+            const { ok, status, data } = await readApiJson(res);
+            if (unmountedRef.current || pollGenRef.current !== pollGen) return;
+            if (!ok || !isPlainObject(data.batch)) {
+              if (status >= 500) {
+                const nextErrors = consecutiveErrors + 1;
+                if (nextErrors >= MAX_POLL_TRANSIENT_RETRIES) {
+                  activePollBatchIdRef.current = null;
+                  const msg =
+                    "Mất kết nối theo dõi tiến độ sau nhiều lần thử lại. Vui lòng mở Lịch sử để kiểm tra kết quả thực tế.";
+                  pollErrorRef.current = msg;
+                  setPollError(msg);
+                  setBannerError(msg);
+                  return;
+                }
+                scheduleNext(nextErrors);
+              } else {
+                activePollBatchIdRef.current = null;
+                const msg =
+                  typeof data.error === "string" && data.error.trim()
+                    ? data.error.trim()
+                    : "Không tìm thấy đợt nộp. Kiểm tra lịch sử.";
+                pollErrorRef.current = msg;
+                setPollError(msg);
+                setBannerError(msg);
+              }
+              return;
             }
-            void loadHistory();
-            void loadConfig();
+            pollErrorRef.current = null;
+            setPollError(null);
+            const nextBatch = data.batch as unknown as GoogleFormBatchDto;
+            activeBatchRef.current = nextBatch;
+            setActiveBatch(nextBatch);
+            if (Array.isArray(data.submissions)) {
+              setActiveBatchSubmissions(
+                data.submissions as GoogleFormSubmissionDto[]
+              );
+            }
+            if (
+              nextBatch.status === "APPROVED" ||
+              nextBatch.status === "RUNNING"
+            ) {
+              scheduleNext(0);
+            } else {
+              activePollBatchIdRef.current = null;
+              if (idemScopeKey) {
+                clearPersistedIdempotencyKey(idemScopeKey);
+              }
+              void loadHistoryRef.current?.();
+              void loadConfig();
+            }
+          } catch {
+            if (unmountedRef.current || pollGenRef.current !== pollGen) return;
+            const nextErrors = consecutiveErrors + 1;
+            if (nextErrors >= MAX_POLL_TRANSIENT_RETRIES) {
+              activePollBatchIdRef.current = null;
+              const msg =
+                "Mất kết nối theo dõi tiến độ sau nhiều lần thử lại. Vui lòng mở Lịch sử để kiểm tra kết quả thực tế.";
+              pollErrorRef.current = msg;
+              setPollError(msg);
+              setBannerError(msg);
+              return;
+            }
+            scheduleNext(nextErrors);
           }
-        } catch {
-          pollBatchStatus(batchId, idemScopeKey);
-        }
-      }, 1500);
+        }, 1500);
+      };
+
+      scheduleNext(0);
     },
-    [loadConfig, loadHistory]
+    [loadConfig]
   );
+
+  useEffect(() => {
+    pollBatchStatusRef.current = pollBatchStatus;
+  }, [pollBatchStatus]);
+
+  useEffect(() => {
+    void loadConfig();
+    void loadHistory();
+  }, [loadConfig, loadHistory]);
 
   // Derived conflict metrics (server `c.resolved` remains authoritative; local edits show pendingReSimulate until `/simulate` confirms)
   const effectiveConflicts = useMemo(() => {
@@ -603,6 +864,66 @@ export function GoogleFormWorkspace({
       ? current.filter((c) => c !== classCode)
       : [...current, classCode];
     setClassCodesInput(next.join(", "));
+  };
+
+  const handleSelectAllMyClasses = () => {
+    if (suggestedClasses.length === 0) return;
+    setLmsRole("TEACHER");
+    setSelectedAdminTeacher("");
+    setClassCodesInput(
+      suggestedClasses
+        .slice(0, 30)
+        .map((c) => c.classCode)
+        .join(", ")
+    );
+  };
+
+  const handleClearClassCodes = () => {
+    setSelectedAdminTeacher("");
+    setClassCodesInput("");
+  };
+
+  const handleSelectAdminTeacherGroup = (teacherName: string) => {
+    setSelectedAdminTeacher(teacherName);
+    if (!teacherName) return;
+    const matched = teacherClassGroups.find((g) => g.teacherName === teacherName);
+    if (matched && matched.classCodes.length > 0) {
+      setClassCodesInput(matched.classCodes.join(", "));
+    }
+  };
+
+  const activeBatchRetrySummary = useMemo(
+    () => extractSafeFailedSubmissionsFromBatch(activeBatchSubmissions),
+    [activeBatchSubmissions]
+  );
+
+  const handleLoadFailedStudentsFromBatch = () => {
+    const { failedRows, unknownCount } = activeBatchRetrySummary;
+    if (failedRows.length === 0) return;
+    const retryStudents: GoogleFormRosterStudent[] = failedRows.map((sub) => ({
+      lmsStudentId: sub.lmsStudentId,
+      studentName: sub.studentName,
+      actualClassId: sub.actualClassId,
+      actualClassCode: sub.actualClassCode,
+      obligationClassId: sub.obligationClassId || sub.actualClassId,
+      activeInClass: true,
+      isMakeupClass: sub.actualClassCode.endsWith("-HB"),
+    }));
+    setRows(toRosterRows(retryStudents));
+    setConflicts([]);
+    setObligationResolutions({});
+    setEvaluatedResolutions({});
+    setPrunedSharedRows({});
+    setPreviewByIndex({});
+    invalidateApproval();
+    setBannerError(null);
+    setBannerSuccess(
+      `Đã nạp lại ${retryStudents.length} học viên lỗi an toàn vào bảng duyệt${
+        unknownCount > 0
+          ? ` (đã loại trừ ${unknownCount} dòng UNKNOWN cần đối chiếu thủ công)`
+          : ""
+      }. Hãy bấm 'Chạy Mô phỏng & Duyệt' trước khi gửi lại.`
+    );
   };
 
   const handleFetchLmsStudents = async (ev?: React.FormEvent) => {
@@ -1018,6 +1339,8 @@ export function GoogleFormWorkspace({
 
     setBannerError(null);
     setBannerSuccess(null);
+    pollErrorRef.current = null;
+    setPollError(null);
     setSubmitting(true);
 
     const idemScopeKey = `${executionMode}:${profile?.formId || "none"}:${periodKey.trim()}:${approvedSnapshotHash}`;
@@ -1065,6 +1388,7 @@ export function GoogleFormWorkspace({
       const submissions = Array.isArray(data.submissions)
         ? (data.submissions as GoogleFormSubmissionDto[])
         : [];
+      activeBatchRef.current = batch;
       setActiveBatch(batch);
       setActiveBatchSubmissions(submissions);
 
@@ -1254,17 +1578,47 @@ export function GoogleFormWorkspace({
     }
   };
 
-  if (!configLoaded && !advanced) return <div role="status">Đang tải mẫu…</div>;
+  if (!configLoaded && !advanced) {
+    return (
+      <div
+        role="status"
+        className="neo-section-card rounded-2xl px-4 py-3 text-sm font-bold"
+      >
+        Đang tải mẫu…
+      </div>
+    );
+  }
   if (profile?.profileKey === ZALO_SURVEY_KEY && !advanced) {
+    const quickProductionBatch =
+      activeBatch?.executionMode === "production" ? activeBatch : null;
+    const quickProductionSubmissions = quickProductionBatch
+      ? activeBatchSubmissions.filter(
+          (s) => s.batchId === quickProductionBatch.batchId
+        )
+      : [];
     return (
       <QuickClassForm
-        profile={profile} mappings={mappings} classes={suggestedClasses}
-        week={currentFormWeek()} locked={outboundGuardLocked}
-        batch={activeBatch} submissions={activeBatchSubmissions}
+        profile={profile}
+        mappings={mappings}
+        classes={suggestedClasses}
+        week={currentFormWeek()}
+        locked={outboundGuardLocked}
+        batch={quickProductionBatch}
+        submissions={quickProductionSubmissions}
+        pollError={quickProductionBatch ? pollError : null}
+        unresolvedUnknownsCount={unresolvedUnknowns.length}
         onBatch={(batch, submissions) => {
+          activeBatchRef.current = batch;
+          pollErrorRef.current = null;
+          setPollError(null);
           setActiveBatch(batch);
           setActiveBatchSubmissions(submissions);
-          pollBatchStatus(batch.batchId);
+          if (batch.status === "APPROVED" || batch.status === "RUNNING") {
+            pollBatchStatus(batch.batchId);
+          } else {
+            void loadHistory();
+            void loadConfig();
+          }
         }}
         onAdvanced={(history) => {
           setAdvanced(true);
@@ -1295,8 +1649,14 @@ export function GoogleFormWorkspace({
   return (
     <div className="space-y-3 min-w-0 max-w-full">
       {profile?.profileKey === ZALO_SURVEY_KEY && (
-        <button type="button" className="neo-btn-neutral px-3 py-2 rounded-lg text-sm font-bold"
-          onClick={() => setAdvanced(false)}>← Nộp theo lớp</button>
+        <button
+          type="button"
+          data-testid="gf-quick-back-btn"
+          className="neo-btn-neutral px-3 py-2 rounded-lg text-sm font-bold cursor-pointer"
+          onClick={() => setAdvanced(false)}
+        >
+          ← Nộp theo lớp
+        </button>
       )}
       {/* TOP COMPACT HERO BAR */}
       <section className="mindx-hero rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
@@ -1628,44 +1988,92 @@ export function GoogleFormWorkspace({
           </button>
         </form>
 
-        {(suggestedClasses.length > 0 || classSummaries.length > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {suggestedClasses.slice(0, 14).map((cls) => {
-              const selected = parseClassCodesText(classCodesInput).includes(
-                cls.classCode
-              );
-              return (
-                <button
-                  key={cls.classCode}
-                  type="button"
-                  onClick={() => handleToggleSuggestedClass(cls.classCode)}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-black cursor-pointer transition-all ${
-                    selected
-                      ? "neo-btn-yellow mindx-dark-keep"
-                      : "neo-btn-neutral"
-                  }`}
-                >
-                  {cls.label}
-                </button>
-              );
-            })}
+        {(suggestedClasses.length > 0 ||
+          classSummaries.length > 0 ||
+          (lmsRole === "ADMIN" && teacherClassGroups.length > 0)) && (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {suggestedClasses.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="gf-select-all-my-classes-btn"
+                    onClick={handleSelectAllMyClasses}
+                    disabled={fetchingLms}
+                    title="Chọn toàn bộ các lớp bạn đang giảng dạy (tự chuyển vai trò TEACHER)"
+                    className="neo-btn-emerald px-2 py-0.5 rounded-md text-[11px] font-black disabled:opacity-50 cursor-pointer"
+                  >
+                    🏫 Chọn tất cả lớp tôi dạy ({suggestedClasses.length})
+                  </button>
+                  {classCodesInput.trim().length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="gf-clear-class-codes-btn"
+                      onClick={handleClearClassCodes}
+                      disabled={fetchingLms}
+                      className="neo-btn-neutral px-2 py-0.5 rounded-md text-[11px] font-black disabled:opacity-50 cursor-pointer"
+                    >
+                      Bỏ chọn
+                    </button>
+                  )}
+                </>
+              )}
 
-            {classSummaries.map((sum) => {
-              const activeQty = sum.activeStudentsCount ?? sum.activeCount ?? 0;
-              return (
-                <span
-                  key={`${sum.classCode}-${sum.lmsClassId || ""}`}
-                  title={
-                    typeof sum.totalStudentsInLms === "number"
-                      ? `Đang học: ${activeQty} / Tổng LMS: ${sum.totalStudentsInLms}`
-                      : undefined
-                  }
-                  className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-black bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+              {lmsRole === "ADMIN" && teacherClassGroups.length > 0 && (
+                <select
+                  data-testid="gf-admin-teacher-filter-select"
+                  value={selectedAdminTeacher}
+                  disabled={fetchingLms}
+                  onChange={(e) => handleSelectAdminTeacherGroup(e.target.value)}
+                  aria-label="Chọn nhanh lớp theo giáo viên cơ sở"
+                  className="px-2 py-0.5 rounded-md text-[11px] font-extrabold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500 max-w-full"
                 >
-                  ✓ {sum.classCode}: {activeQty} HV
-                </span>
-              );
-            })}
+                  <option value="">👤 Chọn nhanh theo GV cơ sở...</option>
+                  {teacherClassGroups.map((g) => (
+                    <option key={g.teacherName} value={g.teacherName}>
+                      {g.teacherName} ({g.classCodes.length} lớp)
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {suggestedClasses.map((cls) => {
+                const selected = parseClassCodesText(classCodesInput).includes(
+                  cls.classCode
+                );
+                return (
+                  <button
+                    key={cls.classCode}
+                    type="button"
+                    onClick={() => handleToggleSuggestedClass(cls.classCode)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-black cursor-pointer transition-all ${
+                      selected
+                        ? "neo-btn-yellow mindx-dark-keep"
+                        : "neo-btn-neutral"
+                    }`}
+                  >
+                    {cls.label}
+                  </button>
+                );
+              })}
+
+              {classSummaries.map((sum) => {
+                const activeQty = sum.activeStudentsCount ?? sum.activeCount ?? 0;
+                return (
+                  <span
+                    key={`${sum.classCode}-${sum.lmsClassId || ""}`}
+                    title={
+                      typeof sum.totalStudentsInLms === "number"
+                        ? `Đang học: ${activeQty} / Tổng LMS: ${sum.totalStudentsInLms}`
+                        : undefined
+                    }
+                    className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-black bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+                  >
+                    ✓ {sum.classCode}: {activeQty} HV
+                  </span>
+                );
+              })}
+            </div>
           </div>
         )}
       </section>
@@ -2080,40 +2488,61 @@ export function GoogleFormWorkspace({
       {activeBatch && (
         <section
           data-testid="gf-active-batch-strip"
-          className="neo-section-card rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+          className="neo-section-card rounded-2xl px-3.5 py-2.5 space-y-2 text-xs"
         >
-          <div className="flex flex-wrap items-center gap-2 font-bold">
-            <span className="font-black text-[#0f172a] dark:text-[#f8fafc]">
-              Lô {activeBatch.batchId.slice(0, 8)} ({formatModeLabel(activeBatch.executionMode)}):
-            </span>
-            <span className="inline-flex px-2 py-0.5 rounded font-black bg-sky-100 text-sky-900 border border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400">
-              {activeBatch.status} ({activeBatch.completedRows}/{activeBatch.totalRows})
-            </span>
-            {activeBatchSubmissions.some((s) => Boolean(s.screenshotPath)) && (
-              <button
-                type="button"
-                onClick={() => {
-                  const firstWithShot = activeBatchSubmissions.find((s) =>
-                    Boolean(s.screenshotPath)
-                  );
-                  if (firstWithShot) setEvidenceSubmission(firstWithShot);
-                }}
-                className="neo-btn-neutral inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-black cursor-pointer"
-              >
-                <ImageIcon className="w-3 h-3" /> Xem ảnh lô
-              </button>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 font-bold">
+              <span className="font-black text-[#0f172a] dark:text-[#f8fafc]">
+                Lô {activeBatch.batchId.slice(0, 8)} ({formatModeLabel(activeBatch.executionMode)}):
+              </span>
+              <span className="inline-flex px-2 py-0.5 rounded font-black bg-sky-100 text-sky-900 border border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400">
+                {activeBatch.status} ({activeBatch.completedRows}/{activeBatch.totalRows})
+              </span>
+              {activeBatchSubmissions.some((s) => Boolean(s.screenshotPath)) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const firstWithShot = activeBatchSubmissions.find((s) =>
+                      Boolean(s.screenshotPath)
+                    );
+                    if (firstWithShot) setEvidenceSubmission(firstWithShot);
+                  }}
+                  className="neo-btn-neutral inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-black cursor-pointer"
+                >
+                  <ImageIcon className="w-3 h-3" /> Xem ảnh lô
+                </button>
+              )}
+              {activeBatch.status !== "RUNNING" &&
+                activeBatch.status !== "APPROVED" &&
+                activeBatchRetrySummary.failedRows.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="gf-load-failed-students-btn"
+                    onClick={handleLoadFailedStudentsFromBatch}
+                    title="Chỉ nạp lại các học viên lỗi kỹ thuật (tự loại trừ mọi học viên Thành công và UNKNOWN)"
+                    className="neo-btn-yellow mindx-dark-keep inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-black cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Nạp lại{" "}
+                    {activeBatchRetrySummary.failedRows.length} HV lỗi
+                  </button>
+                )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setHistoryOpen(true);
+                void loadHistory();
+              }}
+              className="neo-btn-neutral px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer"
+            >
+              Xem chi tiết
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setHistoryOpen(true);
-              void loadHistory();
-            }}
-            className="neo-btn-neutral px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer"
-          >
-            Xem chi tiết
-          </button>
+          {activeBatchRetrySummary.unknownCount > 0 && (
+            <div className="rounded-lg px-2.5 py-1.5 text-[11px] font-bold bg-rose-50 text-rose-900 border border-rose-700 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-400">
+              ⚠️ Có {activeBatchRetrySummary.unknownCount} dòng UNKNOWN (chưa rõ kết quả sau bấm Gửi) — hệ thống tự động loại trừ khỏi nút nạp lại để chống nộp trùng. Vui lòng đối chiếu thủ công ở khung phía trên.
+            </div>
+          )}
         </section>
       )}
 
@@ -2269,10 +2698,18 @@ export function GoogleFormWorkspace({
       <MappingConfigModal
         open={configModalOpen}
         profile={profile}
+        profiles={profiles}
         mappings={mappings}
         onClose={() => setConfigModalOpen(false)}
-        onConfigUpdated={({ profile: nextProfile, mappings: nextMappings }) => {
+        onConfigUpdated={({
+          profile: nextProfile,
+          profiles: nextProfiles,
+          mappings: nextMappings,
+        }) => {
           setProfile(nextProfile);
+          if (Array.isArray(nextProfiles)) {
+            setProfiles(nextProfiles);
+          }
           setMappings(nextMappings);
           invalidateApproval();
         }}

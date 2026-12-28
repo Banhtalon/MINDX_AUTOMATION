@@ -3,9 +3,12 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
+  FolderPlus,
   Loader2,
   Plus,
   Save,
+  Search,
   Settings,
   Trash2,
   X,
@@ -15,6 +18,8 @@ import {
   GOOGLE_FORM_DEFAULT_STUDENT_NAME_QUESTION,
   GOOGLE_FORM_FIELD_TYPES,
   type GoogleFormFieldType,
+  type GoogleFormInspectResultDto,
+  type GoogleFormInspectedQuestionDto,
   type GoogleFormMappingDto,
   type GoogleFormProfileDto,
 } from "@/lib/google-form/types";
@@ -22,10 +27,12 @@ import {
 export interface MappingConfigModalProps {
   open: boolean;
   profile: GoogleFormProfileDto | null;
+  profiles?: GoogleFormProfileDto[];
   mappings: GoogleFormMappingDto[];
   onClose: () => void;
   onConfigUpdated: (next: {
     profile: GoogleFormProfileDto;
+    profiles?: GoogleFormProfileDto[];
     mappings: GoogleFormMappingDto[];
     configChanged?: boolean;
   }) => void;
@@ -89,6 +96,7 @@ function mapToCampusRows(campusAutoMap?: Record<string, string> | null): CampusE
 export function MappingConfigModal({
   open,
   profile,
+  profiles = [],
   mappings,
   onClose,
   onConfigUpdated,
@@ -106,12 +114,35 @@ export function MappingConfigModal({
   const [newQuestion, setNewQuestion] = useState("");
   const [newFieldType, setNewFieldType] = useState<GoogleFormFieldType>("text");
   const [newValue, setNewValue] = useState("");
+  const [selectedQuestionOptions, setSelectedQuestionOptions] = useState<string[]>([]);
+
+  const [inspecting, setInspecting] = useState(false);
+  const [inspectionResult, setInspectionResult] =
+    useState<GoogleFormInspectResultDto | null>(null);
+
+  const [switchingProfile, setSwitchingProfile] = useState(false);
+  const [creatingProfileMode, setCreatingProfileMode] = useState(false);
+  const [newProfileLabel, setNewProfileLabel] = useState("");
 
   const [savingProfile, setSavingProfile] = useState(false);
   const [addingMapping, setAddingMapping] = useState(false);
   const [deletingMappingId, setDeletingMappingId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setCreatingProfileMode(false);
+    setNewProfileLabel("");
+    setErrorMsg(null);
+    setSuccessMsg(null);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    setInspectionResult(null);
+    setSelectedQuestionOptions([]);
+  }, [open, profile?.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -124,11 +155,14 @@ export function MappingConfigModal({
       profile?.classCodeQuestion || GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION
     );
     setCampusRows(mapToCampusRows(profile?.campusAutoMap));
-    setErrorMsg(null);
-    setSuccessMsg(null);
-  }, [open, profile]);
+  }, [open, profile?.id, profile?.configVersion]);
 
-  const busy = savingProfile || addingMapping || deletingMappingId !== null;
+  const busy =
+    savingProfile ||
+    addingMapping ||
+    deletingMappingId !== null ||
+    inspecting ||
+    switchingProfile;
 
   useEffect(() => {
     if (!open) return;
@@ -224,11 +258,15 @@ export function MappingConfigModal({
         return;
       }
       const nextProfile = data.profile as unknown as GoogleFormProfileDto;
+      const nextProfiles = Array.isArray(data.profiles)
+        ? (data.profiles as GoogleFormProfileDto[])
+        : undefined;
       const nextMappings = Array.isArray(data.mappings)
         ? (data.mappings as GoogleFormMappingDto[])
         : mappings;
       onConfigUpdated({
         profile: nextProfile,
+        ...(nextProfiles ? { profiles: nextProfiles } : {}),
         mappings: nextMappings,
         configChanged: true,
       });
@@ -241,6 +279,176 @@ export function MappingConfigModal({
       );
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleInspectForm = async () => {
+    if (busy) return;
+    const raw = formUrl.trim();
+    if (!raw) {
+      setErrorMsg(
+        "Vui lòng dán liên kết Google Form (hoặc link rút gọn forms.gle) trước khi quét câu hỏi."
+      );
+      return;
+    }
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setInspecting(true);
+    try {
+      const res = await fetch("/api/google-form/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ formUrl: raw }),
+      });
+      const { ok, status, data } = await readApiJson(res);
+      if (!ok || !isPlainObject(data.inspection)) {
+        setErrorMsg(
+          String(
+            data.error ||
+              data.message ||
+              `Không thể quét cấu trúc Google Form (HTTP ${status}).`
+          )
+        );
+        return;
+      }
+      const inspected = data.inspection as unknown as GoogleFormInspectResultDto;
+      setInspectionResult(inspected);
+      setFormUrl(inspected.formUrl);
+      if (inspected.title && (!label.trim() || label.trim() === "Biểu mẫu hành chính MindX")) {
+        setLabel(inspected.title);
+      }
+      if (inspected.suggestedStudentNameQuestion) {
+        setStudentNameQuestion(inspected.suggestedStudentNameQuestion);
+      }
+      if (inspected.suggestedClassCodeQuestion) {
+        setClassCodeQuestion(inspected.suggestedClassCodeQuestion);
+      }
+      const supportedCount = inspected.questions.filter((q) => q.supported).length;
+      setSuccessMsg(
+        `Đã quét được ${inspected.questions.length} câu hỏi (${supportedCount} câu hỗ trợ điền tự động)${
+          inspected.resolvedFromShortLink ? " và tự giải link rút gọn forms.gle" : ""
+        }. Bấm 'Lưu cấu hình' để lưu thay đổi.`
+      );
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Lỗi kết nối khi quét cấu trúc Google Form."
+      );
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const handlePickInspectedQuestion = (q: GoogleFormInspectedQuestionDto) => {
+    if (!q.supported || q.fieldType === "unsupported") return;
+    setNewQuestion(q.question);
+    setNewFieldType(q.fieldType);
+    setSelectedQuestionOptions(q.options || []);
+    setNewValue(q.suggestedRole === "campus" ? "auto" : "");
+    setErrorMsg(null);
+  };
+
+  const handleSwitchProfile = async (nextProfileId: number) => {
+    if (busy || !Number.isInteger(nextProfileId) || nextProfileId < 1) return;
+    if (profile && profile.id === nextProfileId) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setSwitchingProfile(true);
+    try {
+      const res = await fetch("/api/google-form/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ACTIVATE_PROFILE",
+          profileId: nextProfileId,
+        }),
+      });
+      const { ok, status, data } = await readApiJson(res);
+      if (!ok || !isPlainObject(data.profile)) {
+        setErrorMsg(
+          String(
+            data.error ||
+              data.message ||
+              `Không thể chuyển hồ sơ Google Form (HTTP ${status}).`
+          )
+        );
+        return;
+      }
+      const nextProfile = data.profile as unknown as GoogleFormProfileDto;
+      const nextProfiles = Array.isArray(data.profiles)
+        ? (data.profiles as GoogleFormProfileDto[])
+        : profiles;
+      const nextMappings = Array.isArray(data.mappings)
+        ? (data.mappings as GoogleFormMappingDto[])
+        : [];
+      onConfigUpdated({
+        profile: nextProfile,
+        profiles: nextProfiles,
+        mappings: nextMappings,
+        configChanged: true,
+      });
+      setSuccessMsg(`Đã chuyển sang hồ sơ '${nextProfile.label}'.`);
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Lỗi kết nối khi chuyển hồ sơ Form."
+      );
+    } finally {
+      setSwitchingProfile(false);
+    }
+  };
+
+  const handleCreateProfile = async () => {
+    if (busy) return;
+    const clean = newProfileLabel.trim();
+    if (!clean) {
+      setErrorMsg("Vui lòng nhập tên hồ sơ Google Form mới.");
+      return;
+    }
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setSwitchingProfile(true);
+    try {
+      const res = await fetch("/api/google-form/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CREATE_PROFILE",
+          label: clean,
+          setActive: true,
+        }),
+      });
+      const { ok, status, data } = await readApiJson(res);
+      if (!ok || !isPlainObject(data.profile)) {
+        setErrorMsg(
+          String(
+            data.error ||
+              data.message ||
+              `Không thể tạo hồ sơ Google Form mới (HTTP ${status}).`
+          )
+        );
+        return;
+      }
+      const nextProfile = data.profile as unknown as GoogleFormProfileDto;
+      const nextProfiles = Array.isArray(data.profiles)
+        ? (data.profiles as GoogleFormProfileDto[])
+        : [...profiles, nextProfile];
+      const nextMappings = Array.isArray(data.mappings)
+        ? (data.mappings as GoogleFormMappingDto[])
+        : [];
+      onConfigUpdated({
+        profile: nextProfile,
+        profiles: nextProfiles,
+        mappings: nextMappings,
+        configChanged: true,
+      });
+      setCreatingProfileMode(false);
+      setNewProfileLabel("");
+      setSuccessMsg(`Đã tạo hồ sơ trống '${nextProfile.label}'.`);
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Lỗi kết nối khi tạo hồ sơ Form mới."
+      );
+    } finally {
+      setSwitchingProfile(false);
     }
   };
 
@@ -294,6 +502,7 @@ export function MappingConfigModal({
       }
       setNewQuestion("");
       setNewValue("");
+      setSelectedQuestionOptions([]);
       setSuccessMsg("Đã thêm ánh xạ câu hỏi hành chính.");
     } catch (err: unknown) {
       setErrorMsg(
@@ -310,8 +519,11 @@ export function MappingConfigModal({
     setSuccessMsg(null);
     setDeletingMappingId(mappingId);
     try {
+      const profileParam = profile?.id
+        ? `&profileId=${encodeURIComponent(String(profile.id))}`
+        : "";
       const res = await fetch(
-        `/api/google-form/mappings?id=${encodeURIComponent(String(mappingId))}`,
+        `/api/google-form/mappings?id=${encodeURIComponent(String(mappingId))}${profileParam}`,
         { method: "DELETE" }
       );
       const { ok, status, data } = await readApiJson(res);
@@ -407,6 +619,69 @@ export function MappingConfigModal({
             </div>
           )}
 
+          {/* MULTI-PROFILE SWITCHER */}
+          <div className="rounded-xl px-3 py-2 border-2 border-[#0f172a] dark:border-slate-600 bg-slate-50 dark:bg-slate-900/70 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                <span className="text-xs font-black text-[#0f172a] dark:text-[#f8fafc] whitespace-nowrap">
+                  Hồ sơ Form:
+                </span>
+                <select
+                  data-testid="gf-profile-switcher-select"
+                  value={profile?.id ?? ""}
+                  disabled={busy || profiles.length <= 1}
+                  onChange={(e) => void handleSwitchProfile(Number(e.target.value))}
+                  aria-label="Chọn hồ sơ Google Form"
+                  className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[160px] max-w-full sm:max-w-sm px-2.5 py-1 rounded-lg text-xs font-bold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500 disabled:opacity-70"
+                >
+                  {(profiles.length > 0 ? profiles : profile ? [profile] : []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} {p.formId ? `(${p.formId.slice(0, 10)}…)` : "(Trống)"}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                data-testid="gf-create-profile-toggle-btn"
+                disabled={busy}
+                onClick={() => setCreatingProfileMode((prev) => !prev)}
+                className="neo-btn-neutral inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-black disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                {creatingProfileMode ? "Hủy" : "+ Hồ sơ mới"}
+              </button>
+            </div>
+
+            {creatingProfileMode && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  type="text"
+                  data-testid="gf-new-profile-label-input"
+                  value={newProfileLabel}
+                  disabled={busy}
+                  onChange={(e) => setNewProfileLabel(e.target.value)}
+                  placeholder="Tên hồ sơ mới (VD: Form điểm danh Demo Day)..."
+                  className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
+                />
+                <button
+                  type="button"
+                  data-testid="gf-create-profile-submit-btn"
+                  disabled={busy || !newProfileLabel.trim()}
+                  onClick={() => void handleCreateProfile()}
+                  className="neo-btn-emerald inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-black disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {switchingProfile ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  Tạo hồ sơ
+                </button>
+              </div>
+            )}
+          </div>
+
           <form onSubmit={handleSaveProfile} className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="block space-y-1">
@@ -437,20 +712,37 @@ export function MappingConfigModal({
               </label>
             </div>
 
-            <label className="block space-y-1">
+            <div className="space-y-1">
               <span className="block text-xs font-extrabold text-[#0f172a] dark:text-[#f8fafc]">
-                Liên kết Google Form (HTTPS `/viewform`)
+                Liên kết Google Form (HTTPS `/viewform` hoặc link rút gọn `forms.gle`)
               </span>
-              <input
-                type="url"
-                data-testid="gf-config-url-input"
-                value={formUrl}
-                onChange={(e) => setFormUrl(e.target.value)}
-                disabled={busy}
-                placeholder="https://docs.google.com/forms/d/e/.../viewform"
-                title="Đổi liên kết sẽ tự tăng configVersion và hủy hiệu lực mọi bản duyệt cũ."
-                className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  data-testid="gf-config-url-input"
+                  value={formUrl}
+                  onChange={(e) => setFormUrl(e.target.value)}
+                  disabled={busy}
+                  placeholder="https://docs.google.com/forms/d/e/.../viewform hoặc https://forms.gle/..."
+                  title="Đổi liên kết sẽ tự tăng configVersion và hủy hiệu lực mọi bản duyệt cũ."
+                  className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
+                />
+                <button
+                  type="button"
+                  data-testid="gf-inspect-form-btn"
+                  disabled={busy || !formUrl.trim()}
+                  onClick={() => void handleInspectForm()}
+                  title="Chỉ đọc cấu trúc câu hỏi & đáp án trên Google Form (không bấm gửi, hỗ trợ giải forms.gle)"
+                  className="neo-btn-yellow mindx-dark-keep inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-black disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {inspecting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  Quét câu hỏi
+                </button>
+              </div>
               {urlChanged && (
                 <span
                   data-testid="gf-config-url-change-warning"
@@ -459,7 +751,78 @@ export function MappingConfigModal({
                   ⚠️ Đổi Link Form sẽ tăng configVersion và vô hiệu hóa bản duyệt cũ.
                 </span>
               )}
-            </label>
+              {/^https?:\/\/forms\.gle\//i.test(formUrl.trim()) && (
+                <span className="inline-block text-[11px] font-extrabold text-sky-900 dark:text-sky-300">
+                  💡 Link rút gọn `forms.gle`: hãy bấm &quot;Quét câu hỏi&quot; trước để tự giải sang link đầy đủ rồi bấm &quot;Lưu cấu hình&quot;.
+                </span>
+              )}
+            </div>
+
+            {inspectionResult && (
+              <div
+                data-testid="gf-inspected-questions-panel"
+                className="rounded-xl border-2 border-[#0f172a] dark:border-slate-500 bg-sky-50 dark:bg-sky-950/40 p-3 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-black text-[#0f172a] dark:text-[#f8fafc] inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-300" />
+                    Câu hỏi đọc từ Form ({inspectionResult.questions.length})
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                    Bấm &quot;Chọn dùng&quot; để nạp chính xác câu hỏi hành chính xuống bảng bên dưới
+                  </span>
+                </div>
+                <div className="max-h-40 overflow-y-auto space-y-1.5 pr-0.5">
+                  {inspectionResult.questions.map((q, idx) => (
+                    <div
+                      key={`${q.question}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 bg-white dark:bg-[#141f38] border border-[#0f172a] dark:border-slate-600 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+                        <span className="font-bold text-[#0f172a] dark:text-[#f8fafc] break-words">
+                          {q.question}
+                        </span>
+                        <span className="inline-flex px-1.5 py-0.5 rounded text-[10px] font-black bg-slate-200 text-[#0f172a] border border-slate-500 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500">
+                          {q.fieldType}
+                        </span>
+                        {q.options.length > 0 && (
+                          <span className="text-[10px] font-bold text-slate-700 dark:text-slate-300">
+                            ({q.options.length} lựa chọn)
+                          </span>
+                        )}
+                        {q.suggestedRole === "studentName" && (
+                          <span className="inline-flex px-1.5 py-0.5 rounded text-[10px] font-black bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400">
+                            Họ tên
+                          </span>
+                        )}
+                        {q.suggestedRole === "classCode" && (
+                          <span className="inline-flex px-1.5 py-0.5 rounded text-[10px] font-black bg-emerald-100 text-emerald-900 border border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400">
+                            Mã lớp
+                          </span>
+                        )}
+                        {q.suggestedRole === "campus" && (
+                          <span className="inline-flex px-1.5 py-0.5 rounded text-[10px] font-black bg-sky-100 text-sky-900 border border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400">
+                            Cơ sở (auto)
+                          </span>
+                        )}
+                      </div>
+                      {q.supported &&
+                        q.suggestedRole !== "studentName" &&
+                        q.suggestedRole !== "classCode" && (
+                          <button
+                            type="button"
+                            data-testid={`gf-pick-inspected-${idx}`}
+                            onClick={() => handlePickInspectedQuestion(q)}
+                            className="neo-btn-blue px-2 py-0.5 rounded-md text-[11px] font-black cursor-pointer shrink-0"
+                          >
+                            Chọn dùng
+                          </button>
+                        )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="block space-y-1">
@@ -639,7 +1002,10 @@ export function MappingConfigModal({
                 data-testid="gf-new-mapping-question"
                 value={newQuestion}
                 disabled={busy}
-                onChange={(e) => setNewQuestion(e.target.value)}
+                onChange={(e) => {
+                  setNewQuestion(e.target.value);
+                  setSelectedQuestionOptions([]);
+                }}
                 placeholder="Tiêu đề câu hỏi hành chính..."
                 className="sm:col-span-5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
               />
@@ -657,15 +1023,34 @@ export function MappingConfigModal({
                 ))}
               </select>
               <div className="sm:col-span-4 flex items-center gap-1.5">
-                <input
-                  type="text"
-                  data-testid="gf-new-mapping-value"
-                  value={newValue}
-                  disabled={busy}
-                  onChange={(e) => setNewValue(e.target.value)}
-                  placeholder="Giá trị hoặc 'auto'"
-                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
-                />
+                {selectedQuestionOptions.length > 0 && newFieldType !== "text" ? (
+                  <select
+                    data-testid="gf-new-mapping-value"
+                    value={newValue}
+                    disabled={busy}
+                    onChange={(e) => setNewValue(e.target.value)}
+                    aria-label="Chọn giá trị từ Form"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
+                  >
+                    <option value="">-- Chọn đáp án trên Form --</option>
+                    <option value="auto">auto (tự theo mã lớp)</option>
+                    {selectedQuestionOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    data-testid="gf-new-mapping-value"
+                    value={newValue}
+                    disabled={busy}
+                    onChange={(e) => setNewValue(e.target.value)}
+                    placeholder="Giá trị hoặc 'auto'"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-[#0f172a] border-2 border-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:border-slate-500"
+                  />
+                )}
                 <button
                   type="button"
                   disabled={busy}

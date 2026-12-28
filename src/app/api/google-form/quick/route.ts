@@ -1,10 +1,25 @@
 import { NextResponse } from "next/server";
-import { googleFormRepo, toGoogleFormMappingDto, toGoogleFormProfileDto } from "@/lib/db/sqlite";
+import {
+  googleFormRepo,
+  toGoogleFormBatchDto,
+  toGoogleFormMappingDto,
+  toGoogleFormProfileDto,
+  toGoogleFormSubmissionDto,
+} from "@/lib/db/sqlite";
 import { checkOutboundDispatchGuard } from "@/lib/db/sqlite-backup";
-import { recoverOrphanedGoogleFormSubmittingRowsIfIdle, simulateGoogleFormBatch, submitGoogleFormBatch } from "@/lib/google-form/form-submitter";
-import { detectGoogleFormRosterConflicts, fetchLmsActiveStudentsForGoogleForm, normalizeGoogleFormClassCodes } from "@/lib/google-form/lms-roster-fetcher";
+import {
+  recoverOrphanedGoogleFormSubmittingRowsIfIdle,
+  simulateGoogleFormBatch,
+  submitGoogleFormBatch,
+} from "@/lib/google-form/form-submitter";
+import { hashRequestIdempotencyKey } from "@/lib/google-form/idempotency";
+import {
+  detectGoogleFormRosterConflicts,
+  fetchLmsActiveStudentsForGoogleForm,
+  normalizeGoogleFormClassCodes,
+} from "@/lib/google-form/lms-roster-fetcher";
 import { currentFormWeek, quickFormRevision, ZALO_SURVEY_KEY } from "@/lib/google-form/quick-form";
-import { readZaloLocks, zaloLockKey } from "@/lib/google-form/zalo-locks";
+import { MAX_GOOGLE_FORM_STUDENTS_PER_BATCH } from "@/lib/google-form/types";
 import { getQueueStopEpoch, isQueueEmergencyStopped } from "@/lib/queue/task-queue";
 import { parseJsonPlainObjectBody, validateLocalRequest } from "@/lib/security/local-guard";
 
@@ -20,15 +35,21 @@ function matchingSurvey(revision: unknown) {
   if (!row || !row.isActive || row.profileKey !== ZALO_SURVEY_KEY || !row.formId) return null;
   const profile = toGoogleFormProfileDto(row);
   const mappings = googleFormRepo.listMappings(row.id, row.configVersion).map(toGoogleFormMappingDto);
-  if (mappings.length !== 10 || quickFormRevision(profile, mappings) !== revision) return null;
+  if (mappings.length === 0 || quickFormRevision(profile, mappings) !== revision) return null;
   return profile;
 }
 
 export async function POST(req: Request) {
   const localErr = validateLocalRequest(req);
-  if (localErr) return localErr;
+  if (localErr) {
+    localErr.headers.set("Cache-Control", "no-store");
+    return localErr;
+  }
   const parsed = await parseJsonPlainObjectBody(req);
-  if (!parsed.ok) return parsed.response;
+  if (!parsed.ok) {
+    parsed.response.headers.set("Cache-Control", "no-store");
+    return parsed.response;
+  }
   const body = parsed.body;
   const codes = normalizeGoogleFormClassCodes(body.classCodes);
   if (!codes.ok) return fail(400, codes.error);
@@ -39,12 +60,76 @@ export async function POST(req: Request) {
 
   try {
     const epoch = getQueueStopEpoch();
-    if (isQueueEmergencyStopped(epoch)) return fail(409, "Bot đang dừng.");
     const periodKey = currentFormWeek();
     const profile = matchingSurvey(body.revision);
     if (!profile || periodKey !== body.periodKey) {
       return fail(409, "Mẫu hoặc tuần nộp đã thay đổi. Hãy tải lại trang.");
     }
+
+    // Tier-1 idempotency replay MUST run BEFORE LMS fetch & PENDING/locked filtering
+    // so retrying the exact same key after a dropped HTTP response attaches to Batch #1 (0 LMS calls).
+    recoverOrphanedGoogleFormSubmittingRowsIfIdle();
+    const requestKeySha256 = hashRequestIdempotencyKey(body.requestIdempotencyKey);
+    const existingKey = googleFormRepo.findRequestKey(requestKeySha256);
+    if (existingKey) {
+      const existingBatch =
+        existingKey.executionMode === "production"
+          ? googleFormRepo.getBatch(existingKey.batchId)
+          : undefined;
+      let meta: { revision?: unknown; classCodes?: unknown; skipped?: unknown } | null = null;
+      if (existingBatch?.approvedPayloadJson) {
+        try {
+          const payload = JSON.parse(existingBatch.approvedPayloadJson) as {
+            quickRequestMeta?: { revision?: unknown; classCodes?: unknown; skipped?: unknown };
+          };
+          if (payload?.quickRequestMeta && typeof payload.quickRequestMeta === "object") {
+            meta = payload.quickRequestMeta;
+          }
+        } catch {
+          meta = null;
+        }
+      }
+      const sortedReqCodes = [...codes.classCodes].sort();
+      const metaCodes = Array.isArray(meta?.classCodes)
+        ? [...meta.classCodes].map((c) => String(c)).sort()
+        : null;
+      const codesMatch =
+        metaCodes !== null &&
+        metaCodes.length === sortedReqCodes.length &&
+        metaCodes.every((c, idx) => c === sortedReqCodes[idx]);
+
+      if (
+        existingBatch &&
+        meta !== null &&
+        existingBatch.executionMode === "production" &&
+        existingBatch.profileId === profile.id &&
+        existingBatch.configVersion === profile.configVersion &&
+        existingBatch.formId === profile.formId &&
+        existingBatch.periodKey === periodKey &&
+        meta.revision === body.revision &&
+        codesMatch
+      ) {
+        const existingSubs = googleFormRepo.listSubmissions({
+          batchId: existingBatch.batchId,
+          includeHidden: true,
+          limit: MAX_GOOGLE_FORM_STUDENTS_PER_BATCH + 10,
+          order: "asc",
+        });
+        return NextResponse.json(
+          {
+            success: true,
+            batch: toGoogleFormBatchDto(existingBatch),
+            submissions: existingSubs.map(toGoogleFormSubmissionDto),
+            skipped: typeof meta.skipped === "number" ? meta.skipped : 0,
+            replayed: true,
+          },
+          { headers }
+        );
+      }
+      return fail(409, "Mã yêu cầu đã được dùng cho lượt nộp khác. Hãy thử lại.");
+    }
+
+    if (isQueueEmergencyStopped(epoch)) return fail(409, "Bot đang dừng.");
     const guard = checkOutboundDispatchGuard();
     if (!guard.allowed) return fail(423, guard.reason);
 
@@ -70,14 +155,7 @@ export async function POST(req: Request) {
       !c.resolved && c.severity === "BLOCKING" && c.kind !== "ALREADY_LOCKED_SUBMISSION"
     );
     if (conflict) return fail(409, conflict.message);
-    let previous: Set<string>;
-    try {
-      previous = readZaloLocks();
-    } catch {
-      return fail(409, "Không đọc được dữ liệu chống trùng từ Zalo. Đã dừng trước khi nộp.");
-    }
-    const students = check.resolvedStudents.filter(s => !s.lockedStatus &&
-      !previous.has(zaloLockKey(profile.formId, periodKey, s.actualClassCode, s.studentName)));
+    const students = check.resolvedStudents.filter(s => !s.lockedStatus);
     const skipped = roster.students.length - students.length;
     if (!students.length) return fail(409, "Không còn lượt mới. Hãy đối chiếu lịch sử MindX và Zalo của tuần này.");
     const params = {
@@ -92,10 +170,24 @@ export async function POST(req: Request) {
     const result = await submitGoogleFormBatch({
       ...params, expectedApprovedSnapshotHash: preview.approvedSnapshotHash,
       confirmApproval: true, requestIdempotencyKey: body.requestIdempotencyKey,
+      quickRequestMeta: {
+        revision: String(body.revision),
+        classCodes: [...codes.classCodes].sort(),
+        skipped,
+      },
       headless: true, waitForCompletion: false,
     });
     if (!result.ok) return fail(result.httpStatus, result.error);
-    return NextResponse.json({ success: true, batch: result.batch, submissions: result.submissions, skipped }, { headers });
+    return NextResponse.json(
+      {
+        success: true,
+        batch: result.batch,
+        submissions: result.submissions,
+        skipped,
+        replayed: result.replayed,
+      },
+      { headers }
+    );
   } catch {
     return fail(500, "Không xác định được kết quả. Xem lịch sử trước khi nộp lại.");
   }
