@@ -1,5 +1,9 @@
 # PROJECT_STATE.md — TỔNG QUAN NHANH & TIẾN ĐỘ HIỆN TẠI (DÀNH CHO AI AGENT)
 
+## 28/12/2026 — Nhận diện câu hỏi bắt buộc nhiều trang
+
+Đã xử lý trường hợp tiêu đề câu hỏi do người tạo nhập sẵn dấu `*` và Google hiển thị thêm một dấu bắt buộc. Bot vẫn so khớp chính xác tiêu đề và giữ nguyên đáp án. Đã kiểm tra đủ 12 trường trên bản mô phỏng cục bộ, chưa gửi lại biểu mẫu thật.
+
 ## Nộp Form theo lớp · 27/12/2026
 
 - Tại `/google-form`, hồ sơ đang dùng `zalo-class-survey` mở thẳng màn hình chọn lớp. Bấm **Nộp Form** là duyệt gửi thật bộ đáp án chung được trung tâm cho phép cho các học viên đang học. Xem tiến độ ngay tại chỗ, mở **Lịch sử** để đối chiếu hoặc **Nâng cao** để quản lý hồ sơ.

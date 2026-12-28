@@ -1061,7 +1061,10 @@ async function findVisibleQuestionContainers(
       const headingEl = item.locator("[role='heading'], .M7eMe").first();
       if ((await headingEl.count()) > 0) {
         const headingText = await headingEl.innerText().catch(() => "");
-        if (normalizeQuestionHeading(headingText) === normTarget) {
+        // A typed trailing star may precede Google's own required marker.
+        // Collapse only that pair in the rendered heading, never in answer values.
+        const title = headingText.replace(/\*\s*\*\s*$/, "*");
+        if (normalizeQuestionHeading(title) === normTarget) {
           exactHeadingMatches.push(item);
         }
         // Heading is authoritative: NEVER fall through to loose fullText substring matching

@@ -1,5 +1,10 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## 2026-12-28 — Sửa lỗi dừng ở câu văn bản cuối trang hai
+
+- Khi tiêu đề đã có dấu `*`, dấu bắt buộc Google thêm vào làm bot bỏ sót câu hỏi, chuyển trang sớm và báo `FORM_STRUCTURE_ERROR`. Đã xử lý cặp dấu cuối tiêu đề hiển thị trong `findVisibleQuestionContainers`. Không thay đổi nội dung trả lời hoặc cách so khớp lựa chọn.
+- Tái hiện lỗi trước khi sửa. Sau khi sửa, kiểm thử nộp nhanh trên localhost điền đủ 3 trang theo bố cục 3/5/4 câu, gồm ô văn bản ngắn cuối trang hai và ô văn bản dài cuối trang ba. Không tự gửi lại các lượt bị dừng.
+
 ## 2026-12-27 — Nộp Form một lần theo lớp
 
 - Thêm màn hình chọn lớp cho hồ sơ khảo sát Zalo. Mặc định chưa chọn lớp, có thể xem trước đáp án chung, theo dõi kết quả và mở lịch sử. Giữ luồng nâng cao và các hồ sơ khác.

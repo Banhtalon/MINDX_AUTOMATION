@@ -16,14 +16,18 @@ Object.assign(process.env, {
 function fixture() {
   const questions = Array.from({length: 12}, (_, i) => {
     const control = i === 2 ? '<select><option>Campus</option></select>' :
-      i === 0 || i === 1 || i === 7 || i === 11 ? '<input type="text">' :
+      i === 11 ? '<textarea></textarea>' :
+      i === 0 || i === 1 || i === 7 ? '<input type="text">' :
       `<button type="button" role="radio" aria-label="Option ${i}" aria-checked="false"
         onclick="this.setAttribute('aria-checked','true')">Option ${i}</button>`;
-    return `<div role="listitem"><div role="heading">Field ${i} *</div>${control}</div>`;
+    // The author typed a star in the title and Google adds its own required marker.
+    const title = i === 7 ? `<b>Field ${i} *</b>` : `Field ${i}`;
+    const note = i === 11 ? '<div>Optional description outside the heading</div>' : '';
+    return `<div role="listitem"><div role="heading">${title}<span aria-hidden="true"> *</span></div>${note}${control}</div>`;
   });
   return `<!doctype html><meta charset="utf-8"><form method="POST" action="formResponse">
-    ${[0,1,2].map(i => `<section ${i ? "hidden" : ""}>
-      ${questions.slice(i * 4, i * 4 + 4).join("")}
+    ${[[0,3],[3,8],[8,12]].map(([start,end],i) => `<section ${i ? "hidden" : ""}>
+      ${questions.slice(start,end).join("")}
       ${i < 2 ? '<button type="button" onclick="this.parentNode.nextElementSibling.hidden=false;this.parentNode.hidden=true">Next</button>' :
         '<button type="submit">Submit</button>'}</section>`).join("")}
     <input type="hidden" name="data">
@@ -80,7 +84,7 @@ async function run() {
       studentNameQuestion:"Field 0", classCodeQuestion:"Field 1" });
     const values: string[] = [];
     for(let i=2;i<12;i++) {
-      const value = i===2 ? "Campus" : "Option "+i;
+      const value = i===2 ? "Campus" : i===7 || i===11 ? "Phản hồi mẫu" : "Option "+i;
       values.push(value);
       repo.addMapping({profileId:profile.id, question:"Field "+i, value, sortOrder:i,
         fieldType:i===2?"select":i===7||i===11?"text":"radio"});

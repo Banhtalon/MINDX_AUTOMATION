@@ -1,5 +1,10 @@
 # KẾ HOẠCH TRIỂN KHAI & KIẾN TRÚC KỸ THUẬT: MINDX AUTOMATION BOT (v2.1 - FULL MASTER PLAN)
 
+## Hoàn thành 28/12/2026 — Kiểm tra câu văn bản ở cuối trang
+
+- Xử lý hai dấu sao liền nhau hoặc cách nhau bằng khoảng trắng ở cuối tiêu đề hiển thị. Giữ kiểm tra trùng câu hỏi và khớp toàn bộ tiêu đề.
+- `scripts/test-google-form-quick.ts` kiểm tra 12 trường trên 3 trang, gồm hai câu có cùng câu trả lời, tiêu đề in đậm kèm dấu bắt buộc và ô `textarea` có mô tả riêng.
+
 ## Hoàn thành 27/12/2026 — Nộp khảo sát theo lớp
 
 - `QuickClassForm` gửi mã lớp, tuần, phiên bản hồ sơ, xác nhận và mã yêu cầu. Máy chủ xác định lại học viên và đáp án. Kiểm tra lại hồ sơ sau khi tải LMS, loại các lượt đã khóa, mô phỏng và so khớp mã băm bản duyệt trước khi chạy.
