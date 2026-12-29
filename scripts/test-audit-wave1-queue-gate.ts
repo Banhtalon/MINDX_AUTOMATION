@@ -30,12 +30,16 @@ const isolatedDataDir = path.join(isolatedTempRoot, "data");
 const isolatedConfigDir = path.join(isolatedDataDir, "config");
 fs.mkdirSync(isolatedConfigDir, { recursive: true });
 
+const origAllowedLocalDirs = process.env.ALLOWED_LOCAL_DIRS;
 process.env.MINDX_DISABLE_SCHEDULER = "1";
 process.env.MINDX_DATA_DIR = isolatedDataDir;
 process.env.MINDX_DB_PATH = path.join(isolatedDataDir, "mindx_bot.db");
 process.env.MINDX_CONFIG_DIR = isolatedConfigDir;
 process.env.MINDX_RUNNING_CLASSES_PATH = path.join(isolatedDataDir, "running_classes.json");
 process.env.MINDX_LMS_CLASS_IDS_PATH = path.join(isolatedConfigDir, "lms_class_ids.json");
+// Self-allowlist ONLY this test's isolatedTempRoot (never broad system dirs like C:\Users)
+// so running with NO .env and NO pre-configured ALLOWED_LOCAL_DIRS works deterministically.
+process.env.ALLOWED_LOCAL_DIRS = isolatedTempRoot;
 
 function sha256(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -78,26 +82,36 @@ function writeSuiteScripts(
 async function main() {
   console.log("=== Audit Wave 1 Regression Suite (#05 Queue Depth & #06 GATE-02C Fail-Closed) ===");
 
-  const {
-    classSessionRepo,
-    closeDb,
-    sessionFeedbackRepo,
-    studentRepo,
-  } = await import("@/lib/db/sqlite");
-  const {
-    isSaveCommentsSessionRunning,
-    markSaveCommentsSessionRunning,
-    taskQueue,
-  } = await import("@/lib/queue/task-queue");
-  const { GET: listSessionCommentsGet } = await import(
-    "@/app/api/session-comments/list/route"
-  );
-  const { CORE_ISOLATED_TEST_SUITES, runCoreIsolatedTestSuites } = await import(
-    "./release-gate-verify"
-  );
+  let closeDbFn: (() => void) | null = null;
+  let cleanupQueueFn: (() => void) | null = null;
 
-  const classId = "VT-C4K-W1Q05";
-  const sessionId = `${classId}_SESS_04`;
+  try {
+    const {
+      classSessionRepo,
+      closeDb,
+      sessionFeedbackRepo,
+      studentRepo,
+    } = await import("@/lib/db/sqlite");
+    closeDbFn = closeDb;
+    const {
+      isSaveCommentsSessionRunning,
+      markSaveCommentsSessionRunning,
+      taskQueue,
+    } = await import("@/lib/queue/task-queue");
+    const { GET: listSessionCommentsGet } = await import(
+      "@/app/api/session-comments/list/route"
+    );
+    const { CORE_ISOLATED_TEST_SUITES, runCoreIsolatedTestSuites } = await import(
+      "./release-gate-verify"
+    );
+
+    const classId = "VT-C4K-W1Q05";
+    const sessionId = `${classId}_SESS_04`;
+    cleanupQueueFn = () => {
+      markSaveCommentsSessionRunning(classId, sessionId, false);
+      taskQueue.clearQueue();
+      taskQueue.resumeQueue();
+    };
   const studentId = "STU_W1_05_01";
   const commentText =
     "- **Điểm mạnh của học viên:** Con nắm bài nhanh.\n\n- **Điểm cần cải thiện:** Cần kiểm tra kỹ trước khi chạy.\n\n- **Lời khuyên:** Tiếp tục phát huy.";
@@ -136,9 +150,8 @@ async function main() {
     });
   };
 
-  let passed = 0;
+    let passed = 0;
 
-  try {
     studentRepo.upsert({
       studentId,
       classId,
@@ -584,12 +597,17 @@ async function main() {
 
     console.log(`\n✅ PASS ${passed}/4 Audit Wave 1 Queue & Gate tests.`);
   } finally {
-    markSaveCommentsSessionRunning(classId, sessionId, false);
-    taskQueue.clearQueue();
-    taskQueue.resumeQueue();
     try {
-      closeDb();
+      cleanupQueueFn?.();
     } catch {}
+    try {
+      closeDbFn?.();
+    } catch {}
+    if (origAllowedLocalDirs === undefined) {
+      delete process.env.ALLOWED_LOCAL_DIRS;
+    } else {
+      process.env.ALLOWED_LOCAL_DIRS = origAllowedLocalDirs;
+    }
     try {
       fs.rmSync(isolatedTempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {

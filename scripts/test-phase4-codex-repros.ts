@@ -24,6 +24,7 @@ import { stripHtmlTagsToPlainText as htmlToPlainText } from "../src/lib/lms/html
 import os from "node:os";
 import { closeDb } from "../src/lib/db/sqlite";
 let _autoTempDir: string | null = null;
+const _origAllowedLocalDirs = process.env.ALLOWED_LOCAL_DIRS;
 if (!process.env.MINDX_DB_PATH) {
   _autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-repros-"));
   process.env.MINDX_DB_PATH = path.join(_autoTempDir, "repros.db");
@@ -31,6 +32,11 @@ if (!process.env.MINDX_DB_PATH) {
 if (!process.env.MINDX_RUNNING_CLASSES_PATH) {
   if (!_autoTempDir) _autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-repros-"));
   process.env.MINDX_RUNNING_CLASSES_PATH = path.join(_autoTempDir, "running_classes.json");
+}
+if (_autoTempDir) {
+  process.env.ALLOWED_LOCAL_DIRS = _origAllowedLocalDirs
+    ? `${_origAllowedLocalDirs};${_autoTempDir}`
+    : _autoTempDir;
 }
 async function runTests() {
   console.log("=== [SELF-TEST] KIỂM TRA TRIỆT ĐỂ 14 MỤC CODEX REVIEW (PHASE 3 & PHASE 4) ===");
@@ -1485,13 +1491,23 @@ async function runTests() {
   // A10, Finding #10 & R3-06: Live execution of UI hooks (HomeworkGraderPage & SessionCommentsPage)
   {
     function createComponentHarness(file: string, name: string, exposed: string, fetchImpl: any) {
-      let source = fs.readFileSync(file, "utf8");
+      let source = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
       const marker = '\n  return (\n    <div className="space-y-6">';
+      const markerIdx = source.indexOf(marker);
+      assert.ok(
+        markerIdx >= 0,
+        `createComponentHarness(${name}): Could not locate JSX return marker in ${file}`
+      );
       source =
-        source.slice(0, source.indexOf(marker)) + `\n globalThis.api = {${exposed}}; return null; }`;
+        source.slice(0, markerIdx) + `\n globalThis.api = {${exposed}}; return null; }`;
       const badgeStart = source.indexOf("  const renderCellBadge = ");
       if (badgeStart >= 0) {
-        source = source.slice(0, badgeStart) + source.slice(source.indexOf("\n globalThis.api ="));
+        const apiAnchor = source.indexOf("\n globalThis.api =");
+        assert.ok(
+          apiAnchor >= badgeStart,
+          `createComponentHarness(${name}): Could not locate globalThis.api anchor in ${file}`
+        );
+        source = source.slice(0, badgeStart) + source.slice(apiAnchor);
       }
       const stripped = stripTypeScriptTypes(
         source
@@ -2144,13 +2160,23 @@ async function runTests() {
   // R5-01, R5-02, R5-04: UI hooks regression tests for Round 5 findings
   {
     function createRound5Harness(file: string, name: string, exposed: string, fetchImpl: any) {
-      let source = fs.readFileSync(file, "utf8");
+      let source = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
       const marker = '\n  return (\n    <div className="space-y-6">';
+      const markerIdx = source.indexOf(marker);
+      assert.ok(
+        markerIdx >= 0,
+        `createRound5Harness(${name}): Could not locate JSX return marker in ${file}`
+      );
       source =
-        source.slice(0, source.indexOf(marker)) + `\n globalThis.api = {${exposed}}; return null; }`;
+        source.slice(0, markerIdx) + `\n globalThis.api = {${exposed}}; return null; }`;
       const badgeStart = source.indexOf("  const renderCellBadge = ");
       if (badgeStart >= 0) {
-        source = source.slice(0, badgeStart) + source.slice(source.indexOf("\n globalThis.api ="));
+        const apiAnchor = source.indexOf("\n globalThis.api =");
+        assert.ok(
+          apiAnchor >= badgeStart,
+          `createRound5Harness(${name}): Could not locate globalThis.api anchor in ${file}`
+        );
+        source = source.slice(0, badgeStart) + source.slice(apiAnchor);
       }
       const stripped = stripTypeScriptTypes(
         source
@@ -4913,6 +4939,11 @@ runTests()
     try {
       closeDb();
     } catch {}
+    if (_origAllowedLocalDirs === undefined) {
+      delete process.env.ALLOWED_LOCAL_DIRS;
+    } else {
+      process.env.ALLOWED_LOCAL_DIRS = _origAllowedLocalDirs;
+    }
     if (_autoTempDir) {
       try {
         fs.rmSync(_autoTempDir, { recursive: true, force: true });

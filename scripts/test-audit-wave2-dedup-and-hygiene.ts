@@ -13,7 +13,8 @@
  *            `AdminTeachingCampusSnapshot`, `LOCKED_GOOGLE_FORM_SUBMISSION_STATUSES`,
  *            `IN_FLIGHT_GOOGLE_FORM_SUBMISSION_STATUSES`).
  * - [W2-17]  Generated `tsconfig.tsbuildinfo` and `next-env.d.ts` are gitignored and untracked
- *            while remaining intact on local disk.
+ *            (works both on a fresh clone before build and on a working repo after build),
+ *            and disk preservation is verified inside a clean temporary git repository.
  */
 
 import assert from "node:assert/strict";
@@ -210,29 +211,104 @@ async function main() {
     console.log("  PASS  [W2-13] Verified dead symbols cleanly removed across 3 files");
 
     // =========================================================================
-    // [W2-17] tsconfig.tsbuildinfo & next-env.d.ts ignored + untracked + still on disk
+    // [W2-17] tsconfig.tsbuildinfo & next-env.d.ts ignored + untracked (works on fresh clone too)
+    //         + isolated temp git repo proves disk preservation & clean `git status --porcelain`
     // =========================================================================
-    for (const genFile of ["tsconfig.tsbuildinfo", "next-env.d.ts"]) {
+    const generatedIgnoreFiles = ["tsconfig.tsbuildinfo", "next-env.d.ts"] as const;
+    for (const genFile of generatedIgnoreFiles) {
       const ignoreRes = spawnSync("git", ["check-ignore", genFile], {
         cwd: repoRoot,
         encoding: "utf8",
       });
+      assert.equal(ignoreRes.error ?? null, null, `git check-ignore failed to run for ${genFile}`);
       assert.equal(ignoreRes.status, 0, `${genFile} must be ignored by .gitignore`);
 
       const trackedRes = spawnSync("git", ["ls-files", "--error-unmatch", genFile], {
         cwd: repoRoot,
         encoding: "utf8",
       });
+      assert.equal(trackedRes.error ?? null, null, `git ls-files failed to run for ${genFile}`);
       assert.notEqual(trackedRes.status, 0, `${genFile} must be untracked in git index`);
+    }
 
+    // Verify disk-preservation & clean git status inside a temporary git repo using repo's .gitignore
+    const tempGitRepo = path.join(isolatedTempRoot, "w2-17-hygiene-git-repo");
+    fs.mkdirSync(tempGitRepo, { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, ".gitignore"), path.join(tempGitRepo, ".gitignore"));
+
+    const gitInit = spawnSync("git", ["init"], { cwd: tempGitRepo, encoding: "utf8" });
+    assert.equal(gitInit.status, 0, `git init in temp repo failed: ${gitInit.stderr}`);
+
+    const gitAdd = spawnSync("git", ["add", ".gitignore"], { cwd: tempGitRepo, encoding: "utf8" });
+    assert.equal(gitAdd.status, 0, `git add .gitignore failed: ${gitAdd.stderr}`);
+
+    const gitCommit = spawnSync(
+      "git",
+      [
+        "-c",
+        "user.name=MindX Test",
+        "-c",
+        "user.email=test@mindx.local",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "seed gitignore",
+      ],
+      { cwd: tempGitRepo, encoding: "utf8" }
+    );
+    assert.equal(gitCommit.status, 0, `git commit in temp repo failed: ${gitCommit.stderr}`);
+
+    const tempSamples: Record<(typeof generatedIgnoreFiles)[number], string> = {
+      "tsconfig.tsbuildinfo": '{"version":"5.0.0","probe":"w2-17"}\n',
+      "next-env.d.ts": '/// <reference types="next" />\n// probe w2-17\n',
+    };
+    for (const genFile of generatedIgnoreFiles) {
+      fs.writeFileSync(path.join(tempGitRepo, genFile), tempSamples[genFile], "utf8");
+    }
+
+    const tempStatus = spawnSync("git", ["status", "--porcelain"], {
+      cwd: tempGitRepo,
+      encoding: "utf8",
+    });
+    assert.equal(tempStatus.status, 0, `git status --porcelain failed: ${tempStatus.stderr}`);
+    assert.equal(
+      tempStatus.stdout.trim(),
+      "",
+      `Generated files must stay ignored (clean git status --porcelain), got: ${tempStatus.stdout}`
+    );
+
+    const tempStatusIgnored = spawnSync("git", ["status", "--porcelain", "--ignored"], {
+      cwd: tempGitRepo,
+      encoding: "utf8",
+    });
+    assert.equal(tempStatusIgnored.status, 0);
+    for (const genFile of generatedIgnoreFiles) {
+      const tempIgnore = spawnSync("git", ["check-ignore", genFile], {
+        cwd: tempGitRepo,
+        encoding: "utf8",
+      });
+      assert.equal(tempIgnore.status, 0, `[temp repo] ${genFile} must be ignored`);
+      const tempTracked = spawnSync("git", ["ls-files", "--error-unmatch", genFile], {
+        cwd: tempGitRepo,
+        encoding: "utf8",
+      });
+      assert.notEqual(tempTracked.status, 0, `[temp repo] ${genFile} must be untracked`);
+      assert.ok(
+        tempStatusIgnored.stdout.includes(`!! ${genFile}`),
+        `[temp repo] git status --ignored must show '!! ${genFile}', got: ${tempStatusIgnored.stdout}`
+      );
       assert.equal(
-        fs.existsSync(path.join(repoRoot, genFile)),
-        true,
-        `${genFile} must remain present on local disk`
+        fs.readFileSync(path.join(tempGitRepo, genFile), "utf8"),
+        tempSamples[genFile],
+        `[temp repo] ${genFile} must remain preserved on disk`
       );
     }
+
     passed++;
-    console.log("  PASS  [W2-17] tsconfig.tsbuildinfo & next-env.d.ts gitignored, untracked, and preserved on disk");
+    console.log(
+      "  PASS  [W2-17] tsconfig.tsbuildinfo & next-env.d.ts gitignored, untracked & disk-preservation verified in temp git repo"
+    );
 
     console.log(`\n✅ PASS ${passed}/4 Audit Wave 2 Dedup & Hygiene tests.`);
   } finally {

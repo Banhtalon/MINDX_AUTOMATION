@@ -157,40 +157,95 @@ function matchesExpectedToken(
   return { hasToken: false, matches: true, currentUpdatedAt };
 }
 
+const ALLOWED_CONFIG_SECTIONS = [
+  "courses",
+  "rubrics",
+  "quickTags",
+  "zaloTemplates",
+] as const;
+type ConfigSectionKey = (typeof ALLOWED_CONFIG_SECTIONS)[number];
+const ALLOWED_CONFIG_SECTIONS_SET = new Set<string>(ALLOWED_CONFIG_SECTIONS);
+
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
   if (guard) return guard;
 
   try {
-    const courses = getCoursesSyllabus();
-    const rubrics = getGradingRubrics();
-    const quickTags = getQuickTags();
-    const zaloTemplates = getZaloTemplates();
+    const url = new URL(req.url);
+    const sectionParams = url.searchParams.getAll("sections");
+    const requestedSections = new Set<ConfigSectionKey>();
 
-    const coursesRev = recordObservedCoursesSnapshot(courses);
-    const revisions = {
-      courses: coursesRev,
-      rubrics: computeConfigSectionRevision(rubrics),
-      quickTags: computeConfigSectionRevision(quickTags),
-      zaloTemplates: computeConfigSectionRevision(zaloTemplates),
-    };
-    const updatedAtBySection = {
-      courses: getOrAssignUpdatedAtForRevision("courses", revisions.courses),
-      rubrics: getOrAssignUpdatedAtForRevision("rubrics", revisions.rubrics),
-      quickTags: getOrAssignUpdatedAtForRevision("quickTags", revisions.quickTags),
-      zaloTemplates: getOrAssignUpdatedAtForRevision("zaloTemplates", revisions.zaloTemplates),
-    };
+    if (sectionParams.length === 0) {
+      for (const s of ALLOWED_CONFIG_SECTIONS) {
+        requestedSections.add(s);
+      }
+    } else {
+      const invalidTokens: string[] = [];
+      for (const rawParam of sectionParams) {
+        for (const rawPart of rawParam.split(",")) {
+          const token = rawPart.trim();
+          if (!token) {
+            invalidTokens.push("(rỗng)");
+            continue;
+          }
+          if (!ALLOWED_CONFIG_SECTIONS_SET.has(token)) {
+            invalidTokens.push(token);
+            continue;
+          }
+          requestedSections.add(token as ConfigSectionKey);
+        }
+      }
+      if (invalidTokens.length > 0 || requestedSections.size === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Tham số sections không hợp lệ (${invalidTokens.join(", ") || "rỗng"}). Chỉ chấp nhận tập con của: courses, rubrics, quickTags, zaloTemplates.`,
+          },
+          { status: 400 }
+        );
+      }
+    }
 
-    return NextResponse.json({
-      success: true,
-      courses,
-      rubrics,
-      quickTags,
-      zaloTemplates,
-      revisions,
-      updatedAt: updatedAtBySection.courses,
-      updatedAtBySection,
-    });
+    const payload: Record<string, unknown> = { success: true };
+    const revisions: Partial<Record<ConfigSectionKey, string>> = {};
+    const updatedAtBySection: Partial<Record<ConfigSectionKey, string>> = {};
+
+    if (requestedSections.has("courses")) {
+      const courses = getCoursesSyllabus();
+      const coursesRev = recordObservedCoursesSnapshot(courses);
+      revisions.courses = coursesRev;
+      updatedAtBySection.courses = getOrAssignUpdatedAtForRevision("courses", coursesRev);
+      payload.courses = courses;
+    }
+    if (requestedSections.has("rubrics")) {
+      const rubrics = getGradingRubrics();
+      const rubricsRev = computeConfigSectionRevision(rubrics);
+      revisions.rubrics = rubricsRev;
+      updatedAtBySection.rubrics = getOrAssignUpdatedAtForRevision("rubrics", rubricsRev);
+      payload.rubrics = rubrics;
+    }
+    if (requestedSections.has("quickTags")) {
+      const quickTags = getQuickTags();
+      const quickTagsRev = computeConfigSectionRevision(quickTags);
+      revisions.quickTags = quickTagsRev;
+      updatedAtBySection.quickTags = getOrAssignUpdatedAtForRevision("quickTags", quickTagsRev);
+      payload.quickTags = quickTags;
+    }
+    if (requestedSections.has("zaloTemplates")) {
+      const zaloTemplates = getZaloTemplates();
+      const zaloRev = computeConfigSectionRevision(zaloTemplates);
+      revisions.zaloTemplates = zaloRev;
+      updatedAtBySection.zaloTemplates = getOrAssignUpdatedAtForRevision("zaloTemplates", zaloRev);
+      payload.zaloTemplates = zaloTemplates;
+    }
+
+    payload.revisions = revisions;
+    if (updatedAtBySection.courses) {
+      payload.updatedAt = updatedAtBySection.courses;
+    }
+    payload.updatedAtBySection = updatedAtBySection;
+
+    return NextResponse.json(payload);
   } catch (err) {
     if (err instanceof ConfigFileCorruptError) {
       return NextResponse.json(

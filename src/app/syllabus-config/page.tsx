@@ -267,7 +267,7 @@ export default function SyllabusConfigPage() {
   const loadAllConfigs = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/config");
+      const res = await fetch("/api/config?sections=courses,quickTags");
       const data = await res.json();
       if (!res.ok || !data.success) {
         setBanner({

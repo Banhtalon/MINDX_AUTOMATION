@@ -68,6 +68,7 @@ import {
   stripUiSessionSuffix,
   updateSpckRowInList,
 } from "@/lib/spck/spck-ui-helpers";
+import { stripVietnameseDiacritics } from "@/lib/utils/vietnamese-match";
 
 export {
   DEFAULT_SPCK_THUMBNAIL_DRIVE_URL_UI,
@@ -143,13 +144,32 @@ export function deriveGithubPagesBaseUrlClient(repoUrl: string): string {
   return `https://${owner}.github.io/${repo}`;
 }
 
-export function isUrlForTargetGithubPagesClient(
+export function buildStudentWebFolderSlugClient(
+  fullName: string,
+  fallbackId: string,
+  disambiguateWithId = false
+): string {
+  const ascii = stripVietnameseDiacritics(String(fullName || fallbackId || ""))
+    .replace(/[^a-zA-Z0-9\s_-]/g, "")
+    .trim()
+    .replace(/[\s_]+/g, "-");
+  const safeId = String(fallbackId || "stu")
+    .replace(/[^a-zA-Z0-9_-]/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const baseSlug = ascii || safeId || "student";
+  if (disambiguateWithId && safeId) {
+    return `${baseSlug}-${safeId}`;
+  }
+  return baseSlug;
+}
+
+export function extractStudentSlugFromGithubPagesUrlClient(
   rawUrl: string,
   targetRepoUrl: string,
   classId: string
-): boolean {
+): string | null {
   const normalizedClassId = String(classId || "").trim().toUpperCase();
-  if (!normalizedClassId) return false;
+  if (!normalizedClassId) return null;
   const pagesBaseUrl = deriveGithubPagesBaseUrlClient(
     targetRepoUrl || DEFAULT_SPCK_WEB_REPO_URL_UI
   );
@@ -157,28 +177,87 @@ export function isUrlForTargetGithubPagesClient(
     const parsedLink = new URL(String(rawUrl || "").trim());
     const parsedBase = new URL(pagesBaseUrl);
     if (parsedLink.origin !== parsedBase.origin) {
-      return false;
+      return null;
     }
     const basePath = parsedBase.pathname.replace(/\/+$/, "");
     const expectedPrefix = `${basePath}/${encodeURIComponent(normalizedClassId)}/`;
-    return (
-      parsedLink.pathname.startsWith(expectedPrefix) &&
-      parsedLink.pathname.length > expectedPrefix.length
-    );
+    if (!parsedLink.pathname.startsWith(expectedPrefix)) {
+      return null;
+    }
+    const remainder = parsedLink.pathname.slice(expectedPrefix.length);
+    const firstSegmentRaw = remainder.split("/")[0] || "";
+    if (!firstSegmentRaw) return null;
+    const decoded = decodeURIComponent(firstSegmentRaw).trim();
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return null;
+    }
+    return decoded;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isUrlForTargetGithubPagesClient(
+  rawUrl: string,
+  targetRepoUrl: string,
+  classId: string
+): boolean {
+  return (
+    extractStudentSlugFromGithubPagesUrlClient(rawUrl, targetRepoUrl, classId) !==
+    null
+  );
 }
 
 export function hasRelatedLinkForTargetGithubPages(
   relatedLinksText: string,
   targetRepoUrl: string,
-  classId: string
+  classId: string,
+  studentIdentity?: {
+    fullName?: string;
+    studentId?: string;
+    hasDuplicateBaseName?: boolean;
+  }
 ): boolean {
   const links = parseRelatedLinksFromText(relatedLinksText || "");
-  return links.some((link) =>
-    isUrlForTargetGithubPagesClient(link.url, targetRepoUrl, classId)
-  );
+  const matchingSlugs = links
+    .map((link) =>
+      extractStudentSlugFromGithubPagesUrlClient(
+        link.url,
+        targetRepoUrl,
+        classId
+      )
+    )
+    .filter((slug): slug is string => Boolean(slug));
+  if (matchingSlugs.length === 0) return false;
+  if (!studentIdentity || (!studentIdentity.fullName && !studentIdentity.studentId)) {
+    return true;
+  }
+  const studentId = String(studentIdentity.studentId || "").trim();
+  const fullName = String(studentIdentity.fullName || studentId).trim();
+  const expectedBaseSlug = buildStudentWebFolderSlugClient(
+    fullName,
+    studentId,
+    false
+  ).toLowerCase();
+  const expectedDisambiguatedSlug = studentId
+    ? buildStudentWebFolderSlugClient(fullName, studentId, true).toLowerCase()
+    : "";
+  return matchingSlugs.some((slug) => {
+    const lowerSlug = slug.toLowerCase();
+    if (expectedDisambiguatedSlug && lowerSlug === expectedDisambiguatedSlug) {
+      return true;
+    }
+    if (!studentIdentity.hasDuplicateBaseName && lowerSlug === expectedBaseSlug) {
+      return true;
+    }
+    return false;
+  });
 }
 
 export function mergePortalRecordIntoUiRow(
@@ -567,6 +646,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     studentPortalAutoWebParam ?? fallbackStudentPortalAutoWeb;
   const setStudentPortalAutoWeb =
     setStudentPortalAutoWebParam ?? setFallbackStudentPortalAutoWeb;
+  const [studentPortalSessionId, setStudentPortalSessionId] = useState<string>("");
+  const studentPortalSessionIdRef = useRef<string>("");
   const latestIsWebClassRef = useRef<boolean>(false);
   const hasHydratedServerDefaultsRef = useRef<boolean>(false);
 
@@ -796,6 +877,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       portalActivePostControllerRef.current = null;
     }
     portalMutationSeqRef.current += 1;
+    studentPortalSessionIdRef.current = "";
+    setStudentPortalSessionId("");
     setTogglingStudentPortal(false);
     for (const [key, entry] of portalInFlightByTargetRef.current.entries()) {
       if (!key.startsWith(`${String(selectedClassId || "").trim().toUpperCase()}::`)) {
@@ -3638,6 +3721,10 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     (pStatus: any) => {
       if (!pStatus) return;
       const nextRunning = Boolean(pStatus.isRunning);
+      const nextPortalSessionId =
+        nextRunning && typeof pStatus.portalSessionId === "string"
+          ? pStatus.portalSessionId.trim()
+          : "";
       const nextShareUrl = pStatus.primaryShareUrl || "";
       const nextLanUrl = pStatus.lanUrl || "";
       const nextLocalUrl = pStatus.localUrl || "";
@@ -3645,6 +3732,10 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const nextTunnelStatus = pStatus.tunnelStatus || "STOPPED";
       const nextTunnelProvider = pStatus.tunnelProvider || "";
 
+      studentPortalSessionIdRef.current = nextPortalSessionId;
+      setStudentPortalSessionId((prev) =>
+        prev === nextPortalSessionId ? prev : nextPortalSessionId
+      );
       setStudentPortalRunning((prev) => (prev === nextRunning ? prev : nextRunning));
       setStudentPortalShareUrl((prev) => (prev === nextShareUrl ? prev : nextShareUrl));
       setStudentPortalLanUrl((prev) => (prev === nextLanUrl ? prev : nextLanUrl));
@@ -4001,31 +4092,60 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   const handleTogglePortalAutoWeb = async (enabled: boolean) => {
     if (guardSessionWriteLocked("Thay đổi tự động đẩy Web Cổng thu bài")) return;
     const reqClassUpper = String(selectedClassId || "").trim().toUpperCase();
+    const prevAutoWeb = studentPortalAutoWeb;
     setStudentPortalAutoWeb(enabled);
     if (!studentPortalRunning) return;
+    const startMutSeq = portalMutationSeqRef.current;
+    const portalSessionId = studentPortalSessionIdRef.current || studentPortalSessionId;
     try {
       const res = await fetch("/api/spck/student-portal", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "toggle_auto_web",
+          classId: reqClassUpper,
+          portalSessionId,
           autoDeployWeb: enabled,
           webRepoUrl: webRepoUrl.trim(),
         }),
       });
-      const data = await res.json();
-      if (reqClassUpper && !isCurrentPortalUiClassMatch(reqClassUpper)) {
+      const data = await res.json().catch(() => null);
+      if (
+        startMutSeq !== portalMutationSeqRef.current ||
+        (reqClassUpper && !isCurrentPortalUiClassMatch(reqClassUpper))
+      ) {
         return;
       }
       if (res.ok && data?.success && data.portalStatus) {
         latestApplyPortalStatusRef.current(data.portalStatus);
-      } else if (!res.ok && data?.error) {
+      } else {
+        setStudentPortalAutoWeb(prevAutoWeb);
+        if (data?.portalStatus) {
+          latestApplyPortalStatusRef.current(data.portalStatus);
+        }
         setBannerMessage({
           type: "error",
-          text: data.error,
+          text:
+            data?.error ||
+            "Không thể thay đổi chế độ tự động đẩy Web của Cổng thu bài.",
         });
       }
-    } catch {}
+    } catch (err) {
+      if (
+        startMutSeq !== portalMutationSeqRef.current ||
+        (reqClassUpper && !isCurrentPortalUiClassMatch(reqClassUpper))
+      ) {
+        return;
+      }
+      setStudentPortalAutoWeb(prevAutoWeb);
+      setBannerMessage({
+        type: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi thay đổi chế độ tự động đẩy Web của Cổng thu bài.",
+      });
+    }
   };
 
   const recordS14ServerSnapshots = useCallback(
@@ -7488,17 +7608,43 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       .map((r) => r.assignedStudentId)
       .filter(Boolean);
 
+    const studentNameById = new Map(
+      (latestStudentsRef.current || []).map((s) => [s.studentId, s.fullName])
+    );
+    const baseSlugCounts = new Map<string, number>();
+    for (const s of latestStudentsRef.current || []) {
+      const bSlug = buildStudentWebFolderSlugClient(
+        s.fullName,
+        s.studentId,
+        false
+      ).toLowerCase();
+      baseSlugCounts.set(bSlug, (baseSlugCounts.get(bSlug) || 0) + 1);
+    }
+
     const idsNeedingWebDeploy = candidateRows
-      .filter(
-        (r) =>
-          rowHasHtml(r) &&
-          (hasRowFileDrift(r) ||
-            !hasRelatedLinkForTargetGithubPages(
-              r.relatedLinksText || "",
-              webRepoUrl.trim(),
-              scanClassId
-            ))
-      )
+      .filter((r) => {
+        if (!rowHasHtml(r)) return false;
+        if (hasRowFileDrift(r)) return true;
+        const stuId = r.assignedStudentId;
+        const fullName = studentNameById.get(stuId) || "";
+        const bSlug = buildStudentWebFolderSlugClient(
+          fullName,
+          stuId,
+          false
+        ).toLowerCase();
+        return !hasRelatedLinkForTargetGithubPages(
+          r.relatedLinksText || "",
+          webRepoUrl.trim(),
+          scanClassId,
+          stuId
+            ? {
+                fullName,
+                studentId: stuId,
+                hasDuplicateBaseName: (baseSlugCounts.get(bSlug) || 0) > 1,
+              }
+            : undefined
+        );
+      })
       .map((r) => r.assignedStudentId)
       .filter(Boolean);
 
@@ -8949,6 +9095,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     handleStartStudentPortal,
     handleStopStudentPortal,
     handleTogglePortalAutoDrive,
+    studentPortalSessionId,
     studentPortalAutoWeb,
     setStudentPortalAutoWeb,
     handleTogglePortalAutoWeb,

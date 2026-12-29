@@ -105,23 +105,90 @@ export async function POST(req: Request) {
     }
 
     if (action === "toggle_auto_web") {
-      const enabled = Boolean(body?.autoDeployWeb);
-      const rawWebRepoUrl = String(body?.webRepoUrl || "").trim();
+      if (typeof body?.autoDeployWeb !== "boolean") {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Giá trị bật/tắt tự động đẩy Web (autoDeployWeb) phải là kiểu đúng/sai (boolean).",
+          },
+          { status: 400 }
+        );
+      }
+
+      const enabled = body.autoDeployWeb;
+      const reqPortalSessionId =
+        typeof body?.portalSessionId === "string"
+          ? body.portalSessionId.trim()
+          : "";
+
+      const activeStatus = studentPortalManager.getStatus(undefined, {
+        skipDiskSync: true,
+      });
+      if (!activeStatus.isRunning || !activeStatus.portalSessionId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Cổng thu bài hiện đang đóng. Không thể thay đổi chế độ tự động đẩy Web.",
+            portalStatus: studentPortalManager.getStatus(classId || undefined, {
+              skipDiskSync: true,
+            }),
+          },
+          { status: 409 }
+        );
+      }
+      if (!classId || activeStatus.classId.toUpperCase() !== classId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Cổng thu bài hiện đang mở cho lớp ${activeStatus.classId}, không khớp với lớp ${classId || "(chưa chọn)"}. Đã hủy thay đổi tự động đẩy Web.`,
+            ...(classId
+              ? {
+                  portalStatus: studentPortalManager.getStatus(classId, {
+                    skipDiskSync: true,
+                  }),
+                }
+              : {}),
+          },
+          { status: 409 }
+        );
+      }
+      if (!reqPortalSessionId || activeStatus.portalSessionId !== reqPortalSessionId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Phiên Cổng thu bài đã thay đổi hoặc đã được mở lại từ tab khác. Vui lòng kiểm tra trạng thái hiện tại trước khi thay đổi tự động đẩy Web.",
+            portalStatus: studentPortalManager.getStatus(classId, {
+              skipDiskSync: true,
+            }),
+          },
+          { status: 409 }
+        );
+      }
+
+      const rawWebRepoUrl =
+        typeof body?.webRepoUrl === "string" ? body.webRepoUrl.trim() : "";
       let safeWebRepoUrl: string | undefined;
-      if (rawWebRepoUrl) {
-        if (isValidGithubHttpsRepoUrl(rawWebRepoUrl)) {
-          safeWebRepoUrl = normalizeGithubRepoUrl(rawWebRepoUrl);
-        } else if (enabled) {
+      if (enabled) {
+        if (!rawWebRepoUrl || !isValidGithubHttpsRepoUrl(rawWebRepoUrl)) {
           return NextResponse.json(
             {
               success: false,
-              error:
-                "Đường dẫn GitHub Repository không hợp lệ (chỉ chấp nhận https://github.com/<owner>/<repo>).",
+              error: !rawWebRepoUrl
+                ? "Vui lòng nhập đường dẫn GitHub Repository hợp lệ trước khi bật tự động đẩy Web."
+                : "Đường dẫn GitHub Repository không hợp lệ (chỉ chấp nhận https://github.com/<owner>/<repo>).",
+              portalStatus: activeStatus,
             },
             { status: 400 }
           );
         }
+        safeWebRepoUrl = normalizeGithubRepoUrl(rawWebRepoUrl);
+      } else if (rawWebRepoUrl && isValidGithubHttpsRepoUrl(rawWebRepoUrl)) {
+        safeWebRepoUrl = normalizeGithubRepoUrl(rawWebRepoUrl);
       }
+
       const portalStatus = studentPortalManager.setAutoDeployWeb(
         enabled,
         safeWebRepoUrl

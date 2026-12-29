@@ -6,6 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveConfigDir } from "../db/json-config";
@@ -222,11 +223,25 @@ function assertEmergencyNotStopped(): void {
   }
 }
 
+function pathExistsLexical(filePath: string): boolean {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 /**
- * Verifies that `targetPath` resolves strictly inside `baseDir` and contains no symlink/junction components.
+ * Verifies that `targetPath` resolves strictly inside `baseDir` and contains no symlink/junction components
+ * (including broken/dangling symlinks and NTFS junctions).
  */
 export function assertInsideDirectory(baseDir: string, targetPath: string): string {
-  const resolvedBase = fs.existsSync(baseDir)
+  const resolvedBase = pathExistsLexical(baseDir)
     ? fs.realpathSync(baseDir)
     : path.resolve(baseDir);
   const resolvedTarget = path.resolve(targetPath);
@@ -245,14 +260,14 @@ export function assertInsideDirectory(baseDir: string, targetPath: string): stri
     );
   }
 
-  // Ensure no existing segment between baseDir and targetPath is a symlink/junction
+  // Ensure no existing segment (including dangling symlinks/junctions) between baseDir and targetPath is a symlink/junction
   const rel = path.relative(resolvedBase, resolvedTarget);
   if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
     const parts = rel.split(path.sep).filter(Boolean);
     let cur = resolvedBase;
     for (const part of parts) {
       cur = path.join(cur, part);
-      if (fs.existsSync(cur)) {
+      if (pathExistsLexical(cur)) {
         const st = fs.lstatSync(cur);
         if (st.isSymbolicLink()) {
           throw new Error(
@@ -319,6 +334,47 @@ export function isGithubPagesUrl(rawUrl: string): boolean {
 }
 
 /**
+ * Extracts the deployed student folder slug from a GitHub Pages live URL belonging to the EXACT
+ * target `pagesBaseUrl` and `classId`, or returns `null` if it does not match.
+ */
+export function extractStudentSlugFromGithubPagesUrl(
+  rawUrl: string,
+  pagesBaseUrl: string,
+  classId: string
+): string | null {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  if (!normalizedClassId) return null;
+  try {
+    const parsedLink = new URL(String(rawUrl || "").trim());
+    const parsedBase = new URL(String(pagesBaseUrl || "").trim());
+    if (parsedLink.origin !== parsedBase.origin) {
+      return null;
+    }
+    const basePath = parsedBase.pathname.replace(/\/+$/, "");
+    const expectedPrefix = `${basePath}/${encodeURIComponent(normalizedClassId)}/`;
+    if (!parsedLink.pathname.startsWith(expectedPrefix)) {
+      return null;
+    }
+    const remainder = parsedLink.pathname.slice(expectedPrefix.length);
+    const firstSegmentRaw = remainder.split("/")[0] || "";
+    if (!firstSegmentRaw) return null;
+    const decoded = decodeURIComponent(firstSegmentRaw).trim();
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Verifies whether `rawUrl` is a deployed student live URL belonging to the EXACT target
  * `pagesBaseUrl` (same owner/repo) AND `classId`.
  */
@@ -327,23 +383,29 @@ export function isLinkForTargetGithubPages(
   pagesBaseUrl: string,
   classId: string
 ): boolean {
-  const normalizedClassId = String(classId || "").trim().toUpperCase();
-  if (!normalizedClassId) return false;
-  try {
-    const parsedLink = new URL(String(rawUrl || "").trim());
-    const parsedBase = new URL(String(pagesBaseUrl || "").trim());
-    if (parsedLink.origin !== parsedBase.origin) {
-      return false;
-    }
-    const basePath = parsedBase.pathname.replace(/\/+$/, "");
-    const expectedPrefix = `${basePath}/${encodeURIComponent(normalizedClassId)}/`;
-    return (
-      parsedLink.pathname.startsWith(expectedPrefix) &&
-      parsedLink.pathname.length > expectedPrefix.length
-    );
-  } catch {
-    return false;
-  }
+  return extractStudentSlugFromGithubPagesUrl(rawUrl, pagesBaseUrl, classId) !== null;
+}
+
+/**
+ * Derives a deterministic, collision-free, filename-safe repository key from a normalized
+ * GitHub `owner/repo` pair (`<safePrefix>_<12-hex-sha256>`).
+ */
+export function buildSpckWebRepoKey(repoUrl: string): string {
+  const parsed = parseGithubRepoOwnerAndName(repoUrl);
+  const canonical = parsed
+    ? `${parsed.owner.toLowerCase()}/${parsed.repo.toLowerCase()}`
+    : normalizeGithubRepoUrl(repoUrl).toLowerCase() || "default";
+  const safePrefix =
+    canonical
+      .replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 48) || "repo";
+  const hash = crypto
+    .createHash("sha256")
+    .update(canonical)
+    .digest("hex")
+    .slice(0, 12);
+  return `${safePrefix}_${hash}`;
 }
 
 /**
@@ -363,22 +425,186 @@ export function resolveSpckWebSlugMapDir(): string {
   );
 }
 
-function parseSlugOwnerMapJson(filePath: string): Record<string, string> {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const clean: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof k === "string" && typeof v === "string" && k.trim() && v.trim()) {
-        clean[k.toLowerCase()] = v.trim();
-      }
-    }
-    return clean;
-  } catch {
-    return {};
+/**
+ * Resolves the repo+class-scoped local slug-owner map file path:
+ * `<slugMapDir>/<repoKey>__<CLASS>.json`.
+ */
+export function resolveSpckWebSlugMapPath(
+  repoUrl: string,
+  classId: string
+): string {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  if (!SAFE_CLASS_ID_REGEX.test(normalizedClassId)) {
+    throw new Error(
+      `[Security Exception] Mã lớp '${normalizedClassId}' chứa ký tự không hợp lệ.`
+    );
   }
+  const slugMapDir = resolveSpckWebSlugMapDir();
+  const repoKey = buildSpckWebRepoKey(repoUrl);
+  return assertPathAllowed(
+    assertInsideDirectory(
+      slugMapDir,
+      path.join(slugMapDir, `${repoKey}__${normalizedClassId}.json`)
+    )
+  );
+}
+
+function isDefaultSpckWebTargetRepo(repoUrl: string): boolean {
+  return (
+    buildSpckWebRepoKey(repoUrl) ===
+    buildSpckWebRepoKey(resolveDefaultSpckWebRepoUrl())
+  );
+}
+
+/**
+ * Strictly parses a `slug -> studentId` JSON map file.
+ * Fails closed with an explicit Vietnamese error on unreadable file, symlink, invalid JSON,
+ * non-plain-object root, invalid entries, or internal case-folded owner conflicts.
+ */
+function parseSlugOwnerMapJsonStrict(
+  filePath: string,
+  sourceLabel: string
+): Record<string, string> {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    throw new Error(
+      `[SpckWebDeployer] Không thể đọc tệp bản đồ chủ sở hữu thư mục Web (${sourceLabel}): ${
+        err instanceof Error ? err.message : String(err)
+      }. Đã dừng an toàn (0 ghi đè, 0 đẩy Git).`
+    );
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(
+      `[SpckWebDeployer] Tệp bản đồ chủ sở hữu thư mục Web (${sourceLabel}) không phải tệp hợp lệ. Đã dừng an toàn (0 ghi đè, 0 đẩy Git).`
+    );
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf-8");
+  } catch (err) {
+    throw new Error(
+      `[SpckWebDeployer] Không thể đọc nội dung bản đồ chủ sở hữu thư mục Web (${sourceLabel}): ${
+        err instanceof Error ? err.message : String(err)
+      }. Đã dừng an toàn (0 ghi đè, 0 đẩy Git).`
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      `[SpckWebDeployer] Tệp bản đồ chủ sở hữu thư mục Web (${sourceLabel}) bị hỏng cấu trúc JSON. Đã dừng an toàn để tránh ghi đè nhầm sản phẩm học viên (0 ghi đè, 0 đẩy Git).`
+    );
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    Object.getPrototypeOf(parsed) !== Object.prototype
+  ) {
+    throw new Error(
+      `[SpckWebDeployer] Tệp bản đồ chủ sở hữu thư mục Web (${sourceLabel}) không hợp lệ (bắt buộc là JSON object ánh xạ slug -> studentId). Đã dừng an toàn (0 ghi đè, 0 đẩy Git).`
+    );
+  }
+
+  const clean: Record<string, string> = Object.create(null);
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (
+      typeof k !== "string" ||
+      typeof v !== "string" ||
+      !k.trim() ||
+      !v.trim() ||
+      k === "__proto__" ||
+      k === "constructor" ||
+      k === "prototype"
+    ) {
+      throw new Error(
+        `[SpckWebDeployer] Bản đồ chủ sở hữu thư mục Web (${sourceLabel}) chứa mục không hợp lệ tại khóa '${String(
+          k
+        )}'. Đã dừng an toàn (0 ghi đè, 0 đẩy Git).`
+      );
+    }
+    const lowerKey = k.trim().toLowerCase();
+    const ownerId = v.trim();
+    if (clean[lowerKey] && clean[lowerKey] !== ownerId) {
+      throw new Error(
+        `[SpckWebDeployer] Bản đồ chủ sở hữu thư mục Web (${sourceLabel}) có xung đột chủ sở hữu tại khóa '${lowerKey}' ('${clean[lowerKey]}' vs '${ownerId}'). Đã dừng an toàn (0 ghi đè, 0 đẩy Git).`
+      );
+    }
+    clean[lowerKey] = ownerId;
+  }
+  return clean;
+}
+
+/**
+ * Merges local and legacy `.mindx-students.json` slug maps strictly.
+ * Throws fail-closed BEFORE any write/migration/delete/push if any slug maps to different `studentId`s.
+ */
+function mergeSlugOwnerMapsStrict(
+  localOwners: Record<string, string>,
+  legacyCloneOwners: Record<string, string>,
+  classId: string
+): Record<string, string> {
+  const merged: Record<string, string> = Object.assign(
+    Object.create(null),
+    localOwners
+  );
+  for (const [slug, legacyOwnerId] of Object.entries(legacyCloneOwners)) {
+    const lowerSlug = slug.toLowerCase();
+    const localOwnerId = merged[lowerSlug];
+    if (localOwnerId && localOwnerId !== legacyOwnerId) {
+      throw new Error(
+        `[SpckWebDeployer] Phát hiện xung đột chủ sở hữu thư mục Web '${slug}' của lớp ${classId}: bản đồ cục bộ ghi nhận '${localOwnerId}' nhưng tệp .mindx-students.json trên kho ghi nhận '${legacyOwnerId}'. Đã dừng an toàn (giữ nguyên toàn bộ tệp hiện có, không xóa .mindx-students.json, 0 đẩy Git).`
+      );
+    }
+    merged[lowerSlug] = legacyOwnerId;
+  }
+  return merged;
+}
+
+/**
+ * Finds an existing non-empty directory (or any file/symlink) matching `slug` case-insensitively
+ * inside `classWebDir`, so pre-existing unowned/foreign folders are never overwritten on either
+ * Windows or POSIX filesystems.
+ */
+function findExistingNonEmptySlugEntry(
+  classWebDir: string,
+  slug: string
+): string | null {
+  if (!fs.existsSync(classWebDir)) return null;
+  const targetLower = slug.toLowerCase();
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(classWebDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (entry.name.toLowerCase() !== targetLower) continue;
+    const fullPath = path.join(classWebDir, entry.name);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(fullPath);
+    } catch {
+      return fullPath;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return fullPath;
+    }
+    try {
+      if (fs.readdirSync(fullPath).length > 0) {
+        return fullPath;
+      }
+    } catch {
+      return fullPath;
+    }
+  }
+  return null;
 }
 
 function writeLocalSlugOwnerMapAtomic(
@@ -868,6 +1094,90 @@ export class SpckWebDeployer {
     const studentMap = new Map(studentsInClass.map((s) => [s.studentId, s]));
     const forceDeploy = Boolean(options.forceReupload || options.forceRedeploy);
 
+    // Detect duplicate base slugs across the class roster + records BEFORE pre-checking fast-skips
+    const baseSlugOwners = new Map<string, Set<string>>();
+    const registerSlugCandidate = (stuId: string, name: string) => {
+      const slug = buildStudentWebFolderSlug(name, stuId, false).toLowerCase();
+      if (!baseSlugOwners.has(slug)) {
+        baseSlugOwners.set(slug, new Set());
+      }
+      baseSlugOwners.get(slug)!.add(stuId);
+    };
+    for (const s of studentsInClass) {
+      registerSlugCandidate(s.studentId, s.fullName);
+    }
+    for (const r of allClassRecords) {
+      const s = studentMap.get(r.studentId);
+      registerSlugCandidate(r.studentId, s?.fullName || r.studentId);
+    }
+
+    // Resolve repo+class-scoped local slug map path (`<slugMapDir>/<repoKey>__<CLASS>.json`).
+    // Legacy class-only `<slugMapDir>/<CLASS>.json` is ONLY allowed as a fallback migration source
+    // for the default repo (`resolveDefaultSpckWebRepoUrl()`) when the repo-scoped map does not
+    // exist yet — NEVER letting a map from repo A leak into or override repo B.
+    const slugMapDir = resolveSpckWebSlugMapDir();
+    const localSlugMapPath = resolveSpckWebSlugMapPath(repoUrl, normalizedClassId);
+    const isDefaultRepo = isDefaultSpckWebTargetRepo(repoUrl);
+    const hasRepoScopedMapFile = pathExistsLexical(localSlugMapPath);
+    const legacyClassOnlySlugMapPath =
+      !hasRepoScopedMapFile && isDefaultRepo
+        ? assertPathAllowed(
+            assertInsideDirectory(
+              slugMapDir,
+              path.join(slugMapDir, `${normalizedClassId}.json`)
+            )
+          )
+        : null;
+    const hasLegacyClassOnlyFallback = Boolean(
+      legacyClassOnlySlugMapPath && pathExistsLexical(legacyClassOnlySlugMapPath)
+    );
+
+    // Fail-closed immediately if the applicable local slug map exists on disk and is corrupt/invalid
+    let preloadedLocalSlugOwners: Record<string, string> | null = null;
+    if (hasRepoScopedMapFile) {
+      preloadedLocalSlugOwners = parseSlugOwnerMapJsonStrict(
+        localSlugMapPath,
+        path.basename(localSlugMapPath)
+      );
+    } else if (hasLegacyClassOnlyFallback && legacyClassOnlySlugMapPath) {
+      preloadedLocalSlugOwners = parseSlugOwnerMapJsonStrict(
+        legacyClassOnlySlugMapPath,
+        path.basename(legacyClassOnlySlugMapPath)
+      );
+    }
+
+    const isLinkSlugOwnedByStudent = (
+      linkSlug: string,
+      studentId: string,
+      fullName: string,
+      ownerMap: Record<string, string> | null
+    ): boolean => {
+      const lowerSlug = linkSlug.toLowerCase();
+      if (ownerMap !== null) {
+        return ownerMap[lowerSlug] === studentId;
+      }
+
+      const expectedBaseSlug = buildStudentWebFolderSlug(
+        fullName,
+        studentId,
+        false
+      ).toLowerCase();
+      const expectedDisambiguatedSlug = buildStudentWebFolderSlug(
+        fullName,
+        studentId,
+        true
+      ).toLowerCase();
+      const baseOwnersCount = baseSlugOwners.get(expectedBaseSlug)?.size ?? 0;
+
+      if (lowerSlug === expectedDisambiguatedSlug) {
+        return true;
+      }
+      if (lowerSlug === expectedBaseSlug && baseOwnersCount <= 1) {
+        return true;
+      }
+      return false;
+    };
+
     const syncWebLinkSessionsIfNeeded = (studentId: string) => {
       if (options.syncAllUnverifiedSessions) {
         for (const slot of [12, 13, 14] as const) {
@@ -935,6 +1245,12 @@ export class SpckWebDeployer {
       fullName: string;
       webInfo: NonNullable<ReturnType<typeof findStudentWebRootAndEntryHtml>>;
     }> = [];
+    const skippedUnchangedItems: Array<{
+      record: SpckUploadRecord;
+      fullName: string;
+      webInfo: NonNullable<ReturnType<typeof findStudentWebRootAndEntryHtml>>;
+      linkSlug: string;
+    }> = [];
 
     for (const record of targetRecords) {
       assertEmergencyNotStopped();
@@ -964,10 +1280,31 @@ export class SpckWebDeployer {
 
         if (!forceDeploy) {
           const existingLinks = parseJsonArraySafe<SpckRelatedLink>(record.relatedLinksJson);
-          const existingPagesLink = existingLinks.find((l) =>
+          const matchingTargetPagesLinks = existingLinks.filter((l) =>
             isLinkForTargetGithubPages(l.url, pagesBaseUrl, normalizedClassId)
           );
-          if (existingPagesLink?.url && record.lastWebDeployedDigest) {
+          const existingPagesLink =
+            matchingTargetPagesLinks.length === 1
+              ? matchingTargetPagesLinks[0]
+              : undefined;
+          const existingLinkSlug = existingPagesLink?.url
+            ? extractStudentSlugFromGithubPagesUrl(
+                existingPagesLink.url,
+                pagesBaseUrl,
+                normalizedClassId
+              )
+            : null;
+          if (
+            existingPagesLink?.url &&
+            existingLinkSlug &&
+            isLinkSlugOwnedByStudent(
+              existingLinkSlug,
+              record.studentId,
+              fullName,
+              preloadedLocalSlugOwners
+            ) &&
+            record.lastWebDeployedDigest
+          ) {
             const digestInfo = computeStudentFolderContentDigest(record.localFolderPath);
             if (
               digestInfo.readableDirectory &&
@@ -975,8 +1312,13 @@ export class SpckWebDeployer {
               digestInfo.digest &&
               digestInfo.digest === record.lastWebDeployedDigest
             ) {
-              syncWebLinkSessionsIfNeeded(record.studentId);
               skippedUnchangedCount++;
+              skippedUnchangedItems.push({
+                record,
+                fullName,
+                webInfo,
+                linkSlug: existingLinkSlug,
+              });
               results.push({
                 studentId: record.studentId,
                 fullName,
@@ -1004,15 +1346,42 @@ export class SpckWebDeployer {
       }
     }
 
+    let preparedRepoDir: string | null = null;
+    const reverifySkippedItemsAgainstMap = (ownerMap: Record<string, string>) => {
+      for (let i = skippedUnchangedItems.length - 1; i >= 0; i--) {
+        const skippedItem = skippedUnchangedItems[i];
+        if (
+          !isLinkSlugOwnedByStudent(
+            skippedItem.linkSlug,
+            skippedItem.record.studentId,
+            skippedItem.fullName,
+            ownerMap
+          )
+        ) {
+          skippedUnchangedItems.splice(i, 1);
+          const idx = results.findIndex(
+            (r) =>
+              r.studentId === skippedItem.record.studentId && r.skippedUnchanged === true
+          );
+          if (idx >= 0) {
+            results.splice(idx, 1);
+            skippedUnchangedCount = Math.max(0, skippedUnchangedCount - 1);
+          }
+          htmlReadyTargets.push({
+            record: skippedItem.record,
+            fullName: skippedItem.fullName,
+            webInfo: skippedItem.webInfo,
+          });
+        }
+      }
+    };
+
     if (htmlReadyTargets.length === 0) {
-      // [P3(a)] Even when all students are unchanged (fast-skip), if this class has not yet been
-      // migrated to the local slug map OR the cached clone still contains a legacy `.mindx-students.json`,
-      // sync/migrate and remove the legacy tracked file from Git so it never lingers publicly.
+      // [P3(a)] Even when all students are unchanged (fast-skip), if this repo+class has not yet been
+      // migrated to its repo-scoped local slug map OR the cached clone still contains a legacy
+      // `.mindx-students.json`, sync/validate strictly (fail-closed on corrupt or conflict) and
+      // remove the legacy tracked file from Git so it never lingers publicly.
       if (skippedUnchangedCount > 0) {
-        const slugMapDir = resolveSpckWebSlugMapDir();
-        const localSlugMapPath = assertPathAllowed(
-          assertInsideDirectory(slugMapDir, path.join(slugMapDir, `${normalizedClassId}.json`))
-        );
         const workParent = resolveWebDeployWorkParent();
         const cachedLegacyPath = path.join(
           workParent,
@@ -1021,128 +1390,122 @@ export class SpckWebDeployer {
           ".mindx-students.json"
         );
         const needsLegacyCleanupCheck =
-          !fs.existsSync(localSlugMapPath) || fs.existsSync(cachedLegacyPath);
+          !hasRepoScopedMapFile || pathExistsLexical(cachedLegacyPath);
         if (needsLegacyCleanupCheck) {
           assertEmergencyNotStopped();
-          const repoDir = ensureLocalGitRepoReady(repoUrl);
+          preparedRepoDir = ensureLocalGitRepoReady(repoUrl);
           const classWebDir = assertInsideDirectory(
-            repoDir,
-            path.join(repoDir, normalizedClassId)
+            preparedRepoDir,
+            path.join(preparedRepoDir, normalizedClassId)
           );
           const legacyCloneSlugMapRelPath = `${normalizedClassId}/.mindx-students.json`;
           const legacyCloneSlugMapPath = assertInsideDirectory(
             classWebDir,
             path.join(classWebDir, ".mindx-students.json")
           );
-          let hasLegacyCloneSlugMap = fs.existsSync(legacyCloneSlugMapPath);
+          let hasLegacyCloneSlugMap = pathExistsLexical(legacyCloneSlugMapPath);
           if (!hasLegacyCloneSlugMap) {
             try {
               const trackedLegacy = runGitCommand(
                 ["ls-files", "--", legacyCloneSlugMapRelPath],
-                repoDir
+                preparedRepoDir
               );
               if (trackedLegacy.trim().length > 0) {
                 hasLegacyCloneSlugMap = true;
               }
             } catch {}
           }
-          const legacyOwners = fs.existsSync(legacyCloneSlugMapPath)
-            ? parseSlugOwnerMapJson(legacyCloneSlugMapPath)
+          const legacyOwners = pathExistsLexical(legacyCloneSlugMapPath)
+            ? parseSlugOwnerMapJsonStrict(
+                legacyCloneSlugMapPath,
+                legacyCloneSlugMapRelPath
+              )
             : {};
-          const localOwners = fs.existsSync(localSlugMapPath)
-            ? parseSlugOwnerMapJson(localSlugMapPath)
-            : {};
-          const mergedOwners = { ...legacyOwners, ...localOwners };
-          if (Object.keys(legacyOwners).length > 0 || !fs.existsSync(localSlugMapPath)) {
-            writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, mergedOwners);
-          }
-          if (hasLegacyCloneSlugMap) {
-            runGitCommand(
-              ["rm", "-f", "--ignore-unmatch", "--", legacyCloneSlugMapRelPath],
-              repoDir
-            );
-            if (fs.existsSync(legacyCloneSlugMapPath)) {
-              fs.rmSync(legacyCloneSlugMapPath, { force: true });
-            }
-            const legacyStatusOut = runGitCommand(
-              ["status", "--porcelain", "--", legacyCloneSlugMapRelPath],
-              repoDir
-            );
-            if (legacyStatusOut.trim().length > 0) {
+          const mergedOwners = mergeSlugOwnerMapsStrict(
+            preloadedLocalSlugOwners || {},
+            legacyOwners,
+            normalizedClassId
+          );
+
+          // Re-verify skipped students strictly against the concrete merged map so unowned or
+          // foreign slugs never falsely skip even when local map was lost/missing.
+          reverifySkippedItemsAgainstMap(mergedOwners);
+
+          if (htmlReadyTargets.length === 0) {
+            if (hasLegacyCloneSlugMap) {
               runGitCommand(
-                [
-                  "-c",
-                  "user.name=MindX Automation Bot",
-                  "-c",
-                  "user.email=bot@mindx.local",
-                  "commit",
-                  "-m",
-                  `chore: remove legacy .mindx-students.json metadata for class ${normalizedClassId}`,
-                ],
-                repoDir
+                ["rm", "-f", "--ignore-unmatch", "--", legacyCloneSlugMapRelPath],
+                preparedRepoDir
               );
-              assertEmergencyNotStopped();
-              try {
-                runGitCommand(["push", "origin", "HEAD:main"], repoDir, 180_000);
-              } catch (pushErr) {
-                try {
-                  runGitCommand(["reset", "--hard", "origin/main"], repoDir, 60_000);
-                } catch {}
-                throw pushErr;
+              if (pathExistsLexical(legacyCloneSlugMapPath)) {
+                fs.rmSync(legacyCloneSlugMapPath, { force: true });
               }
+              const legacyStatusOut = runGitCommand(
+                ["status", "--porcelain", "--", legacyCloneSlugMapRelPath],
+                preparedRepoDir
+              );
+              if (legacyStatusOut.trim().length > 0) {
+                runGitCommand(
+                  [
+                    "-c",
+                    "user.name=MindX Automation Bot",
+                    "-c",
+                    "user.email=bot@mindx.local",
+                    "commit",
+                    "-m",
+                    `chore: remove legacy .mindx-students.json metadata for class ${normalizedClassId}`,
+                  ],
+                  preparedRepoDir
+                );
+                assertEmergencyNotStopped();
+                try {
+                  runGitCommand(["push", "origin", "HEAD:main"], preparedRepoDir, 180_000);
+                } catch (pushErr) {
+                  try {
+                    runGitCommand(["reset", "--hard", "origin/main"], preparedRepoDir, 60_000);
+                  } catch {}
+                  throw pushErr;
+                }
+              }
+            }
+
+            if (Object.keys(mergedOwners).length > 0) {
+              writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, mergedOwners);
             }
           }
         }
       }
 
-      return {
-        classId: normalizedClassId,
-        repoUrl,
-        pagesBaseUrl,
-        totalRequested: targetRecords.length,
-        successCount: skippedUnchangedCount,
-        deployedStudentsCount: 0,
-        skippedUnchangedCount,
-        skippedNoHtmlCount,
-        failedStudentsCount,
-        results,
-      };
-    }
-
-    // Detect duplicate base slugs across the class roster + records
-    const baseSlugOwners = new Map<string, Set<string>>();
-    const registerSlugCandidate = (stuId: string, name: string) => {
-      const slug = buildStudentWebFolderSlug(name, stuId, false).toLowerCase();
-      if (!baseSlugOwners.has(slug)) {
-        baseSlugOwners.set(slug, new Set());
+      if (htmlReadyTargets.length === 0) {
+        for (const item of skippedUnchangedItems) {
+          syncWebLinkSessionsIfNeeded(item.record.studentId);
+        }
+        return {
+          classId: normalizedClassId,
+          repoUrl,
+          pagesBaseUrl,
+          totalRequested: targetRecords.length,
+          successCount: skippedUnchangedCount,
+          deployedStudentsCount: 0,
+          skippedUnchangedCount,
+          skippedNoHtmlCount,
+          failedStudentsCount,
+          results,
+        };
       }
-      baseSlugOwners.get(slug)!.add(stuId);
-    };
-    for (const s of studentsInClass) {
-      registerSlugCandidate(s.studentId, s.fullName);
-    }
-    for (const r of allClassRecords) {
-      const s = studentMap.get(r.studentId);
-      registerSlugCandidate(r.studentId, s?.fullName || r.studentId);
     }
 
-    const repoDir = ensureLocalGitRepoReady(repoUrl);
+    const repoDir = preparedRepoDir ?? ensureLocalGitRepoReady(repoUrl);
     const classWebDir = assertInsideDirectory(repoDir, path.join(repoDir, normalizedClassId));
-    fs.mkdirSync(classWebDir, { recursive: true });
 
-    // Load persistent `slug -> studentId` collision map from local config dir (NEVER inside public GitHub repo).
-    // Backward-compatible read fallback migrates any legacy clone `.mindx-students.json` into the local map
-    // and schedules removal of the legacy tracked file from the public GitHub Pages repository.
-    const slugMapDir = resolveSpckWebSlugMapDir();
-    const localSlugMapPath = assertPathAllowed(
-      assertInsideDirectory(slugMapDir, path.join(slugMapDir, `${normalizedClassId}.json`))
-    );
+    // Strictly validate & merge repo+class local slug map with any legacy `.mindx-students.json`
+    // BEFORE modifying, migrating, deleting, or pushing anything (fail-closed on corrupt or conflict).
     const legacyCloneSlugMapRelPath = `${normalizedClassId}/.mindx-students.json`;
     const legacyCloneSlugMapPath = assertInsideDirectory(
       classWebDir,
       path.join(classWebDir, ".mindx-students.json")
     );
-    let hasLegacyCloneSlugMap = fs.existsSync(legacyCloneSlugMapPath);
+    let hasLegacyCloneSlugMap = pathExistsLexical(legacyCloneSlugMapPath);
     if (!hasLegacyCloneSlugMap) {
       try {
         const trackedLegacy = runGitCommand(
@@ -1154,20 +1517,19 @@ export class SpckWebDeployer {
         }
       } catch {}
     }
-    const legacyOwners = fs.existsSync(legacyCloneSlugMapPath)
-      ? parseSlugOwnerMapJson(legacyCloneSlugMapPath)
+    const legacyOwners = pathExistsLexical(legacyCloneSlugMapPath)
+      ? parseSlugOwnerMapJsonStrict(legacyCloneSlugMapPath, legacyCloneSlugMapRelPath)
       : {};
-    let persistedSlugOwners: Record<string, string> = {};
-    if (fs.existsSync(localSlugMapPath)) {
-      const localOwners = parseSlugOwnerMapJson(localSlugMapPath);
-      persistedSlugOwners = { ...legacyOwners, ...localOwners };
-      if (Object.keys(legacyOwners).length > 0) {
-        writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, persistedSlugOwners);
-      }
-    } else if (Object.keys(legacyOwners).length > 0) {
-      persistedSlugOwners = legacyOwners;
-      writeLocalSlugOwnerMapAtomic(slugMapDir, localSlugMapPath, persistedSlugOwners);
-    }
+    const persistedSlugOwners = mergeSlugOwnerMapsStrict(
+      preloadedLocalSlugOwners || {},
+      legacyOwners,
+      normalizedClassId
+    );
+
+    // Re-verify any tentatively skipped students against the concrete merged map even in mixed batches
+    reverifySkippedItemsAgainstMap(persistedSlugOwners);
+
+    fs.mkdirSync(classWebDir, { recursive: true });
 
     const workParent = resolveWebDeployWorkParent();
     fs.mkdirSync(workParent, { recursive: true });
@@ -1182,6 +1544,7 @@ export class SpckWebDeployer {
       fullName: string;
       studentSlug: string;
       relGitPath: string;
+      removedCaseVariantRelPath?: string;
       liveWebUrl: string;
       entryHtmlFile: string;
       copiedFilesCount: number;
@@ -1197,15 +1560,41 @@ export class SpckWebDeployer {
           const lowerBaseSlug = baseSlug.toLowerCase();
           const ownersSet = baseSlugOwners.get(lowerBaseSlug);
           const existingPersistedOwner = persistedSlugOwners[lowerBaseSlug];
+          const existingBaseEntryOnDisk = findExistingNonEmptySlugEntry(
+            classWebDir,
+            baseSlug
+          );
           const hasCollision =
             (ownersSet && ownersSet.size > 1) ||
             (Boolean(existingPersistedOwner) && existingPersistedOwner !== record.studentId);
+
+          if (!hasCollision && existingBaseEntryOnDisk && !existingPersistedOwner) {
+            throw new Error(
+              `Thư mục Web '${baseSlug}' đã tồn tại trên kho đích nhưng chưa có bản đồ chủ sở hữu cục bộ xác nhận thuộc về '${fullName}' (${record.studentId}). Đã dừng an toàn để tránh ghi đè sản phẩm hiện có.`
+            );
+          }
 
           const studentSlug = buildStudentWebFolderSlug(
             fullName,
             record.studentId,
             hasCollision
           );
+
+          // Fail-closed BEFORE staging or writing if `destStudentDir` already exists on disk (non-empty)
+          // and is NOT verified as owned by `record.studentId` in `persistedSlugOwners`.
+          const lowerStudentSlug = studentSlug.toLowerCase();
+          const existingDestEntry = findExistingNonEmptySlugEntry(
+            classWebDir,
+            studentSlug
+          );
+          const existingDestOwner = persistedSlugOwners[lowerStudentSlug];
+          if (existingDestEntry && existingDestOwner !== record.studentId) {
+            throw new Error(
+              existingDestOwner
+                ? `Thư mục Web '${studentSlug}' trên kho đích thuộc về học viên khác (${existingDestOwner}), không khớp '${fullName}' (${record.studentId}). Đã chặn ghi đè để bảo toàn sản phẩm hiện có.`
+                : `Thư mục Web '${studentSlug}' đã tồn tại trên kho đích nhưng chưa có bản đồ chủ sở hữu cục bộ xác nhận thuộc về '${fullName}' (${record.studentId}). Đã dừng an toàn để tránh ghi đè sản phẩm hiện có.`
+            );
+          }
 
           // Stage into temporary directory first so a partial failure never corrupts the live repo
           const stageStudentDir = assertInsideDirectory(
@@ -1235,18 +1624,45 @@ export class SpckWebDeployer {
             stagingBaseDir
           );
 
-          // Swap staged directory into repo destination atomically
+          // Re-verify ownership right before swapping staged directory into repo destination
           const destStudentDir = assertInsideDirectory(
             classWebDir,
             path.join(classWebDir, studentSlug)
           );
+          const preSwapExistingEntry = findExistingNonEmptySlugEntry(
+            classWebDir,
+            studentSlug
+          );
+          if (
+            preSwapExistingEntry &&
+            persistedSlugOwners[lowerStudentSlug] !== record.studentId
+          ) {
+            throw new Error(
+              `Thư mục Web '${studentSlug}' đã tồn tại trên kho đích với chủ sở hữu không khớp '${fullName}' (${record.studentId}). Đã dừng an toàn.`
+            );
+          }
+          let removedCaseVariantRelPath: string | undefined;
+          if (
+            preSwapExistingEntry &&
+            path.resolve(preSwapExistingEntry) !== path.resolve(destStudentDir)
+          ) {
+            const safeCaseVariant = assertInsideDirectory(
+              classWebDir,
+              preSwapExistingEntry
+            );
+            const variantName = path.basename(safeCaseVariant);
+            if (variantName && variantName !== studentSlug) {
+              removedCaseVariantRelPath = `${normalizedClassId}/${variantName}`;
+            }
+            fs.rmSync(safeCaseVariant, { recursive: true, force: true });
+          }
           if (fs.existsSync(destStudentDir)) {
             fs.rmSync(destStudentDir, { recursive: true, force: true });
           }
           fs.mkdirSync(destStudentDir, { recursive: true });
           copyWebDirectoryRecursive(stageStudentDir, destStudentDir, classWebDir);
 
-          persistedSlugOwners[studentSlug.toLowerCase()] = record.studentId;
+          persistedSlugOwners[lowerStudentSlug] = record.studentId;
 
           const liveWebUrl = `${pagesBaseUrl}/${encodeURIComponent(
             normalizedClassId
@@ -1257,6 +1673,7 @@ export class SpckWebDeployer {
             fullName,
             studentSlug,
             relGitPath: `${normalizedClassId}/${studentSlug}`,
+            removedCaseVariantRelPath,
             liveWebUrl,
             entryHtmlFile: webInfo.entryRelativePath,
             copiedFilesCount,
@@ -1286,7 +1703,11 @@ export class SpckWebDeployer {
       // remove it via `git rm` (which stages its deletion in the index) and ensure it is deleted on disk.
       const pathsToStage = [
         ".nojekyll",
-        ...deployedQueue.map((item) => item.relGitPath),
+        ...deployedQueue.flatMap((item) =>
+          item.removedCaseVariantRelPath
+            ? [item.relGitPath, item.removedCaseVariantRelPath]
+            : [item.relGitPath]
+        ),
       ];
       if (hasLegacyCloneSlugMap) {
         runGitCommand(
@@ -1294,7 +1715,7 @@ export class SpckWebDeployer {
           repoDir
         );
       }
-      if (fs.existsSync(legacyCloneSlugMapPath)) {
+      if (pathExistsLexical(legacyCloneSlugMapPath)) {
         fs.rmSync(legacyCloneSlugMapPath, { force: true });
       }
       runGitCommand(["add", "-A", "--", ...pathsToStage], repoDir);
@@ -1435,6 +1856,10 @@ export class SpckWebDeployer {
           copiedFilesCount: item.copiedFilesCount,
         });
       }
+    }
+
+    for (const item of skippedUnchangedItems) {
+      syncWebLinkSessionsIfNeeded(item.record.studentId);
     }
 
     const totalSuccessCount = results.filter((r) => r.status === "SUCCESS").length;

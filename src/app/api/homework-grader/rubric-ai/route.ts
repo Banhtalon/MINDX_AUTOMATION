@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
@@ -47,6 +48,32 @@ function getCheckpointDatasetDir(rubricId: string): string {
     throw new Error(`[Security Exception] Đường dẫn dataset '${rubricId}' không hợp lệ.`);
   }
   return assertPathAllowed(candidateDir);
+}
+
+function buildSiblingTempPath(dirPath: string, baseName: string): string {
+  const suffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+  return assertPathAllowed(path.join(dirPath, `.${baseName}.${suffix}.tmp`));
+}
+
+function cleanupFileQuietly(filePath: string): void {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") {
+      // Best-effort temp cleanup
+    }
+  }
+}
+
+function cleanupEmptyDirQuietly(dirPath: string): void {
+  try {
+    const remaining = fs.readdirSync(dirPath);
+    if (remaining.length === 0) {
+      fs.rmdirSync(dirPath);
+    }
+  } catch {
+    // Best-effort empty dir cleanup
+  }
 }
 
 function detectAllowedImageMime(buf: Buffer): string | null {
@@ -423,41 +450,79 @@ export async function POST(req: Request) {
       const targetDsFile = assertPathAllowed(
         path.join(pendingDatasetWrite.dsDir, pendingDatasetWrite.safeName)
       );
-      if (fs.existsSync(targetDsFile)) {
-        const st = fs.lstatSync(targetDsFile);
-        if (st.isSymbolicLink()) {
+      let targetStat: fs.Stats | null = null;
+      try {
+        targetStat = fs.lstatSync(targetDsFile);
+      } catch (statErr: any) {
+        if (statErr?.code !== "ENOENT") {
+          throw statErr;
+        }
+      }
+      if (targetStat) {
+        if (targetStat.isSymbolicLink()) {
           throw new Error(
             "[Security Exception] Không cho phép ghi đè symlink trong thư mục dataset."
           );
         }
-        if (st.isFile()) {
+        if (targetStat.isDirectory()) {
+          throw new Error(
+            `Không thể ghi tệp dữ liệu mẫu '${pendingDatasetWrite.safeName}' vì đường dẫn đích đang là thư mục.`
+          );
+        }
+        if (targetStat.isFile()) {
           prevDatasetBytes = fs.readFileSync(targetDsFile);
         }
       }
       const dirExistedBefore = fs.existsSync(pendingDatasetWrite.dsDir);
       fs.mkdirSync(pendingDatasetWrite.dsDir, { recursive: true });
       createdDatasetDir = !dirExistedBefore;
-      fs.writeFileSync(targetDsFile, pendingDatasetWrite.buf);
-      wroteDatasetPath = targetDsFile;
+
+      const tmpDsPath = buildSiblingTempPath(
+        pendingDatasetWrite.dsDir,
+        pendingDatasetWrite.safeName
+      );
+      try {
+        fs.writeFileSync(tmpDsPath, pendingDatasetWrite.buf);
+        fs.renameSync(tmpDsPath, targetDsFile);
+        wroteDatasetPath = targetDsFile;
+      } catch (writeErr) {
+        cleanupFileQuietly(tmpDsPath);
+        if (createdDatasetDir) {
+          cleanupEmptyDirQuietly(pendingDatasetWrite.dsDir);
+        }
+        throw writeErr;
+      }
     }
 
     try {
       saveGradingRubrics(allRubrics);
     } catch (saveErr) {
-      if (wroteDatasetPath) {
+      if (wroteDatasetPath && pendingDatasetWrite) {
+        let rollbackTmpPath: string | null = null;
         try {
           if (prevDatasetBytes !== null) {
-            fs.writeFileSync(wroteDatasetPath, prevDatasetBytes);
+            rollbackTmpPath = buildSiblingTempPath(
+              pendingDatasetWrite.dsDir,
+              `${pendingDatasetWrite.safeName}.rollback`
+            );
+            fs.writeFileSync(rollbackTmpPath, prevDatasetBytes);
+            fs.renameSync(rollbackTmpPath, wroteDatasetPath);
           } else {
             fs.unlinkSync(wroteDatasetPath);
-            if (createdDatasetDir && pendingDatasetWrite) {
-              const remaining = fs.readdirSync(pendingDatasetWrite.dsDir);
-              if (remaining.length === 0) {
-                fs.rmdirSync(pendingDatasetWrite.dsDir);
-              }
+            if (createdDatasetDir) {
+              cleanupEmptyDirQuietly(pendingDatasetWrite.dsDir);
             }
           }
-        } catch {}
+        } catch (rollbackErr) {
+          if (rollbackTmpPath) {
+            cleanupFileQuietly(rollbackTmpPath);
+          }
+          const saveMsg = saveErr instanceof Error ? saveErr.message : String(saveErr);
+          const rbMsg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+          throw new Error(
+            `Lưu Barem thất bại (${saveMsg}) và hoàn tác tệp dữ liệu mẫu '${pendingDatasetWrite.safeName}' cũng gặp lỗi (${rbMsg}). Vui lòng kiểm tra thủ công thư mục checkpoint-datasets.`
+          );
+        }
       }
       throw saveErr;
     }

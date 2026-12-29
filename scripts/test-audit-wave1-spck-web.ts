@@ -39,6 +39,13 @@ const bareRepoA = path.join(tempRoot, "bare-repo-a.git");
 const bareRepoB = path.join(tempRoot, "bare-repo-b-school.web.git");
 const bareRepoLegacy = path.join(tempRoot, "bare-repo-legacy.git");
 const bareRepoUnchangedLegacy = path.join(tempRoot, "bare-repo-unchanged-legacy.git");
+const bareRepoIsoB = path.join(tempRoot, "bare-repo-iso-b.git");
+const bareRepoConflict = path.join(tempRoot, "bare-repo-conflict.git");
+const bareRepoSingleLost = path.join(tempRoot, "bare-repo-single-lost.git");
+const bareRepoDefaultMig = path.join(tempRoot, "bare-repo-default-mig.git");
+const bareRepoCorruptLegacy = path.join(tempRoot, "bare-repo-corrupt-legacy.git");
+const bareRepoPartialMap = path.join(tempRoot, "bare-repo-partial-map.git");
+const bareRepoDanglingLink = path.join(tempRoot, "bare-repo-dangling-link.git");
 
 fs.mkdirSync(path.join(tempDataDir, "config"), { recursive: true });
 fs.mkdirSync(tempSpckRoot, { recursive: true });
@@ -78,6 +85,20 @@ const prevEnv: Record<string, string | undefined> = {
   GIT_CONFIG_VALUE_2: process.env.GIT_CONFIG_VALUE_2,
   GIT_CONFIG_KEY_3: process.env.GIT_CONFIG_KEY_3,
   GIT_CONFIG_VALUE_3: process.env.GIT_CONFIG_VALUE_3,
+  GIT_CONFIG_KEY_4: process.env.GIT_CONFIG_KEY_4,
+  GIT_CONFIG_VALUE_4: process.env.GIT_CONFIG_VALUE_4,
+  GIT_CONFIG_KEY_5: process.env.GIT_CONFIG_KEY_5,
+  GIT_CONFIG_VALUE_5: process.env.GIT_CONFIG_VALUE_5,
+  GIT_CONFIG_KEY_6: process.env.GIT_CONFIG_KEY_6,
+  GIT_CONFIG_VALUE_6: process.env.GIT_CONFIG_VALUE_6,
+  GIT_CONFIG_KEY_7: process.env.GIT_CONFIG_KEY_7,
+  GIT_CONFIG_VALUE_7: process.env.GIT_CONFIG_VALUE_7,
+  GIT_CONFIG_KEY_8: process.env.GIT_CONFIG_KEY_8,
+  GIT_CONFIG_VALUE_8: process.env.GIT_CONFIG_VALUE_8,
+  GIT_CONFIG_KEY_9: process.env.GIT_CONFIG_KEY_9,
+  GIT_CONFIG_VALUE_9: process.env.GIT_CONFIG_VALUE_9,
+  GIT_CONFIG_KEY_10: process.env.GIT_CONFIG_KEY_10,
+  GIT_CONFIG_VALUE_10: process.env.GIT_CONFIG_VALUE_10,
 };
 
 delete process.env.MINDX_CONFIG_DIR;
@@ -96,6 +117,13 @@ const REPO_A_URL = "https://github.com/org-alpha/web-showcase.git";
 const REPO_B_URL = "https://github.com/org-beta/school.web.git";
 const REPO_LEGACY_URL = "https://github.com/org-legacy/legacy.site.git";
 const REPO_UNCHANGED_LEGACY_URL = "https://github.com/org-unchanged/legacy.clean.git";
+const REPO_ISO_B_URL = "https://github.com/org-iso/repo.b.git";
+const REPO_CONFLICT_URL = "https://github.com/org-conflict/conflict.site.git";
+const REPO_SINGLE_LOST_URL = "https://github.com/org-single/lost.map.git";
+const REPO_DEFAULT_MIG_URL = "https://github.com/org-defmig/default.mig.git";
+const REPO_CORRUPT_LEGACY_URL = "https://github.com/org-corrupt/legacy.bad.git";
+const REPO_PARTIAL_MAP_URL = "https://github.com/org-partial/partial.map.git";
+const REPO_DANGLING_LINK_URL = "https://github.com/org-dangling/dangling.link.git";
 
 function toGitLocalUrl(dirPath: string): string {
   return dirPath.replace(/\\/g, "/");
@@ -142,9 +170,30 @@ async function run() {
   execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoUnchangedLegacy], {
     stdio: "ignore",
   });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoIsoB], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoConflict], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoSingleLost], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoDefaultMig], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoCorruptLegacy], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoPartialMap], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", bareRepoDanglingLink], {
+    stdio: "ignore",
+  });
 
   // Redirect Git HTTPS URLs to local bare repos transparently (ZERO network calls!)
-  process.env.GIT_CONFIG_COUNT = "4";
+  process.env.GIT_CONFIG_COUNT = "11";
   process.env.GIT_CONFIG_KEY_0 = `url.${toGitLocalUrl(bareRepoA)}.insteadOf`;
   process.env.GIT_CONFIG_VALUE_0 = REPO_A_URL;
   process.env.GIT_CONFIG_KEY_1 = `url.${toGitLocalUrl(bareRepoB)}.insteadOf`;
@@ -153,6 +202,20 @@ async function run() {
   process.env.GIT_CONFIG_VALUE_2 = REPO_LEGACY_URL;
   process.env.GIT_CONFIG_KEY_3 = `url.${toGitLocalUrl(bareRepoUnchangedLegacy)}.insteadOf`;
   process.env.GIT_CONFIG_VALUE_3 = REPO_UNCHANGED_LEGACY_URL;
+  process.env.GIT_CONFIG_KEY_4 = `url.${toGitLocalUrl(bareRepoIsoB)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_4 = REPO_ISO_B_URL;
+  process.env.GIT_CONFIG_KEY_5 = `url.${toGitLocalUrl(bareRepoConflict)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_5 = REPO_CONFLICT_URL;
+  process.env.GIT_CONFIG_KEY_6 = `url.${toGitLocalUrl(bareRepoSingleLost)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_6 = REPO_SINGLE_LOST_URL;
+  process.env.GIT_CONFIG_KEY_7 = `url.${toGitLocalUrl(bareRepoDefaultMig)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_7 = REPO_DEFAULT_MIG_URL;
+  process.env.GIT_CONFIG_KEY_8 = `url.${toGitLocalUrl(bareRepoCorruptLegacy)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_8 = REPO_CORRUPT_LEGACY_URL;
+  process.env.GIT_CONFIG_KEY_9 = `url.${toGitLocalUrl(bareRepoPartialMap)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_9 = REPO_PARTIAL_MAP_URL;
+  process.env.GIT_CONFIG_KEY_10 = `url.${toGitLocalUrl(bareRepoDanglingLink)}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_10 = REPO_DANGLING_LINK_URL;
 
   const {
     closeDb,
@@ -510,18 +573,35 @@ async function run() {
       `[W1-03A] Repo B git tree must contain deployed student HTML files! Tree:\n${treeB}`
     );
 
-    // [W1-03A] Verify local collision map persisted at `<MINDX_DATA_DIR>/config/spck-web-slug-maps/<classId>.json`
-    const expectedSlugMapPath = path.join(
-      tempDataDir,
-      "config",
-      "spck-web-slug-maps",
-      `${classId}.json`
+    // [W1-03A / V73-N1] Verify local collision map persisted per repo+class (`<repoKey>__<classId>.json`)
+    assert.equal(
+      typeof (deployerMod as any).resolveSpckWebSlugMapPath,
+      "function",
+      "[V73-N1] resolveSpckWebSlugMapPath must be exported"
+    );
+    assert.equal(
+      typeof (deployerMod as any).buildSpckWebRepoKey,
+      "function",
+      "[V73-N1] buildSpckWebRepoKey must be exported"
+    );
+    const resolveMapPath: (repoUrl: string, cls: string) => string = (deployerMod as any)
+      .resolveSpckWebSlugMapPath;
+    const expectedSlugMapPathA = resolveMapPath(REPO_A_URL, classId);
+    const expectedSlugMapPathB = resolveMapPath(REPO_B_URL, classId);
+    assert.notEqual(
+      expectedSlugMapPathA,
+      expectedSlugMapPathB,
+      "[V73-N1] Repo A and Repo B MUST have distinct local slug map files"
     );
     assert.ok(
-      fs.existsSync(expectedSlugMapPath),
-      `[W1-03A] Local slug map must exist at ${expectedSlugMapPath}`
+      fs.existsSync(expectedSlugMapPathA),
+      `[W1-03A / V73-N1] Repo A local slug map must exist at ${expectedSlugMapPathA}`
     );
-    const localSlugMap = JSON.parse(fs.readFileSync(expectedSlugMapPath, "utf8")) as Record<
+    assert.ok(
+      fs.existsSync(expectedSlugMapPathB),
+      `[W1-03A / V73-N1] Repo B local slug map must exist at ${expectedSlugMapPathB}`
+    );
+    const localSlugMap = JSON.parse(fs.readFileSync(expectedSlugMapPathA, "utf8")) as Record<
       string,
       string
     >;
@@ -604,13 +684,11 @@ async function run() {
       depLegacy.results[0]?.liveWebUrl?.includes("STU_NEW_02"),
       `[W1-03A] Legacy .mindx-students.json collision must disambiguate new student, got: ${depLegacy.results[0]?.liveWebUrl}`
     );
-    const migratedMapPath = path.join(
-      tempDataDir,
-      "config",
-      "spck-web-slug-maps",
-      `${legacyClassId}.json`
+    const migratedMapPath = resolveMapPath(REPO_LEGACY_URL, legacyClassId);
+    assert.ok(
+      fs.existsSync(migratedMapPath),
+      "[W1-03A / V73-N1] Legacy map must migrate into repo+class local config file"
     );
-    assert.ok(fs.existsSync(migratedMapPath), "[W1-03A] Legacy map must migrate into local config dir");
     const migratedMap = JSON.parse(fs.readFileSync(migratedMapPath, "utf8")) as Record<
       string,
       string
@@ -741,15 +819,13 @@ async function run() {
       unchangedTreeAfter.includes(`${unchangedLegacyClassId}/Le-Minh-Khang/index.html`),
       `[P3(a)] Existing showcase HTML must remain intact! Tree:\n${unchangedTreeAfter}`
     );
-    const unchangedMigratedMapPath = path.join(
-      tempDataDir,
-      "config",
-      "spck-web-slug-maps",
-      `${unchangedLegacyClassId}.json`
+    const unchangedMigratedMapPath = resolveMapPath(
+      REPO_UNCHANGED_LEGACY_URL,
+      unchangedLegacyClassId
     );
     assert.ok(
       fs.existsSync(unchangedMigratedMapPath),
-      "[P3(a)] Local migrated slug map must exist after unchanged-run cleanup"
+      "[P3(a) / V73-N1] Repo+class local migrated slug map must exist after unchanged-run cleanup"
     );
     const unchangedMigratedMap = JSON.parse(
       fs.readFileSync(unchangedMigratedMapPath, "utf8")
@@ -770,6 +846,864 @@ async function run() {
       `[P3(a)] Subsequent unchanged run after cleanup must fast-skip in <1000ms (got ${elapsedFastMs}ms)`
     );
     console.log("  [PASS] W1-04B & W1-03A (incl. P2-1 legacy removal, P2-2 .gitignore & P3(a) unchanged-run cleanup).");
+
+    // =========================================================================
+    // [V73-N1] Repo+Class Slug Map Isolation, Fail-Closed Corrupt/Conflict/Unknown Owner,
+    //          Default-Only Legacy Migration & #4 Skip-Unchanged Owner Verification
+    // =========================================================================
+    console.log("2b. [V73-N1] Kiểm tra khóa bản đồ theo repo+class, fail-closed map hỏng/xung đột/thư mục lạ & #4 chủ sở hữu link...");
+    {
+      const buildRepoKey: (u: string) => string = (deployerMod as any).buildSpckWebRepoKey;
+      assert.equal(
+        buildRepoKey("https://github.com/Org/School.Web.git"),
+        buildRepoKey("https://github.com/org/school.web/"),
+        "[V73-N1] Repo key must normalize case, trailing .git, and trailing slash identically"
+      );
+      assert.notEqual(
+        buildRepoKey("https://github.com/org/school.web.git"),
+        buildRepoKey("https://github.com/org/school_web.git"),
+        "[V73-N1] Dotted repo and underscored repo MUST NEVER collide in repo key"
+      );
+
+      // [V73-N1A] Repo B has `Demo-Name/index.html` owned by ID_01, while Repo A local map
+      // (AND legacy class-only <CLASS>.json!) maps `demo-name` -> ID_02.
+      // Force deploying ID_02 to Repo B MUST NOT overwrite ID_01's HTML (0 push, HTML bytes intact)!
+      const isoClassId = "VT-C4K-ISO01";
+      const id01Html = "<!doctype html><html><body><h1>OWNER ID_01 ORIGINAL</h1></body></html>";
+      const id02Html = "<!doctype html><html><body><h1>INTRUDER ID_02 OVERWRITE</h1></body></html>";
+      const seedIsoB = path.join(tempRoot, "seed-iso-b");
+      execFileSync("git", ["clone", bareRepoIsoB, seedIsoB], { stdio: "ignore" });
+      fs.mkdirSync(path.join(seedIsoB, isoClassId, "Demo-Name"), { recursive: true });
+      fs.writeFileSync(path.join(seedIsoB, isoClassId, "Demo-Name", "index.html"), id01Html, "utf8");
+      execFileSync("git", ["add", "-A"], { cwd: seedIsoB, stdio: "ignore" });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Owner",
+          "-c",
+          "user.email=owner@test.local",
+          "commit",
+          "-m",
+          "Seed ID_01 Demo-Name on Repo B",
+        ],
+        { cwd: seedIsoB, stdio: "ignore" }
+      );
+      execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: seedIsoB, stdio: "ignore" });
+      const isoBHeadBefore = execFileSync("git", ["rev-parse", "main"], {
+        cwd: bareRepoIsoB,
+        encoding: "utf8",
+      }).trim();
+
+      // Seed Repo A map AND legacy class-only map both claiming `demo-name -> ID_02`
+      const slugMapDir = (deployerMod as any).resolveSpckWebSlugMapDir();
+      fs.mkdirSync(slugMapDir, { recursive: true });
+      fs.writeFileSync(
+        resolveMapPath(REPO_A_URL, isoClassId),
+        JSON.stringify({ "demo-name": "ID_02" }, null, 2),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(slugMapDir, `${isoClassId}.json`),
+        JSON.stringify({ "demo-name": "ID_02" }, null, 2),
+        "utf8"
+      );
+
+      classSessionRepo.upsert({
+        classId: isoClassId,
+        className: isoClassId,
+        sessionId: `${isoClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: isoClassId,
+        studentId: "ID_02",
+        fullName: "Demo Name",
+        isActive: 1,
+      });
+      const isoId02Dir = path.join(tempSpckRoot, isoClassId, "Demo_Name_ID02");
+      fs.mkdirSync(isoId02Dir, { recursive: true });
+      fs.writeFileSync(path.join(isoId02Dir, "index.html"), id02Html, "utf8");
+      spckUploadRepo.upsert({
+        classId: isoClassId,
+        studentId: "ID_02",
+        localFolderPath: isoId02Dir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Demo ID_02",
+        thumbnailPath: thumbPath,
+        status: "DRAFT",
+      });
+
+      const depIsoFail = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+        classId: isoClassId,
+        repoUrl: REPO_ISO_B_URL,
+        forceRedeploy: true,
+        sessionNumber: 12,
+      });
+      assert.equal(
+        depIsoFail.deployedStudentsCount,
+        0,
+        `[V73-N1A] Force deploy ID_02 to Repo B MUST NOT overwrite pre-existing unowned Demo-Name: ${JSON.stringify(depIsoFail)}`
+      );
+      assert.equal(depIsoFail.failedStudentsCount, 1);
+      assert.equal(depIsoFail.results[0]?.status, "FAILED");
+      assert.equal(
+        execFileSync("git", ["rev-parse", "main"], { cwd: bareRepoIsoB, encoding: "utf8" }).trim(),
+        isoBHeadBefore,
+        "[V73-N1A] Bare Repo B HEAD must be 100% unchanged (0 push on conflict)"
+      );
+      assert.equal(
+        execFileSync("git", ["show", `main:${isoClassId}/Demo-Name/index.html`], {
+          cwd: bareRepoIsoB,
+          encoding: "utf8",
+        }),
+        id01Html,
+        "[V73-N1A] ID_01's HTML bytes on Repo B must remain 100% intact"
+      );
+
+      // Subcase: Repo B DOES have its own local map `{"demo-name": "ID_01"}` while Repo A map has `{"demo-name": "ID_02"}`
+      // -> ID_02 disambiguates to `Demo-Name-ID_02`, leaving `Demo-Name/index.html` 100% intact!
+      fs.writeFileSync(
+        resolveMapPath(REPO_ISO_B_URL, isoClassId),
+        JSON.stringify({ "demo-name": "ID_01" }, null, 2),
+        "utf8"
+      );
+      const depIsoDisambig = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+        classId: isoClassId,
+        repoUrl: REPO_ISO_B_URL,
+        forceRedeploy: true,
+        sessionNumber: 12,
+      });
+      assert.equal(depIsoDisambig.deployedStudentsCount, 1);
+      assert.ok(
+        depIsoDisambig.results[0]?.liveWebUrl?.toLowerCase().includes("/demo-name-id_02/"),
+        `[V73-N1A] ID_02 must be disambiguated when Repo B map owns demo-name -> ID_01, got: ${depIsoDisambig.results[0]?.liveWebUrl}`
+      );
+      assert.equal(
+        execFileSync("git", ["show", `main:${isoClassId}/Demo-Name/index.html`], {
+          cwd: bareRepoIsoB,
+          encoding: "utf8",
+        }),
+        id01Html,
+        "[V73-N1A] ID_01's Demo-Name/index.html MUST remain 100% intact after disambiguated ID_02 deploy"
+      );
+
+      // [V73-N1B] Legacy class-only `<CLASS>.json` fallback migration ONLY for default repo
+      const defMigClassId = "VT-C4K-DEFMIG";
+      const seedDefMig = path.join(tempRoot, "seed-def-mig");
+      execFileSync("git", ["clone", bareRepoDefaultMig, seedDefMig], { stdio: "ignore" });
+      fs.mkdirSync(path.join(seedDefMig, defMigClassId, "demo-name"), { recursive: true });
+      fs.writeFileSync(
+        path.join(seedDefMig, defMigClassId, "demo-name", "index.html"),
+        "<!doctype html><html><body><h1>V1 Default</h1></body></html>",
+        "utf8"
+      );
+      execFileSync("git", ["add", "-A"], { cwd: seedDefMig, stdio: "ignore" });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Owner",
+          "-c",
+          "user.email=owner@test.local",
+          "commit",
+          "-m",
+          "Seed default repo folder",
+        ],
+        { cwd: seedDefMig, stdio: "ignore" }
+      );
+      execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: seedDefMig, stdio: "ignore" });
+      fs.writeFileSync(
+        path.join(slugMapDir, `${defMigClassId}.json`),
+        JSON.stringify({ "demo-name": "ID_DEF_01" }, null, 2),
+        "utf8"
+      );
+      classSessionRepo.upsert({
+        classId: defMigClassId,
+        className: defMigClassId,
+        sessionId: `${defMigClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: defMigClassId,
+        studentId: "ID_DEF_01",
+        fullName: "Demo Name",
+        isActive: 1,
+      });
+      const defMigDir = path.join(tempSpckRoot, defMigClassId, "Demo_Name_Def");
+      fs.mkdirSync(defMigDir, { recursive: true });
+      const defMigV2Html = "<!doctype html><html><body><h1>V2 Default Updated</h1></body></html>";
+      fs.writeFileSync(path.join(defMigDir, "index.html"), defMigV2Html, "utf8");
+      spckUploadRepo.upsert({
+        classId: defMigClassId,
+        studentId: "ID_DEF_01",
+        localFolderPath: defMigDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Default Mig",
+        thumbnailPath: thumbPath,
+        status: "DRAFT",
+      });
+      process.env.SPCK_WEB_REPO_URL = REPO_DEFAULT_MIG_URL;
+      try {
+        const depDefMig = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+          classId: defMigClassId,
+          repoUrl: REPO_DEFAULT_MIG_URL,
+          forceRedeploy: true,
+          sessionNumber: 12,
+        });
+        assert.equal(
+          depDefMig.deployedStudentsCount,
+          1,
+          "[V73-N1B] Default repo MUST accept legacy class-only map migration when zero conflicts"
+        );
+        const migratedDefPath = resolveMapPath(REPO_DEFAULT_MIG_URL, defMigClassId);
+        assert.ok(fs.existsSync(migratedDefPath), "[V73-N1B] Repo-scoped map must be created after default repo migration");
+        assert.equal(
+          execFileSync("git", ["show", `main:${defMigClassId}/demo-name/index.html`], {
+            cwd: bareRepoDefaultMig,
+            encoding: "utf8",
+          }),
+          defMigV2Html
+        );
+      } finally {
+        delete process.env.SPCK_WEB_REPO_URL;
+      }
+
+      // [V73-N1C] Fail-closed on corrupt local slug map AND owner conflict with `.mindx-students.json`
+      const conflictClassId = "VT-C4K-CONF01";
+      const conflictHtmlOriginal = "<!doctype html><html><body><h1>CONFLICT ORIG</h1></body></html>";
+      const seedConflict = path.join(tempRoot, "seed-conflict");
+      execFileSync("git", ["clone", bareRepoConflict, seedConflict], { stdio: "ignore" });
+      fs.mkdirSync(path.join(seedConflict, conflictClassId, "Demo-Name"), { recursive: true });
+      fs.writeFileSync(
+        path.join(seedConflict, conflictClassId, "Demo-Name", "index.html"),
+        conflictHtmlOriginal,
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(seedConflict, conflictClassId, ".mindx-students.json"),
+        JSON.stringify({ "demo-name": "ID_01" }, null, 2),
+        "utf8"
+      );
+      execFileSync("git", ["add", "-A"], { cwd: seedConflict, stdio: "ignore" });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Owner",
+          "-c",
+          "user.email=owner@test.local",
+          "commit",
+          "-m",
+          "Seed conflict repo with .mindx-students.json",
+        ],
+        { cwd: seedConflict, stdio: "ignore" }
+      );
+      execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: seedConflict, stdio: "ignore" });
+      const conflictHeadBefore = execFileSync("git", ["rev-parse", "main"], {
+        cwd: bareRepoConflict,
+        encoding: "utf8",
+      }).trim();
+
+      classSessionRepo.upsert({
+        classId: conflictClassId,
+        className: conflictClassId,
+        sessionId: `${conflictClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: conflictClassId,
+        studentId: "ID_02",
+        fullName: "Demo Name",
+        isActive: 1,
+      });
+      const conflictDir = path.join(tempSpckRoot, conflictClassId, "Demo_Name_Conf");
+      fs.mkdirSync(conflictDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(conflictDir, "index.html"),
+        "<!doctype html><html><body><h1>SHOULD NEVER PUSH</h1></body></html>",
+        "utf8"
+      );
+      spckUploadRepo.upsert({
+        classId: conflictClassId,
+        studentId: "ID_02",
+        localFolderPath: conflictDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Conflict Test",
+        thumbnailPath: thumbPath,
+        status: "DRAFT",
+      });
+
+      // (1) Corrupt JSON local map -> fail-closed (0 writes, 0 push)
+      const conflictLocalMapPath = resolveMapPath(REPO_CONFLICT_URL, conflictClassId);
+      const corruptRaw = "{not-valid-json";
+      fs.writeFileSync(conflictLocalMapPath, corruptRaw, "utf8");
+      await assert.rejects(
+        () =>
+          SpckWebDeployer.deployClassWebSpckToGithubPages({
+            classId: conflictClassId,
+            repoUrl: REPO_CONFLICT_URL,
+            forceRedeploy: true,
+            sessionNumber: 12,
+          }),
+        /bản đồ|hỏng|không hợp lệ|JSON/i,
+        "[V73-N1C] Corrupt local slug map MUST throw explicit Vietnamese fail-closed error"
+      );
+      assert.equal(
+        fs.readFileSync(conflictLocalMapPath, "utf8"),
+        corruptRaw,
+        "[V73-N1C] Corrupt local map bytes must be preserved untouched"
+      );
+      assert.equal(
+        execFileSync("git", ["rev-parse", "main"], { cwd: bareRepoConflict, encoding: "utf8" }).trim(),
+        conflictHeadBefore,
+        "[V73-N1C] Corrupt map must produce 0 git push"
+      );
+
+      // (2) Non-plain-object local map (JSON array) -> fail-closed
+      fs.writeFileSync(conflictLocalMapPath, '["invalid"]', "utf8");
+      await assert.rejects(
+        () =>
+          SpckWebDeployer.deployClassWebSpckToGithubPages({
+            classId: conflictClassId,
+            repoUrl: REPO_CONFLICT_URL,
+            forceRedeploy: true,
+            sessionNumber: 12,
+          }),
+        /bản đồ|hỏng|không hợp lệ/i,
+        "[V73-N1C] Non-plain-object local slug map MUST throw fail-closed error"
+      );
+
+      // (2b) Prototype-pollution key in local map -> fail-closed
+      fs.writeFileSync(conflictLocalMapPath, '{"__proto__": "ID_02"}', "utf8");
+      await assert.rejects(
+        () =>
+          SpckWebDeployer.deployClassWebSpckToGithubPages({
+            classId: conflictClassId,
+            repoUrl: REPO_CONFLICT_URL,
+            forceRedeploy: true,
+            sessionNumber: 12,
+          }),
+        /bản đồ|không hợp lệ/i,
+        "[V73-N1C] Prototype-pollution key in local slug map MUST throw fail-closed error"
+      );
+
+      // (3) Owner conflict between local repo+class map (demo-name -> ID_02) and legacy .mindx-students.json (demo-name -> ID_01)
+      const conflictingLocalRaw = JSON.stringify({ "demo-name": "ID_02" }, null, 2);
+      fs.writeFileSync(conflictLocalMapPath, conflictingLocalRaw, "utf8");
+      await assert.rejects(
+        () =>
+          SpckWebDeployer.deployClassWebSpckToGithubPages({
+            classId: conflictClassId,
+            repoUrl: REPO_CONFLICT_URL,
+            forceRedeploy: true,
+            sessionNumber: 12,
+          }),
+        /xung đột|chủ sở hữu/i,
+        "[V73-N1C] Owner conflict between local map and .mindx-students.json MUST throw fail-closed"
+      );
+      assert.equal(
+        fs.readFileSync(conflictLocalMapPath, "utf8"),
+        conflictingLocalRaw,
+        "[V73-N1C] Local map bytes must stay untouched on owner conflict"
+      );
+      assert.equal(
+        execFileSync("git", ["rev-parse", "main"], { cwd: bareRepoConflict, encoding: "utf8" }).trim(),
+        conflictHeadBefore,
+        "[V73-N1C] Owner conflict must produce 0 git push"
+      );
+      assert.ok(
+        execFileSync("git", ["ls-tree", "-r", "--name-only", "main"], {
+          cwd: bareRepoConflict,
+          encoding: "utf8",
+        }).includes(`${conflictClassId}/.mindx-students.json`),
+        "[V73-N1C] .mindx-students.json must NOT be deleted on owner conflict"
+      );
+      assert.equal(
+        execFileSync("git", ["show", `main:${conflictClassId}/Demo-Name/index.html`], {
+          cwd: bareRepoConflict,
+          encoding: "utf8",
+        }),
+        conflictHtmlOriginal,
+        "[V73-N1C] Existing HTML must remain 100% untouched on owner conflict"
+      );
+
+      // (4) Corrupt legacy `.mindx-students.json` inside the repo clone -> fail-closed (0 writes, 0 delete, 0 push)
+      const corruptLegClassId = "VT-C4K-BADLEG";
+      const seedBadLeg = path.join(tempRoot, "seed-corrupt-legacy");
+      execFileSync("git", ["clone", bareRepoCorruptLegacy, seedBadLeg], { stdio: "ignore" });
+      fs.mkdirSync(path.join(seedBadLeg, corruptLegClassId, "demo-name"), { recursive: true });
+      const badLegOrigHtml = "<!doctype html><html><body><h1>BAD LEGACY ORIG</h1></body></html>";
+      fs.writeFileSync(
+        path.join(seedBadLeg, corruptLegClassId, "demo-name", "index.html"),
+        badLegOrigHtml,
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(seedBadLeg, corruptLegClassId, ".mindx-students.json"),
+        "{corrupt-legacy-json",
+        "utf8"
+      );
+      execFileSync("git", ["add", "-A"], { cwd: seedBadLeg, stdio: "ignore" });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Owner",
+          "-c",
+          "user.email=owner@test.local",
+          "commit",
+          "-m",
+          "Seed corrupt .mindx-students.json",
+        ],
+        { cwd: seedBadLeg, stdio: "ignore" }
+      );
+      execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: seedBadLeg, stdio: "ignore" });
+      const badLegHeadBefore = execFileSync("git", ["rev-parse", "main"], {
+        cwd: bareRepoCorruptLegacy,
+        encoding: "utf8",
+      }).trim();
+      classSessionRepo.upsert({
+        classId: corruptLegClassId,
+        className: corruptLegClassId,
+        sessionId: `${corruptLegClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: corruptLegClassId,
+        studentId: "ID_BADLEG_01",
+        fullName: "Demo Name",
+        isActive: 1,
+      });
+      const badLegDir = path.join(tempSpckRoot, corruptLegClassId, "Demo_Name_BadLeg");
+      fs.mkdirSync(badLegDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(badLegDir, "index.html"),
+        "<!doctype html><html><body><h1>NEW</h1></body></html>",
+        "utf8"
+      );
+      spckUploadRepo.upsert({
+        classId: corruptLegClassId,
+        studentId: "ID_BADLEG_01",
+        localFolderPath: badLegDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Bad Legacy Test",
+        thumbnailPath: thumbPath,
+        status: "DRAFT",
+      });
+      await assert.rejects(
+        () =>
+          SpckWebDeployer.deployClassWebSpckToGithubPages({
+            classId: corruptLegClassId,
+            repoUrl: REPO_CORRUPT_LEGACY_URL,
+            forceRedeploy: true,
+            sessionNumber: 12,
+          }),
+        /bản đồ|hỏng|không hợp lệ|JSON/i,
+        "[V73-N1C] Corrupt legacy .mindx-students.json on repo MUST fail-closed"
+      );
+      assert.equal(
+        fs.existsSync(resolveMapPath(REPO_CORRUPT_LEGACY_URL, corruptLegClassId)),
+        false,
+        "[V73-N1C] Must NOT write local map when legacy .mindx-students.json is corrupt"
+      );
+      assert.equal(
+        execFileSync("git", ["rev-parse", "main"], {
+          cwd: bareRepoCorruptLegacy,
+          encoding: "utf8",
+        }).trim(),
+        badLegHeadBefore,
+        "[V73-N1C] Corrupt legacy .mindx-students.json must produce 0 git push"
+      );
+      assert.equal(
+        execFileSync("git", ["show", `main:${corruptLegClassId}/demo-name/index.html`], {
+          cwd: bareRepoCorruptLegacy,
+          encoding: "utf8",
+        }),
+        badLegOrigHtml
+      );
+
+      // [V73-N1D] 1-repo machine with missing local map + pre-existing folder `Demo-Name` -> fail-closed!
+      const lostClassId = "VT-C4K-LOST01";
+      const lostOrigHtml = "<!doctype html><html><body><h1>EXISTING 1-REPO HTML</h1></body></html>";
+      const seedLost = path.join(tempRoot, "seed-single-lost");
+      execFileSync("git", ["clone", bareRepoSingleLost, seedLost], { stdio: "ignore" });
+      fs.mkdirSync(path.join(seedLost, lostClassId, "Demo-Name"), { recursive: true });
+      fs.writeFileSync(
+        path.join(seedLost, lostClassId, "Demo-Name", "index.html"),
+        lostOrigHtml,
+        "utf8"
+      );
+      execFileSync("git", ["add", "-A"], { cwd: seedLost, stdio: "ignore" });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Owner",
+          "-c",
+          "user.email=owner@test.local",
+          "commit",
+          "-m",
+          "Seed pre-existing Demo-Name folder without map",
+        ],
+        { cwd: seedLost, stdio: "ignore" }
+      );
+      execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: seedLost, stdio: "ignore" });
+      const lostHeadBefore = execFileSync("git", ["rev-parse", "main"], {
+        cwd: bareRepoSingleLost,
+        encoding: "utf8",
+      }).trim();
+
+      classSessionRepo.upsert({
+        classId: lostClassId,
+        className: lostClassId,
+        sessionId: `${lostClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: lostClassId,
+        studentId: "ID_LOST_01",
+        fullName: "Demo Name",
+        isActive: 1,
+      });
+      const lostStuDir = path.join(tempSpckRoot, lostClassId, "Demo_Name_Lost");
+      fs.mkdirSync(lostStuDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(lostStuDir, "index.html"),
+        "<!doctype html><html><body><h1>NEW OVERWRITE ATTEMPT</h1></body></html>",
+        "utf8"
+      );
+      spckUploadRepo.upsert({
+        classId: lostClassId,
+        studentId: "ID_LOST_01",
+        localFolderPath: lostStuDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Lost Map Test",
+        thumbnailPath: thumbPath,
+        status: "DRAFT",
+      });
+
+      const depLost = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+        classId: lostClassId,
+        repoUrl: REPO_SINGLE_LOST_URL,
+        forceRedeploy: true,
+        sessionNumber: 12,
+      });
+      assert.equal(depLost.deployedStudentsCount, 0);
+      assert.equal(depLost.failedStudentsCount, 1);
+      assert.equal(depLost.results[0]?.status, "FAILED");
+      assert.equal(
+        execFileSync("git", ["rev-parse", "main"], { cwd: bareRepoSingleLost, encoding: "utf8" }).trim(),
+        lostHeadBefore,
+        "[V73-N1D] Missing local map with pre-existing folder must fail-closed with 0 push"
+      );
+      assert.equal(
+        execFileSync("git", ["show", `main:${lostClassId}/Demo-Name/index.html`], {
+          cwd: bareRepoSingleLost,
+          encoding: "utf8",
+        }),
+        lostOrigHtml,
+        "[V73-N1D] Pre-existing HTML bytes must remain 100% intact when local map is lost"
+      );
+
+      // [V73-N1E] #4 Skip-unchanged owner check: link pointing to ANOTHER student's slug in same repo+class
+      // MUST NOT falsely skip even when lastWebDeployedDigest matches!
+      const stu2Digest = computeStudentFolderContentDigest(dir2).digest;
+      spckUploadRepo.updateSharedResources(
+        classId,
+        stu2Id,
+        {
+          relatedLinksJson: JSON.stringify([
+            {
+              name: "Link Web Chạy Thử (Nhầm sang STU_1)",
+              url: resA1Stu1.liveWebUrl!, // points to STU_JSA88_A1's slug in SAME Repo A + classId!
+            },
+          ]),
+          lastWebDeployedDigest: stu2Digest,
+        },
+        dir2
+      );
+      const depOwnerMismatch = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+        classId,
+        repoUrl: REPO_A_URL,
+        studentIds: [stu2Id],
+        sessionNumber: 12,
+      });
+      assert.equal(
+        depOwnerMismatch.skippedUnchangedCount,
+        0,
+        `[V73-N1E] Link pointing to another student's slug MUST NOT falsely skip! Got: ${JSON.stringify(depOwnerMismatch)}`
+      );
+      assert.equal(depOwnerMismatch.deployedStudentsCount, 1);
+      assert.ok(
+        depOwnerMismatch.results[0]?.liveWebUrl?.includes(stu2Id),
+        `[V73-N1E] Re-deployed link must point to STU_2's own slug, got: ${depOwnerMismatch.results[0]?.liveWebUrl}`
+      );
+
+      // Client-side helper alignment: foreign student's slug returns false, own slug returns true
+      assert.equal(
+        (workflowMod as any).hasRelatedLinkForTargetGithubPages(
+          `Link Web | ${resA1Stu1.liveWebUrl}`,
+          REPO_A_URL,
+          classId,
+          { fullName: "Nguyễn Minh Anh", studentId: stu2Id }
+        ),
+        false,
+        "[V73-N1E] Client helper must return false when link slug belongs to another studentId"
+      );
+      assert.equal(
+        (workflowMod as any).hasRelatedLinkForTargetGithubPages(
+          `Link Web | ${resA1Stu2.liveWebUrl}`,
+          REPO_A_URL,
+          classId,
+          { fullName: "Nguyễn Minh Anh", studentId: stu2Id }
+        ),
+        true,
+        "[V73-N1E] Client helper must return true when link slug belongs to this student"
+      );
+
+      // Corrupt repo+class map during unchanged run (!forceDeploy) MUST fail-closed (never skip!)
+      const mapABackup = fs.readFileSync(expectedSlugMapPathA, "utf8");
+      try {
+        fs.writeFileSync(expectedSlugMapPathA, "{broken-map", "utf8");
+        await assert.rejects(
+          () =>
+            SpckWebDeployer.deployClassWebSpckToGithubPages({
+              classId,
+              repoUrl: REPO_A_URL,
+              studentIds: [stu1Id],
+              sessionNumber: 12,
+            }),
+          /bản đồ|hỏng|không hợp lệ|JSON/i,
+          "[V73-N1E] Corrupt repo+class map during unchanged fast-skip MUST fail-closed"
+        );
+      } finally {
+        fs.writeFileSync(expectedSlugMapPathA, mapABackup, "utf8");
+      }
+
+      // [V73-R2 / P1-1(a)] Normal !forceDeploy with 1-repo lost local map + pre-existing unowned
+      // `Demo-Name/index.html` MUST NOT falsely skip AND MUST NOT write an empty `{}` map file!
+      const lostDigest = computeStudentFolderContentDigest(lostStuDir).digest;
+      const lostPagesUrl = `${deriveGithubPagesBaseUrl(REPO_SINGLE_LOST_URL)}/${lostClassId}/Demo-Name/`;
+      spckUploadRepo.updateSharedResources(
+        lostClassId,
+        "ID_LOST_01",
+        {
+          relatedLinksJson: JSON.stringify([{ name: "Link Web Cũ", url: lostPagesUrl }]),
+          lastWebDeployedDigest: lostDigest,
+        },
+        lostStuDir
+      );
+      const depLostNormal = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+        classId: lostClassId,
+        repoUrl: REPO_SINGLE_LOST_URL,
+        forceRedeploy: false,
+        sessionNumber: 12,
+      });
+      assert.equal(
+        depLostNormal.skippedUnchangedCount,
+        0,
+        `[P1-1(a)] Normal !forceDeploy with lost local map + unowned pre-existing folder MUST NOT skip! Got: ${JSON.stringify(depLostNormal)}`
+      );
+      assert.equal(depLostNormal.deployedStudentsCount, 0);
+      assert.equal(depLostNormal.failedStudentsCount, 1);
+      assert.equal(depLostNormal.results[0]?.status, "FAILED");
+      assert.equal(
+        fs.existsSync(resolveMapPath(REPO_SINGLE_LOST_URL, lostClassId)),
+        false,
+        "[P1-1(a)] Must NOT persist an empty `{}` local map when no owner was verified"
+      );
+      assert.equal(
+        execFileSync("git", ["rev-parse", "main"], { cwd: bareRepoSingleLost, encoding: "utf8" }).trim(),
+        lostHeadBefore,
+        "[P1-1(a)] Bare repo HEAD must remain unchanged"
+      );
+
+      // [V73-R2 / P1-1(b)] Partial repo+class local map (`{"alice": "STU_ALICE"}`) without `"demo-name"`
+      // MUST NOT falsely skip `ID_PARTIAL_02` on normal `!forceDeploy` (deploys instead of skipping a 404/unowned slug)!
+      const partialClassId = "VT-C4K-PART01";
+      classSessionRepo.upsert({
+        classId: partialClassId,
+        className: partialClassId,
+        sessionId: `${partialClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: partialClassId,
+        studentId: "ID_PARTIAL_02",
+        fullName: "Demo Name",
+        isActive: 1,
+      });
+      const partialStuDir = path.join(tempSpckRoot, partialClassId, "Demo_Name_Partial");
+      fs.mkdirSync(partialStuDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(partialStuDir, "index.html"),
+        "<!doctype html><html><body><h1>PARTIAL MAP DEPLOY</h1></body></html>",
+        "utf8"
+      );
+      const partialDigest = computeStudentFolderContentDigest(partialStuDir).digest;
+      const partialTargetUrl = `${deriveGithubPagesBaseUrl(REPO_PARTIAL_MAP_URL)}/${partialClassId}/demo-name/`;
+      spckUploadRepo.upsert({
+        classId: partialClassId,
+        studentId: "ID_PARTIAL_02",
+        localFolderPath: partialStuDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Partial Map Test",
+        thumbnailPath: thumbPath,
+        relatedLinksJson: JSON.stringify([{ name: "Stale Link", url: partialTargetUrl }]),
+        lastWebDeployedDigest: partialDigest,
+        status: "DRAFT",
+      });
+      const partialMapPath = resolveMapPath(REPO_PARTIAL_MAP_URL, partialClassId);
+      fs.writeFileSync(partialMapPath, JSON.stringify({ alice: "STU_ALICE" }, null, 2), "utf8");
+      const depPartial = await SpckWebDeployer.deployClassWebSpckToGithubPages({
+        classId: partialClassId,
+        repoUrl: REPO_PARTIAL_MAP_URL,
+        forceRedeploy: false,
+        sessionNumber: 12,
+      });
+      assert.equal(
+        depPartial.skippedUnchangedCount,
+        0,
+        `[P1-1(b)] Partial local map lacking student's slug MUST NOT falsely fast-skip! Got: ${JSON.stringify(depPartial)}`
+      );
+      assert.equal(depPartial.deployedStudentsCount, 1);
+
+      // [V73-R2 / P2-1] Premature `syncWebLinkSessionsIfNeeded` MUST NOT mutate `spck_session_submissions`
+      // BEFORE `needsLegacyCleanupCheck` detects owner conflict between legacy `<CLASS>.json` and `.mindx-students.json`!
+      const p21Digest = computeStudentFolderContentDigest(conflictDir).digest;
+      const p21ForeignUrl = `${deriveGithubPagesBaseUrl(REPO_CONFLICT_URL)}/${conflictClassId}/Demo-Name/`;
+      spckSessionRepo.getOrInitSessionDraft(conflictClassId, "ID_02", 12);
+      assert.equal(
+        spckSessionRepo.findOne(conflictClassId, "ID_02", 12)?.relatedLinksJson,
+        "[]",
+        "[P2-1] Precondition: Session 12 draft starts with empty relatedLinksJson"
+      );
+      spckUploadRepo.updateSharedResources(
+        conflictClassId,
+        "ID_02",
+        {
+          relatedLinksJson: JSON.stringify([{ name: "Foreign Link", url: p21ForeignUrl }]),
+          lastWebDeployedDigest: p21Digest,
+        },
+        conflictDir
+      );
+      // Remove repo-scoped map and seed legacy class-only `<CLASS>.json` claiming `demo-name -> ID_02`
+      // while bareRepoConflict `.mindx-students.json` claims `demo-name -> ID_01`
+      const prevConfMap = fs.readFileSync(conflictLocalMapPath, "utf8");
+      const legacyP21Path = path.join(slugMapDir, `${conflictClassId}.json`);
+      fs.rmSync(conflictLocalMapPath, { force: true });
+      fs.writeFileSync(legacyP21Path, JSON.stringify({ "demo-name": "ID_02" }, null, 2), "utf8");
+      process.env.SPCK_WEB_REPO_URL = REPO_CONFLICT_URL;
+      try {
+        await assert.rejects(
+          () =>
+            SpckWebDeployer.deployClassWebSpckToGithubPages({
+              classId: conflictClassId,
+              repoUrl: REPO_CONFLICT_URL,
+              forceRedeploy: false,
+              sessionNumber: 12,
+            }),
+          /xung đột|chủ sở hữu/i,
+          "[P2-1] Conflict between legacy class-only map and .mindx-students.json must throw fail-closed"
+        );
+        const sess12AfterConflict = spckSessionRepo.findOne(conflictClassId, "ID_02", 12);
+        assert.equal(
+          sess12AfterConflict?.relatedLinksJson,
+          "[]",
+          `[P2-1] Session 12 draft in SQLite MUST NOT be mutated before owner conflict check! Got: ${sess12AfterConflict?.relatedLinksJson}`
+        );
+      } finally {
+        delete process.env.SPCK_WEB_REPO_URL;
+        fs.rmSync(legacyP21Path, { force: true });
+        fs.writeFileSync(conflictLocalMapPath, prevConfMap, "utf8");
+      }
+
+      // [V73-R2 / P2-2] Broken/dangling symlink or junction at `localSlugMapPath` MUST fail closed
+      // BEFORE any Git commit or push (`0` push to bare repo)!
+      const dangClassId = "VT-C4K-DANG01";
+      classSessionRepo.upsert({
+        classId: dangClassId,
+        className: dangClassId,
+        sessionId: `${dangClassId}_12`,
+        sessionNumber: 12,
+        date: "2026-12-29",
+      });
+      studentRepo.upsert({
+        classId: dangClassId,
+        studentId: "ID_DANG_01",
+        fullName: "Dangling Student",
+        isActive: 1,
+      });
+      const dangStuDir = path.join(tempSpckRoot, dangClassId, "Dangling_Student");
+      fs.mkdirSync(dangStuDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dangStuDir, "index.html"),
+        "<!doctype html><html><body><h1>MUST NOT PUSH</h1></body></html>",
+        "utf8"
+      );
+      spckUploadRepo.upsert({
+        classId: dangClassId,
+        studentId: "ID_DANG_01",
+        localFolderPath: dangStuDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Dangling Link Test",
+        thumbnailPath: thumbPath,
+        status: "DRAFT",
+      });
+      const dangMapPath = resolveMapPath(REPO_DANGLING_LINK_URL, dangClassId);
+      const nonexistentTarget = path.join(tempRoot, "missing-symlink-target-dir");
+      fs.symlinkSync(
+        nonexistentTarget,
+        dangMapPath,
+        process.platform === "win32" ? "junction" : "file"
+      );
+      try {
+        await assert.rejects(
+          () =>
+            SpckWebDeployer.deployClassWebSpckToGithubPages({
+              classId: dangClassId,
+              repoUrl: REPO_DANGLING_LINK_URL,
+              forceRedeploy: true,
+              sessionNumber: 12,
+            }),
+          /symlink|junction|Security Exception|bản đồ/i,
+          "[P2-2] Broken symlink/junction at localSlugMapPath MUST fail closed upfront"
+        );
+        const dangBranches = execFileSync("git", ["branch", "--list"], {
+          cwd: bareRepoDanglingLink,
+          encoding: "utf8",
+        }).trim();
+        assert.equal(
+          dangBranches,
+          "",
+          `[P2-2] Broken junction MUST fail BEFORE pushing to Git (expected 0 branches, got: ${dangBranches})`
+        );
+      } finally {
+        try {
+          if (process.platform === "win32") fs.rmdirSync(dangMapPath);
+          else fs.unlinkSync(dangMapPath);
+        } catch {}
+      }
+
+      // [V73-R2 / P2-3] Zero inline `.normalize("NFD")` in `src/components/final-project/useSpckWorkflow.ts`
+      const workflowSrc = fs.readFileSync(
+        path.resolve(process.cwd(), "src/components/final-project/useSpckWorkflow.ts"),
+        "utf8"
+      );
+      assert.equal(
+        workflowSrc.includes('.normalize("NFD")') || workflowSrc.includes(".normalize('NFD')"),
+        false,
+        "[P2-3] useSpckWorkflow.ts MUST reuse stripVietnameseDiacritics instead of inline .normalize('NFD')"
+      );
+    }
+    console.log("  [PASS] V73-N1 (Repo+Class isolation, fail-closed corrupt/conflict/unknown owner, #4 link owner check).");
 
     // =========================================================================
     // [W1-03B] Student Portal decoupling: autoUploadDrive vs autoDeployWeb + custom webRepoUrl
@@ -915,6 +1849,12 @@ async function run() {
         false,
         "[W1-03B] autoDeployWeb must default to false even when autoUploadDrive is true"
       );
+      assert.ok(
+        typeof startJson1.portalStatus.portalSessionId === "string" &&
+          startJson1.portalStatus.portalSessionId.length >= 16,
+        `[V73-N2] startPortal must return non-empty portalSessionId UUID, got: ${startJson1.portalStatus.portalSessionId}`
+      );
+      const portalSession1 = startJson1.portalStatus.portalSessionId as string;
       assert.equal(
         startJson1.portalStatus.webRepoUrl,
         "https://github.com/Banhtalon/WEB_PRODUCT_SHOW.git",
@@ -948,19 +1888,102 @@ async function run() {
         `[W1-03B] autoUploadDrive=true + autoDeployWeb=false MUST trigger 0 GitHub Pages deploys! Got: ${JSON.stringify(webDeployCalls)}`
       );
 
-      // Case 2: Invalid webRepoUrl on toggle_auto_web -> 400 when enabling, 200 when disabling!
+      // Case 2: Invalid webRepoUrl, non-boolean autoDeployWeb, empty webRepoUrl on enable,
+      //         wrong classId (409), wrong portalSessionId (409), and clean disable with invalid URL (200)!
+      const stateVersionBeforeRejects = studentPortalManager.getStatus().stateVersion;
+
+      // Non-boolean autoDeployWeb -> 400 (0 state change)
+      for (const badBool of ["false", 1, null, undefined]) {
+        const nonBoolRes = await portalPOST(
+          makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+            action: "toggle_auto_web",
+            classId: portalClassId,
+            portalSessionId: portalSession1,
+            autoDeployWeb: badBool,
+            webRepoUrl: "https://github.com/my-center/school.web.git",
+          })
+        );
+        assert.equal(
+          nonBoolRes.status,
+          400,
+          `[V73-N2] Non-boolean autoDeployWeb (${JSON.stringify(badBool)}) MUST return 400`
+        );
+      }
+
+      // Wrong classId (portal open for portalClassId, request sent for OTHER_CLASS) -> 409 (0 change!)
+      const wrongClassRes = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          classId: "VT-C4K-OTHER99",
+          portalSessionId: portalSession1,
+          autoDeployWeb: true,
+          webRepoUrl: "https://github.com/my-center/school.web.git",
+        })
+      );
+      assert.equal(wrongClassRes.status, 409, "[V73-N2] Mismatched classId MUST return 409");
+      const wrongClassJson = (await wrongClassRes.json()) as any;
+      assert.equal(
+        wrongClassJson.portalStatus?.portalSessionId || "",
+        "",
+        "[V73-N2] Mismatched classId 409 MUST NOT expose active class portalSessionId"
+      );
+
+      // Missing classId -> 409 (0 change and no portalSessionId leak!)
+      const missingClassRes = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          portalSessionId: portalSession1,
+          autoDeployWeb: true,
+          webRepoUrl: "https://github.com/my-center/school.web.git",
+        })
+      );
+      assert.equal(missingClassRes.status, 409, "[V73-N2] Missing classId MUST return 409");
+      const missingClassJson = (await missingClassRes.json()) as any;
+      assert.equal(
+        missingClassJson.portalStatus,
+        undefined,
+        "[V73-N2] Missing classId 409 MUST NOT return unscoped active portalStatus"
+      );
+
+      // Empty webRepoUrl when enabling -> 400 (NEVER silently fall back to old/default repo!)
+      const emptyUrlEnableRes = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession1,
+          autoDeployWeb: true,
+          webRepoUrl: "",
+        })
+      );
+      assert.equal(
+        emptyUrlEnableRes.status,
+        400,
+        "[V73-N2] autoDeployWeb=true with empty webRepoUrl MUST return 400"
+      );
+
       const badToggleRes = await portalPOST(
         makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
           action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession1,
           autoDeployWeb: true,
           webRepoUrl: "https://not-github.example.com/a/b",
         })
       );
-      assert.equal(badToggleRes.status, 400, "[W1-03B] Invalid webRepoUrl must return 400 when enabling");
+      assert.equal(badToggleRes.status, 400, "[W1-03B / V73-N2] Invalid webRepoUrl must return 400 when enabling");
+
+      assert.equal(
+        studentPortalManager.getStatus().stateVersion,
+        stateVersionBeforeRejects,
+        "[V73-N2] Rejected toggle_auto_web requests MUST cause 0 state change"
+      );
+      assert.equal(studentPortalManager.getStatus().autoDeployWeb, false);
 
       const disableWithBadUrlRes = await portalPOST(
         makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
           action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession1,
           autoDeployWeb: false,
           webRepoUrl: "https://not-github.example.com/a/b",
         })
@@ -968,7 +1991,7 @@ async function run() {
       assert.equal(
         disableWithBadUrlRes.status,
         200,
-        "[P3-1] Disabling autoDeployWeb must NOT fail 400 due to an unrelated invalid webRepoUrl"
+        "[P3-1 / V73-N2] Disabling autoDeployWeb with matching class & portalSessionId must return 200 even with invalid webRepoUrl"
       );
 
       // Case 3: Toggle autoUploadDrive=false, autoDeployWeb=true with custom dotted webRepoUrl!
@@ -984,6 +2007,8 @@ async function run() {
       const toggleWebOn = await portalPOST(
         makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
           action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession1,
           autoDeployWeb: true,
           webRepoUrl: customWebRepo,
         })
@@ -1079,6 +2104,91 @@ async function run() {
         .getStatus(portalClassId)
         .submissions.find((s) => s.studentId === "STU_PORTAL_01");
       assert.equal(subAfterConfirm?.driveStatus, "UPLOADED");
+
+      // [V73-N2] Case 5: Stop portal -> portalSessionId clears to "" & toggle_auto_web returns 409;
+      //          reopen SAME class -> fresh portalSessionId != portalSession1 -> stale tab with old
+      //          portalSession1 gets 409 with 0 state change!
+      await studentPortalManager.stopPortal();
+      assert.equal(
+        studentPortalManager.getStatus().portalSessionId,
+        "",
+        "[V73-N2] stopPortal must clear portalSessionId to empty string"
+      );
+      const stoppedToggleRes = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession1,
+          autoDeployWeb: true,
+          webRepoUrl: customWebRepo,
+        })
+      );
+      assert.equal(stoppedToggleRes.status, 409, "[V73-N2] toggle_auto_web when portal stopped MUST return 409");
+
+      const reopenRes = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "start",
+          classId: portalClassId,
+          folderPath: portalRootDir,
+          autoUploadDrive: false,
+          autoDeployWeb: false,
+          sessionNumber: 12,
+        })
+      );
+      assert.equal(reopenRes.status, 200);
+      const reopenJson = (await reopenRes.json()) as any;
+      const portalSession2 = reopenJson.portalStatus.portalSessionId as string;
+      assert.ok(
+        portalSession2 && portalSession2 !== portalSession1,
+        `[V73-N2] Reopened portal MUST generate a new portalSessionId (${portalSession1} vs ${portalSession2})`
+      );
+      const stateVerBeforeStale = studentPortalManager.getStatus().stateVersion;
+      const staleSessionRes = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession1,
+          autoDeployWeb: true,
+          webRepoUrl: customWebRepo,
+        })
+      );
+      assert.equal(
+        staleSessionRes.status,
+        409,
+        "[V73-N2] Stale tab sending old portalSessionId after close & reopen MUST return 409"
+      );
+      assert.equal(
+        studentPortalManager.getStatus().stateVersion,
+        stateVerBeforeStale,
+        "[V73-N2] Stale portalSessionId rejection MUST cause 0 state change"
+      );
+      assert.equal(studentPortalManager.getStatus().autoDeployWeb, false);
+
+      // Fresh portalSession2 succeeds!
+      const freshSessionOn = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession2,
+          autoDeployWeb: true,
+          webRepoUrl: customWebRepo,
+        })
+      );
+      assert.equal(freshSessionOn.status, 200);
+      assert.equal(studentPortalManager.getStatus().autoDeployWeb, true);
+
+      // Turning OFF with empty webRepoUrl + matching class & fresh portalSession2 -> 200!
+      const freshSessionOffEmpty = await portalPOST(
+        makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/student-portal", {
+          action: "toggle_auto_web",
+          classId: portalClassId,
+          portalSessionId: portalSession2,
+          autoDeployWeb: false,
+          webRepoUrl: "",
+        })
+      );
+      assert.equal(freshSessionOffEmpty.status, 200);
+      assert.equal(studentPortalManager.getStatus().autoDeployWeb, false);
     } finally {
       (SpckWebDeployer as any).deployClassWebSpckToGithubPages = origDeployWeb;
       (SpckDriveUploader as any).uploadClassSpckToGoogleDrive = origUploadDrive;

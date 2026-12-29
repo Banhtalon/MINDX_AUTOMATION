@@ -111,6 +111,7 @@ async function main() {
   );
   const rubricAiRoute = await import("@/app/api/homework-grader/rubric-ai/route");
   const configRoute = await import("@/app/api/config/route");
+  const sessionCommentsListRoute = await import("@/app/api/session-comments/list/route");
 
   // Ensure GEMINI_API_KEY stays unset even if dotenv ran during module import
   delete process.env.GEMINI_API_KEY;
@@ -1220,6 +1221,475 @@ async function main() {
       );
 
       console.log("  -> PASS [W1-11].");
+    }
+
+    // =========================================================================
+    // [W1-N3] Unused zalo_templates.json / grading_rubrics.json corruption
+    //         must NOT crash /session-comments/list or /syllabus-config
+    // =========================================================================
+    console.log("\n[W1-N3] Kiểm thử cô lập lỗi tệp JSON không dùng (zalo_templates / grading_rubrics)...");
+    {
+      const zaloFilePath = path.join(tmpConfigDir, "zalo_templates.json");
+      const rubricsFilePath = path.join(tmpConfigDir, "grading_rubrics.json");
+      const coursesPath = path.join(tmpConfigDir, "courses_syllabus.json");
+      const quickTagsPath = path.join(tmpConfigDir, "quick_tags.json");
+
+      const validCoursesRaw = JSON.stringify([], null, 2);
+      const validQuickTagsRaw = JSON.stringify([], null, 2);
+      const validRubricsRaw = fs.readFileSync(rubricsFilePath, "utf8");
+      fs.writeFileSync(coursesPath, validCoursesRaw, "utf8");
+      fs.writeFileSync(quickTagsPath, validQuickTagsRaw, "utf8");
+
+      // Corrupt zalo_templates.json with truncated JSON "["
+      const corruptZaloRaw = "[";
+      fs.writeFileSync(zaloFilePath, corruptZaloRaw, "utf8");
+      const corruptZaloBuf = fs.readFileSync(zaloFilePath);
+
+      // 1) GET /api/session-comments/list MUST return 200 and preserve corrupt zalo_templates.json byte-for-byte
+      const scListRes = await sessionCommentsListRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/session-comments/list")
+      );
+      assert.equal(
+        scListRes.status,
+        200,
+        "GET /api/session-comments/list MUST return 200 even when zalo_templates.json is corrupt"
+      );
+      const scListJson = await scListRes.json();
+      assert.equal(scListJson.success, true);
+      assert.deepEqual(
+        scListJson.data.zaloTemplates,
+        [],
+        "GET /api/session-comments/list must keep backward-compatible empty zaloTemplates array"
+      );
+      assert.deepEqual(
+        fs.readFileSync(zaloFilePath),
+        corruptZaloBuf,
+        "Corrupt zalo_templates.json MUST stay byte-for-byte untouched after /api/session-comments/list"
+      );
+
+      // 2) GET /api/config?sections=courses,quickTags MUST return 200 with only requested sections
+      const scopedCfgRes = await configRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/config?sections=courses,quickTags")
+      );
+      assert.equal(
+        scopedCfgRes.status,
+        200,
+        "GET /api/config?sections=courses,quickTags MUST return 200 when zalo_templates.json is corrupt"
+      );
+      const scopedCfgJson = await scopedCfgRes.json();
+      assert.equal(scopedCfgJson.success, true);
+      assert.ok(Array.isArray(scopedCfgJson.courses));
+      assert.ok(Array.isArray(scopedCfgJson.quickTags));
+      assert.equal(Object.prototype.hasOwnProperty.call(scopedCfgJson, "rubrics"), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(scopedCfgJson, "zaloTemplates"), false);
+      assert.equal(typeof scopedCfgJson.revisions?.courses, "string");
+      assert.equal(typeof scopedCfgJson.revisions?.quickTags, "string");
+      assert.equal(Object.prototype.hasOwnProperty.call(scopedCfgJson.revisions, "rubrics"), false);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(scopedCfgJson.revisions, "zaloTemplates"),
+        false
+      );
+      assert.equal(typeof scopedCfgJson.updatedAtBySection?.courses, "string");
+      assert.equal(typeof scopedCfgJson.updatedAtBySection?.quickTags, "string");
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(scopedCfgJson.updatedAtBySection, "rubrics"),
+        false
+      );
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(scopedCfgJson.updatedAtBySection, "zaloTemplates"),
+        false
+      );
+      assert.deepEqual(
+        fs.readFileSync(zaloFilePath),
+        corruptZaloBuf,
+        "Corrupt zalo_templates.json MUST stay byte-for-byte untouched after scoped GET /api/config"
+      );
+
+      // 3) Full GET /api/config (omitting ?sections) MUST still return 500 CONFIG_FILE_CORRUPT naming zalo_templates.json
+      const fullCfgCorruptZaloRes = await configRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/config")
+      );
+      assert.equal(fullCfgCorruptZaloRes.status, 500);
+      const fullCfgCorruptZaloJson = await fullCfgCorruptZaloRes.json();
+      assert.equal(fullCfgCorruptZaloJson.code, "CONFIG_FILE_CORRUPT");
+      assert.equal(fullCfgCorruptZaloJson.fileName, "zalo_templates.json");
+      assert.deepEqual(fs.readFileSync(zaloFilePath), corruptZaloBuf);
+
+      // 4) Unknown or empty ?sections tokens MUST be rejected with HTTP 400
+      for (const badQuery of [
+        "sections=unknown",
+        "sections=courses,unknown",
+        "sections=",
+        "sections=courses,",
+        "sections=COURSES",
+      ]) {
+        const badSecRes = await configRoute.GET(
+          makeLocalGet(`http://127.0.0.1:3000/api/config?${badQuery}`)
+        );
+        assert.equal(
+          badSecRes.status,
+          400,
+          `GET /api/config?${badQuery} MUST be rejected with HTTP 400`
+        );
+      }
+
+      // 5) Corrupt grading_rubrics.json as well -> GET /api/config?sections=courses,quickTags STILL returns 200
+      const corruptRubricsBuf = Buffer.from("{bad_rubrics", "utf8");
+      fs.writeFileSync(rubricsFilePath, corruptRubricsBuf);
+      const scopedWithCorruptRubricsRes = await configRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/config?sections=courses,quickTags")
+      );
+      assert.equal(
+        scopedWithCorruptRubricsRes.status,
+        200,
+        "GET /api/config?sections=courses,quickTags MUST return 200 even when both zalo_templates.json & grading_rubrics.json are corrupt"
+      );
+      assert.deepEqual(fs.readFileSync(rubricsFilePath), corruptRubricsBuf);
+      assert.deepEqual(fs.readFileSync(zaloFilePath), corruptZaloBuf);
+
+      const scopedRubricsErrRes = await configRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/config?sections=rubrics")
+      );
+      assert.equal(scopedRubricsErrRes.status, 500);
+      const scopedRubricsErrJson = await scopedRubricsErrRes.json();
+      assert.equal(scopedRubricsErrJson.code, "CONFIG_FILE_CORRUPT");
+      assert.equal(scopedRubricsErrJson.fileName, "grading_rubrics.json");
+
+      // 6) Corrupt courses_syllabus.json or quick_tags.json -> ?sections=courses,quickTags MUST return 500 naming the exact corrupt file
+      const corruptCoursesBuf = Buffer.from("{bad_courses", "utf8");
+      fs.writeFileSync(coursesPath, corruptCoursesBuf);
+      const corruptCoursesRes = await configRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/config?sections=courses,quickTags")
+      );
+      assert.equal(corruptCoursesRes.status, 500);
+      const corruptCoursesJson = await corruptCoursesRes.json();
+      assert.equal(corruptCoursesJson.code, "CONFIG_FILE_CORRUPT");
+      assert.equal(corruptCoursesJson.fileName, "courses_syllabus.json");
+      assert.deepEqual(fs.readFileSync(coursesPath), corruptCoursesBuf);
+
+      fs.writeFileSync(coursesPath, validCoursesRaw, "utf8");
+      const corruptQuickTagsBuf = Buffer.from("[bad_tags", "utf8");
+      fs.writeFileSync(quickTagsPath, corruptQuickTagsBuf);
+      const corruptQuickTagsRes = await configRoute.GET(
+        makeLocalGet("http://127.0.0.1:3000/api/config?sections=courses,quickTags")
+      );
+      assert.equal(corruptQuickTagsRes.status, 500);
+      const corruptQuickTagsJson = await corruptQuickTagsRes.json();
+      assert.equal(corruptQuickTagsJson.code, "CONFIG_FILE_CORRUPT");
+      assert.equal(corruptQuickTagsJson.fileName, "quick_tags.json");
+      assert.deepEqual(fs.readFileSync(quickTagsPath), corruptQuickTagsBuf);
+
+      // 7) Verify /syllabus-config fetches scoped /api/config?sections=courses,quickTags
+      const syllabusPageSrc = fs.readFileSync(
+        path.join(repoRoot, "src", "app", "syllabus-config", "page.tsx"),
+        "utf8"
+      );
+      assert.equal(
+        syllabusPageSrc.includes('fetch("/api/config?sections=courses,quickTags")'),
+        true,
+        "src/app/syllabus-config/page.tsx MUST request /api/config?sections=courses,quickTags"
+      );
+
+      // Restore valid JSON files
+      fs.writeFileSync(quickTagsPath, validQuickTagsRaw, "utf8");
+      fs.writeFileSync(zaloFilePath, "[]", "utf8");
+      fs.writeFileSync(rubricsFilePath, validRubricsRaw, "utf8");
+
+      console.log("  -> PASS [W1-N3].");
+    }
+
+    // =========================================================================
+    // [W1-02-ATOMIC-CSV] Atomic temp-file write + rename & atomic rollback for CSV dataset
+    // =========================================================================
+    console.log("\n[W1-02-ATOMIC-CSV] Kiểm thử ghi nguyên tử temp-file + rename & rollback CSV dataset...");
+    {
+      const rubricsFilePath = path.join(tmpConfigDir, "grading_rubrics.json");
+      const dsRubricId = "PTI_HW_05";
+      const dsDir = path.join(tmpConfigDir, "checkpoint-datasets", dsRubricId);
+      const targetCsvFile = path.join(dsDir, "atomic_dataset.csv");
+      const oldCsvBuf = Buffer.from("colA,colB\n1,ORIGINAL_SAFE_CSV\n", "utf8");
+      const newCsvBuf = Buffer.from("colA,colB\n2,UPDATED_NEW_CSV\n", "utf8");
+
+      fs.mkdirSync(dsDir, { recursive: true });
+      fs.writeFileSync(targetCsvFile, oldCsvBuf);
+      const rubricsBeforeBuf = fs.readFileSync(rubricsFilePath);
+
+      const origWriteFileSync = fs.writeFileSync;
+
+      // 2F: Mid-write failure (ENOSPC after partial bytes) on sibling .tmp file
+      let sawTempWrite = false;
+      let sawDirectCsvWrite = false;
+      try {
+        (fs as any).writeFileSync = function patchedWriteFileSync(
+          filePath: any,
+          data: any,
+          options?: any
+        ) {
+          const p = typeof filePath === "string" ? path.resolve(filePath) : "";
+          const normP = process.platform === "win32" ? p.toLowerCase() : p;
+          const normTarget =
+            process.platform === "win32"
+              ? path.resolve(targetCsvFile).toLowerCase()
+              : path.resolve(targetCsvFile);
+          const normDsDir =
+            process.platform === "win32"
+              ? path.resolve(dsDir).toLowerCase()
+              : path.resolve(dsDir);
+
+          if (normP === normTarget) {
+            sawDirectCsvWrite = true;
+          }
+          if (normP.startsWith(normDsDir + path.sep) && normP.endsWith(".tmp")) {
+            sawTempWrite = true;
+            // Simulate partial bytes written to .tmp before disk-full error
+            origWriteFileSync.call(fs, filePath, Buffer.from("colA,PARTIAL_CORRUPT"), options);
+            const err: any = new Error("ENOSPC: no space left on device (simulated mid-write)");
+            err.code = "ENOSPC";
+            throw err;
+          }
+          return origWriteFileSync.call(fs, filePath, data, options);
+        };
+
+        const midWriteFailRes = await rubricAiRoute.POST(
+          makeLocalPost("http://127.0.0.1:3000/api/homework-grader/rubric-ai", {
+            mode: "save",
+            classCode: "VT-C4K-PTI12",
+            sessionNumber: 5,
+            lessonKind: "HOMEWORK",
+            rubricId: dsRubricId,
+            assignmentTitle: "Should Fail Mid-Write Without Corrupting CSV",
+            assignmentPrompt: "Atomic CSV mid-write test",
+            criteria: sampleCriteria100,
+            datasetFile: {
+              fileName: "atomic_dataset.csv",
+              base64Data: newCsvBuf.toString("base64"),
+            },
+          })
+        );
+        assert.equal(
+          midWriteFailRes.status,
+          500,
+          "Mid-write ENOSPC on sibling .tmp dataset file MUST return HTTP 500"
+        );
+      } finally {
+        (fs as any).writeFileSync = origWriteFileSync;
+      }
+
+      assert.equal(
+        sawTempWrite,
+        true,
+        "Dataset write MUST write to a sibling .tmp file before renaming"
+      );
+      assert.equal(
+        sawDirectCsvWrite,
+        false,
+        "Dataset write MUST NOT write directly to target CSV file"
+      );
+      assert.deepEqual(
+        fs.readFileSync(targetCsvFile),
+        oldCsvBuf,
+        "Pre-existing CSV bytes MUST remain 100% byte-for-byte intact after mid-write failure"
+      );
+      assert.deepEqual(
+        fs.readFileSync(rubricsFilePath),
+        rubricsBeforeBuf,
+        "grading_rubrics.json MUST remain 100% byte-for-byte intact after mid-write failure"
+      );
+      assert.deepEqual(
+        fs.readdirSync(dsDir).filter((name) => name.endsWith(".tmp")),
+        [],
+        "Zero leftover .tmp files may remain in dataset dir after mid-write failure"
+      );
+
+      // 2G: Mid-write failure for a brand-new dataset dir cleans up both .tmp and empty new dir
+      const newAtomicRubricId = "PTI_HW_ATOMIC_NEW_07";
+      const newAtomicDsDir = path.join(tmpConfigDir, "checkpoint-datasets", newAtomicRubricId);
+      if (fs.existsSync(newAtomicDsDir)) {
+        fs.rmSync(newAtomicDsDir, { recursive: true, force: true });
+      }
+      try {
+        (fs as any).writeFileSync = function patchedNewDirWrite(
+          filePath: any,
+          data: any,
+          options?: any
+        ) {
+          const p = typeof filePath === "string" ? path.resolve(filePath) : "";
+          const normP = process.platform === "win32" ? p.toLowerCase() : p;
+          const normNewDir =
+            process.platform === "win32"
+              ? path.resolve(newAtomicDsDir).toLowerCase()
+              : path.resolve(newAtomicDsDir);
+          if (normP.startsWith(normNewDir + path.sep) && normP.endsWith(".tmp")) {
+            origWriteFileSync.call(fs, filePath, Buffer.from("PARTIAL"), options);
+            throw Object.assign(new Error("ENOSPC: simulated new-dir mid-write"), { code: "ENOSPC" });
+          }
+          return origWriteFileSync.call(fs, filePath, data, options);
+        };
+        const newDirFailRes = await rubricAiRoute.POST(
+          makeLocalPost("http://127.0.0.1:3000/api/homework-grader/rubric-ai", {
+            mode: "save",
+            classCode: "VT-C4K-PTI12",
+            sessionNumber: 7,
+            lessonKind: "HOMEWORK",
+            rubricId: newAtomicRubricId,
+            assignmentTitle: "New Dir Atomic Fail",
+            assignmentPrompt: "Cleanup empty dir",
+            criteria: sampleCriteria100,
+            datasetFile: {
+              fileName: "fresh.csv",
+              base64Data: newCsvBuf.toString("base64"),
+            },
+          })
+        );
+        assert.equal(newDirFailRes.status, 500);
+      } finally {
+        (fs as any).writeFileSync = origWriteFileSync;
+      }
+      assert.equal(
+        fs.existsSync(newAtomicDsDir),
+        false,
+        "Newly created empty dataset dir MUST be cleaned up when temp write fails"
+      );
+      assert.deepEqual(fs.readFileSync(rubricsFilePath), rubricsBeforeBuf);
+
+      // 2H: saveGradingRubrics() fails AFTER CSV swap -> atomic sibling .tmp + rename rollback restores old CSV
+      let sawRollbackTempWrite = false;
+      let sawDirectCsvRollbackWrite = false;
+      try {
+        (fs as any).writeFileSync = function patchedRubricsSaveFail(
+          filePath: any,
+          data: any,
+          options?: any
+        ) {
+          const p = typeof filePath === "string" ? path.resolve(filePath) : "";
+          const normP = process.platform === "win32" ? p.toLowerCase() : p;
+          const normTarget =
+            process.platform === "win32"
+              ? path.resolve(targetCsvFile).toLowerCase()
+              : path.resolve(targetCsvFile);
+          const normDsDir =
+            process.platform === "win32"
+              ? path.resolve(dsDir).toLowerCase()
+              : path.resolve(dsDir);
+          const baseName = path.basename(p).toLowerCase();
+
+          if (baseName.startsWith("grading_rubrics.json.") && baseName.endsWith(".tmp")) {
+            throw Object.assign(new Error("ENOSPC: simulated grading_rubrics save failure"), {
+              code: "ENOSPC",
+            });
+          }
+          if (normP === normTarget) {
+            sawDirectCsvRollbackWrite = true;
+          }
+          if (
+            normP.startsWith(normDsDir + path.sep) &&
+            baseName.includes("rollback") &&
+            baseName.endsWith(".tmp")
+          ) {
+            sawRollbackTempWrite = true;
+          }
+          return origWriteFileSync.call(fs, filePath, data, options);
+        };
+
+        const rbRes = await rubricAiRoute.POST(
+          makeLocalPost("http://127.0.0.1:3000/api/homework-grader/rubric-ai", {
+            mode: "save",
+            classCode: "VT-C4K-PTI12",
+            sessionNumber: 5,
+            lessonKind: "HOMEWORK",
+            rubricId: dsRubricId,
+            assignmentTitle: "Should Rollback CSV When Rubrics Save Throws",
+            assignmentPrompt: "Atomic rollback test",
+            criteria: sampleCriteria100,
+            datasetFile: {
+              fileName: "atomic_dataset.csv",
+              base64Data: newCsvBuf.toString("base64"),
+            },
+          })
+        );
+        assert.equal(rbRes.status, 500);
+      } finally {
+        (fs as any).writeFileSync = origWriteFileSync;
+      }
+
+      assert.equal(
+        sawRollbackTempWrite,
+        true,
+        "Rollback of pre-existing CSV MUST write via atomic sibling .tmp file"
+      );
+      assert.equal(
+        sawDirectCsvRollbackWrite,
+        false,
+        "Rollback MUST NOT write directly to target CSV file"
+      );
+      assert.deepEqual(
+        fs.readFileSync(targetCsvFile),
+        oldCsvBuf,
+        "Atomic rollback MUST restore exact pre-existing CSV bytes"
+      );
+      assert.deepEqual(
+        fs.readFileSync(rubricsFilePath),
+        rubricsBeforeBuf,
+        "grading_rubrics.json MUST remain untouched after failed save"
+      );
+      assert.deepEqual(
+        fs.readdirSync(dsDir).filter((name) => name.endsWith(".tmp")),
+        [],
+        "Zero leftover .tmp files after atomic rollback"
+      );
+
+      // 2I: If rollback ITSELF fails after saveGradingRubrics throws, surface rollback error clearly & clean up .tmp
+      try {
+        (fs as any).writeFileSync = function patchedDoubleFail(
+          filePath: any,
+          data: any,
+          options?: any
+        ) {
+          const p = typeof filePath === "string" ? path.resolve(filePath) : "";
+          const baseName = path.basename(p).toLowerCase();
+          if (baseName.startsWith("grading_rubrics.json.") && baseName.endsWith(".tmp")) {
+            throw Object.assign(new Error("ENOSPC: save rubrics failed"), { code: "ENOSPC" });
+          }
+          if (baseName.includes("rollback") && baseName.endsWith(".tmp")) {
+            origWriteFileSync.call(fs, filePath, Buffer.from("PARTIAL_RB"), options);
+            throw Object.assign(new Error("EIO: rollback disk write failed"), { code: "EIO" });
+          }
+          return origWriteFileSync.call(fs, filePath, data, options);
+        };
+
+        const doubleFailRes = await rubricAiRoute.POST(
+          makeLocalPost("http://127.0.0.1:3000/api/homework-grader/rubric-ai", {
+            mode: "save",
+            classCode: "VT-C4K-PTI12",
+            sessionNumber: 5,
+            lessonKind: "HOMEWORK",
+            rubricId: dsRubricId,
+            assignmentTitle: "Double Fail Surfaces Rollback Error",
+            assignmentPrompt: "Surface rollback error",
+            criteria: sampleCriteria100,
+            datasetFile: {
+              fileName: "atomic_dataset.csv",
+              base64Data: newCsvBuf.toString("base64"),
+            },
+          })
+        );
+        assert.equal(doubleFailRes.status, 500);
+        const doubleFailJson = await doubleFailRes.json();
+        assert.match(
+          String(doubleFailJson.error || ""),
+          /hoàn tác|rollback/i,
+          "When rollback itself fails, response error MUST surface the rollback error clearly"
+        );
+      } finally {
+        (fs as any).writeFileSync = origWriteFileSync;
+      }
+      assert.deepEqual(
+        fs.readdirSync(dsDir).filter((name) => name.endsWith(".tmp")),
+        [],
+        "Zero leftover .tmp files even when rollback write fails"
+      );
+
+      console.log("  -> PASS [W1-02-ATOMIC-CSV].");
     }
 
     console.log("\n✅ TẤT CẢ KIỂM THỬ AUDIT WAVE 1 (#01, #02, #07, #11) ĐẠT 100%!");

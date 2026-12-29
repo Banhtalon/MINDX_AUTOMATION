@@ -85,6 +85,7 @@ export interface StudentPortalSubmissionItem {
 export interface StudentPortalStatus {
   isRunning: boolean;
   stateVersion: number;
+  portalSessionId: string;
   classId: string;
   className: string;
   rootFolderPath: string;
@@ -1233,6 +1234,7 @@ class StudentPortalManager {
   private requireTeacherConfirmation = true;
   private activeSessionNumber: SpckSessionNumber = 12;
   private sessionToken = "";
+  private portalSessionId = "";
   private activeUploadCount = 0;
   private uploadWaitQueue: QueuedUploadWaiter[] = [];
   private activeBodyAbortCallbacks = new Set<() => void>();
@@ -1291,13 +1293,16 @@ class StudentPortalManager {
         ? this.webRepoUrl
         : resolveDefaultSpckWebRepoUrl();
 
+    const runningForFilter =
+      this.isRunning &&
+      (!filterClassId ||
+        !this.classId ||
+        this.classId.toUpperCase() === filterClassId.trim().toUpperCase());
+
     return {
-      isRunning:
-        this.isRunning &&
-        (!filterClassId ||
-          !this.classId ||
-          this.classId.toUpperCase() === filterClassId.trim().toUpperCase()),
+      isRunning: runningForFilter,
       stateVersion: this.stateVersion,
+      portalSessionId: runningForFilter ? this.portalSessionId : "",
       classId: this.classId,
       className: this.className,
       rootFolderPath: this.rootFolderPath,
@@ -1416,6 +1421,10 @@ class StudentPortalManager {
         this.activeSessionNumber = options.sessionNumber;
         changed = true;
       }
+      if (!this.portalSessionId) {
+        this.portalSessionId = crypto.randomUUID();
+        changed = true;
+      }
       if (changed) {
         this.bumpStateVersion();
       }
@@ -1450,6 +1459,7 @@ class StudentPortalManager {
         ? options.sessionNumber
         : 12;
     this.sessionToken = crypto.randomBytes(16).toString("hex");
+    this.portalSessionId = crypto.randomUUID();
     this.submissions.clear();
     this.syncSubmissionsWithExistingRecords();
 
@@ -1494,6 +1504,7 @@ class StudentPortalManager {
     const wasRunning = this.isRunning || Boolean(this.server);
     this.portalGeneration++;
     this.isRunning = false;
+    this.portalSessionId = "";
     this.hasCustomDriveFolderUrl = false;
     this.hasCustomWebRepoUrl = false;
     this.tunnelStatus = "STOPPED";

@@ -11,7 +11,6 @@ import {
 import {
   getQuickTags,
   getCoursesSyllabus,
-  getZaloTemplates,
   doesClassCodeMatchCourseCode,
   resolveSessionStudyMaterials,
   type CourseSyllabus,
@@ -459,7 +458,7 @@ export async function GET(req: Request) {
         .map((s) => formatStartEndTimeSlot(s?.startTime, s?.endTime))
         .find((slot) => Boolean(slot)) ||
       "";
-    const zaloTemplates = getZaloTemplates();
+    const zaloTemplates: unknown[] = [];
     const lmsClassIds =
       typeof resolveKnownLmsClassIdsMap === "function"
         ? resolveKnownLmsClassIdsMap()
