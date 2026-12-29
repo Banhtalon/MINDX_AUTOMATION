@@ -732,23 +732,6 @@ html[data-theme="dark"] .neo-subtitle-text {
   color: #0f172a !important;
 }
 
-.neo-filter-active {
-  background-color: #2563eb !important;
-  border: 2px solid #0f172a !important;
-  box-shadow: 2px 2px 0px #0f172a !important;
-  color: #ffffff !important;
-}
-
-.neo-filter-inactive {
-  background-color: #e2e8f0 !important;
-  border: 2px solid #0f172a !important;
-  box-shadow: 2px 2px 0px #0f172a !important;
-  color: #0f172a !important;
-}
-.neo-filter-inactive:hover {
-  background-color: #cbd5e1 !important;
-}
-
 .neo-group-box {
   background-color: #ffffff !important;
   border: 2px solid #0f172a !important;
@@ -863,10 +846,6 @@ html[data-theme="dark"] .neo-subtitle-text {
   background-color: #faf5ff !important;
   border-left: 7px solid #9333ea !important;
 }
-.neo-ws-indigo {
-  background-color: #eef2ff !important;
-  border-left: 7px solid #4f46e5 !important;
-}
 
 .neo-ws-num-amber {
   background-color: #ffedd5 !important;
@@ -906,11 +885,6 @@ html[data-theme="dark"] .neo-subtitle-text {
 }
 .neo-ws-badge-purple {
   background-color: #7e22ce !important;
-  border: 1.5px solid #0f172a !important;
-  color: #ffffff !important;
-}
-.neo-ws-badge-indigo {
-  background-color: #4f46e5 !important;
   border: 1.5px solid #0f172a !important;
   color: #ffffff !important;
 }
@@ -1092,18 +1066,6 @@ html[data-theme="dark"] .neo-group-box {
   box-shadow: 3px 3px 0px #020617 !important;
   color: #f8fafc !important;
 }
-html[data-theme="dark"] .neo-filter-active {
-  background-color: #facc15 !important;
-  border-color: #020617 !important;
-  box-shadow: 2px 2px 0px #020617 !important;
-  color: #0f172a !important;
-}
-html[data-theme="dark"] .neo-filter-inactive {
-  background-color: #1e293b !important;
-  border-color: #475569 !important;
-  box-shadow: 2px 2px 0px #020617 !important;
-  color: #f8fafc !important;
-}
 html[data-theme="dark"] .neo-group-header-pending {
   background: #422006 !important;
   color: #fef3c7 !important;
@@ -1156,10 +1118,6 @@ html[data-theme="dark"] .neo-ws-emerald {
 html[data-theme="dark"] .neo-ws-purple {
   background-color: #1d1533 !important;
   border-left: 7px solid #a855f7 !important;
-}
-html[data-theme="dark"] .neo-ws-indigo {
-  background-color: #151b38 !important;
-  border-left: 7px solid #818cf8 !important;
 }
 html[data-theme="dark"] .neo-pill-pending {
   background-color: #431407 !important;
@@ -1590,28 +1548,6 @@ html[data-theme="dark"] .cm-stat-pill {
   background-color: #16223e;
   border-color: #334a73;
   color: #e2e8f0;
-}
-
-.cm-stat-star {
-  background-color: #fffbeb;
-  border: 1px solid #fcd34d;
-  color: #92400e;
-}
-html[data-theme="dark"] .cm-stat-star {
-  background-color: rgba(180, 83, 9, 0.26);
-  border-color: rgba(251, 191, 36, 0.55);
-  color: #fde68a;
-}
-
-.cm-stat-medal {
-  background-color: #fefce8;
-  border: 1px solid #eab308;
-  color: #854d0e;
-}
-html[data-theme="dark"] .cm-stat-medal {
-  background-color: rgba(202, 138, 4, 0.24);
-  border-color: rgba(250, 204, 21, 0.55);
-  color: #fef08a;
 }
 
 .cm-stat-err {
@@ -2198,52 +2134,6 @@ html[data-theme="dark"] .dd-btn-slide:active:not(:disabled) {
 }
 html[data-theme="dark"] .dd-btn-product:active:not(:disabled) {
   box-shadow: 1px 1px 0px #020617;
-}
-
-/* Showdown Countdown Timer Pills (WCAG AA >= 6.4:1 Light & Dark) */
-.dd-timer-normal {
-  background-color: #f1f5f9;
-  border: 2px solid #0f172a;
-  box-shadow: 2px 2px 0px #0f172a;
-  color: #0f172a;
-}
-.dd-timer-normal:hover {
-  background-color: #e2e8f0;
-}
-html[data-theme="dark"] .dd-timer-normal {
-  background-color: #1e293b;
-  border-color: #475569;
-  box-shadow: 2px 2px 0px #020617;
-  color: #f8fafc;
-}
-html[data-theme="dark"] .dd-timer-normal:hover {
-  background-color: #334155;
-}
-
-.dd-timer-warning {
-  background-color: #fef3c7;
-  border: 2px solid #b45309;
-  box-shadow: 2px 2px 0px #0f172a;
-  color: #78350f;
-}
-html[data-theme="dark"] .dd-timer-warning {
-  background-color: #78350f;
-  border-color: #fbbf24;
-  box-shadow: 2px 2px 0px #020617;
-  color: #fef3c7;
-}
-
-.dd-timer-expired {
-  background-color: #fee2e2;
-  border: 2px solid #dc2626;
-  box-shadow: 2px 2px 0px #0f172a;
-  color: #991b1b;
-}
-html[data-theme="dark"] .dd-timer-expired {
-  background-color: #7f1d1d;
-  border-color: #f87171;
-  box-shadow: 2px 2px 0px #020617;
-  color: #fee2e2;
 }
 
 /* Demo Day Projector Code Viewer (WCAG AA >= 5.1:1 Light & Dark) */

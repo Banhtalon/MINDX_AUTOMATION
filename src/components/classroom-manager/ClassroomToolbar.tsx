@@ -21,11 +21,6 @@ interface ClassroomToolbarProps {
   sessions: ClassroomSessionOption[];
   sessionNumber: number;
   onSessionChange: (num: number) => void;
-  presentAndLateCount: number;
-  totalStudents: number;
-  totalStars: number;
-  totalMedals: number;
-  totalIssues: number;
   isProjectorMode: boolean;
   onToggleProjector: () => void;
   onOpenSummary: () => void;
@@ -43,11 +38,6 @@ export function ClassroomToolbar({
   sessions,
   sessionNumber,
   onSessionChange,
-  presentAndLateCount,
-  totalStudents,
-  totalStars,
-  totalMedals,
-  totalIssues,
   isProjectorMode,
   onToggleProjector,
   onOpenSummary,
@@ -117,33 +107,6 @@ export function ClassroomToolbar({
             </option>
           ))}
         </select>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span
-            data-testid="cm-kpi-attendance"
-            className="cm-stat-pill px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap"
-          >
-            👥 Sĩ số: {presentAndLateCount}/{totalStudents}
-          </span>
-          <span
-            data-testid="cm-kpi-stars"
-            className="cm-stat-star px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap"
-          >
-            ⭐ Sao: {totalStars}
-          </span>
-          <span
-            data-testid="cm-kpi-medals"
-            className="cm-stat-medal px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap"
-          >
-            🏅 Top 3: {totalMedals}/3
-          </span>
-          <span
-            data-testid="cm-kpi-issues"
-            className="cm-stat-err px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap"
-          >
-            ⚠️ Lỗi: {totalIssues}
-          </span>
-        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

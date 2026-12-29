@@ -9277,7 +9277,11 @@ export default function SessionCommentsPage() {
                   ? "bg-sky-100 border-sky-400 text-sky-900 dark:bg-sky-500/20 dark:border-sky-500/50 dark:text-sky-300"
                   : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200"
               }`}
-              title="Bật/tắt Đoạn 3: Lời nhắn gửi kèm hình ảnh hoạt động lớp học & link học liệu khóa học"
+              title={
+                hasExactStudyMaterialsUrlInZalo
+                  ? "Bật/tắt Đoạn 3: Gửi kèm ảnh hoạt động lớp học & link học liệu (Đã có link học liệu trong tin nhắn)"
+                  : "Bật/tắt Đoạn 3: Gửi kèm ảnh hoạt động lớp học & link học liệu (Chưa có link học liệu trong tin nhắn — nhớ đính kèm file PDF/slide hoặc cài tại Cài đặt)"
+              }
             >
               {isPart3MediaEffective ? "✓ " : "+ "}
               <span className="sr-only">3. </span>Gửi ảnh &amp; Học liệu
@@ -9359,46 +9363,6 @@ export default function SessionCommentsPage() {
               {copiedZalo ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
               {copiedZalo ? "Đã sao chép!" : "Copy Zalo"}
             </button>
-          </div>
-        </div>
-
-        {/* Compact 2-line pre-copy Checklist (Q16): photo reminder + exact course studyMaterialsUrl check */}
-        <div
-          data-testid="zalo-precopy-checklist"
-          className="rounded-xl border-2 border-[#0f172a] dark:border-slate-600 bg-slate-50 dark:bg-slate-900/90 px-3.5 py-2.5 text-xs space-y-1.5"
-        >
-          <div
-            data-testid="zalo-checklist-photo"
-            className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200"
-          >
-            <span>📸</span>
-            <span>
-              <strong>Ảnh lớp học:</strong> Nhớ gửi kèm ít nhất 1 ảnh khi dán lên Zalo
-            </span>
-          </div>
-          <div
-            data-testid="zalo-checklist-materials"
-            className={`flex flex-wrap items-center justify-between gap-2 font-semibold ${
-              hasExactStudyMaterialsUrlInZalo
-                ? "text-emerald-800 dark:text-emerald-300"
-                : "text-amber-900 dark:text-amber-200"
-            }`}
-          >
-            <span>
-              📎 <strong>Học liệu:</strong>{" "}
-              {hasExactStudyMaterialsUrlInZalo
-                ? "Đã có link học liệu trong tin nhắn ✓"
-                : "Chưa có link học liệu trong tin nhắn — nhớ đính kèm file PDF/slide"}
-            </span>
-            {!hasExactStudyMaterialsUrlInZalo && (
-              <Link
-                href="/syllabus-config"
-                data-testid="zalo-checklist-syllabus-link"
-                className="underline font-black text-blue-700 dark:text-sky-300 hover:opacity-80 shrink-0"
-              >
-                Cài link học liệu →
-              </Link>
-            )}
           </div>
         </div>
 

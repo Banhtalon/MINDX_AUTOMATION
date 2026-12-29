@@ -931,8 +931,6 @@ async function main() {
 
         const selectors = [
           "th",
-          "[data-testid='cm-kpi-stars']",
-          "[data-testid='cm-kpi-issues']",
           "[data-testid='cm-projector-toggle-btn']",
           "[data-testid='cm-open-summary-btn']",
           "[data-testid='cm-direct-apply-btn']",
@@ -1087,14 +1085,14 @@ async function main() {
     // Switch viewport to 1440x900 & Dark mode toggle check
     await page.setViewportSize({ width: 1440, height: 900 });
     await assertLayoutNoWrapOrTruncate("1440x900 Light");
-    await page.click(`button.mindx-theme-toggle`);
+    await page.click(`button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])`);
     await page.waitForFunction(
       () => document.documentElement.getAttribute("data-theme") === "dark"
     );
     await assertWcagContrastOnUi("1440x900 Dark");
 
     // Toggle back to light mode and verify Random Student Picker is removed (v3.9.9) + Accumulation Modal backdrop
-    await page.click(`button.mindx-theme-toggle`);
+    await page.click(`button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])`);
     assert.equal(
       await page.locator(`[data-testid="cm-random-picker-btn"]`).count(),
       0,
@@ -1192,12 +1190,12 @@ async function main() {
     await page.click(`[data-testid="cm-projector-toggle-btn"]`);
     await page.waitForSelector(`[data-testid="cm-projector-board"]`);
     await assertProjectorWcag("Projector Light Mode");
-    await page.click(`button.mindx-theme-toggle`);
+    await page.click(`button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])`);
     await page.waitForFunction(
       () => document.documentElement.getAttribute("data-theme") === "dark"
     );
     await assertProjectorWcag("Projector Dark Mode");
-    await page.click(`button.mindx-theme-toggle`);
+    await page.click(`button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])`);
 
     const projectorAudit = await page.evaluate(() => {
       const board = document.querySelector(`[data-testid="cm-projector-board"]`) as HTMLElement | null;

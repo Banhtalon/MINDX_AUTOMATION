@@ -14,7 +14,7 @@
  * - [SD-04] E2E trình duyệt Chromium thật trên Next.js `127.0.0.1:3097 --webpack` (Light & Dark,
  *           `1280×800`, `1366×768`, `1440×900`): Vòng xoay `🎡 Vòng xoay` lưu thứ tự vào SQLite,
  *           sân khấu GameMaker GX.games + `💻 Chạy từ máy` (0 rò rỉ đường dẫn/đuôi tệp), đồng hồ
- *           `dd-stage-timer-btn`, modal `DemoPptxViewerModal`, modal `DemoRoboticsGalleryModal`,
+ *           `dd-stage-turn-badge` (timer removed), modal `DemoPptxViewerModal`, modal `DemoRoboticsGalleryModal`,
  *           Pre-flight Prep `dd-preflight-check-btn`, WCAG AA >= 4.5:1 Sáng/Tối, 0px tràn ngang,
  *           TopNavbar 1 dòng <= 60px, và 0 lỗi console/page.
  */
@@ -1965,19 +1965,26 @@ async function main() {
 
     // Light & Dark WCAG AA on GameMaker Stage
     await assertWcagContrast(page, "GM Stage Light");
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
     await sleep(200);
     await assertWcagContrast(page, "GM Stage Dark");
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "light");
     await sleep(200);
 
-    // 4b. Showdown Countdown Timer pill
-    await page.waitForSelector(`[data-testid="dd-stage-timer-btn"]`);
-    await page.click(`[data-testid="dd-stage-timer-btn"]`);
-    await sleep(150);
-    await page.click(`[data-testid="dd-stage-timer-btn"]`);
+    // 4b. Stage countdown timer removed for cleaner UI — turn badge remains visible
+    await page.waitForSelector(`[data-testid="dd-stage-turn-badge"]`);
+    assert.equal(
+      await page.locator(`[data-testid="dd-stage-timer-btn"]`).count(),
+      0,
+      "dd-stage-timer-btn must be removed from DemoStageView"
+    );
+    assert.equal(
+      await page.locator(`[data-testid="dd-stage-timer-preset-btn"]`).count(),
+      0,
+      "dd-stage-timer-preset-btn must be removed from DemoStageView"
+    );
 
     // 4c. Built-in PPTX Viewer Modal (live server GET_PPTX_SLIDES parsing without spawning desktop PowerPoint)
     await page.route("**/api/demo-day/launch", async (route) => {
@@ -2073,7 +2080,7 @@ async function main() {
     );
 
     // Check Wheel Modal contrast in Dark theme too
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
     await sleep(150);
     await page.click(`[data-testid="dd-wheel-btn"]`);
@@ -2081,7 +2088,7 @@ async function main() {
     await assertWcagContrast(page, "Spinning Wheel Dark");
     await page.click(`[data-testid="dd-wheel-close-btn"]`);
     await page.waitForSelector(`[data-testid="dd-wheel-modal"]`, { state: "detached" });
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "light");
     await sleep(150);
 
@@ -2144,11 +2151,11 @@ async function main() {
     );
 
     await assertWcagContrast(page, "Prep Preflight Light");
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
     await sleep(150);
     await assertWcagContrast(page, "Prep Preflight Dark");
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "light");
     await sleep(150);
 
@@ -2184,7 +2191,7 @@ async function main() {
     await page.waitForSelector(`[data-testid="dd-gallery-modal"]`, { state: "detached" });
 
     // Robotics Gallery in Dark theme
-    await page.click("button.mindx-theme-toggle");
+    await page.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
     await sleep(150);
     await page.click(`[data-testid="dd-run-product-btn"]`);
@@ -2487,7 +2494,7 @@ async function main() {
             recheckProbePage,
             `Prep Stale Recheck ${initialTheme === "dark" ? "Dark" : "Light"}`
           );
-          await recheckProbePage.click("button.mindx-theme-toggle");
+          await recheckProbePage.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
           await recheckProbePage.waitForFunction(
             (expected) => document.documentElement.getAttribute("data-theme") === expected,
             otherTheme
@@ -2497,7 +2504,7 @@ async function main() {
             recheckProbePage,
             `Prep Stale Recheck ${otherTheme === "dark" ? "Dark" : "Light"}`
           );
-          await recheckProbePage.click("button.mindx-theme-toggle");
+          await recheckProbePage.click('button.mindx-theme-toggle:not([data-testid="navbar-mobile-menu-toggle"])');
           await recheckProbePage.waitForFunction(
             (expected) => document.documentElement.getAttribute("data-theme") === expected,
             initialTheme

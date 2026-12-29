@@ -34,31 +34,12 @@ export default function DashboardPage() {
   ).length;
 
   return (
-    <div className="flex-1 flex flex-col justify-between gap-4 py-1">
+    <div className="flex-1 flex flex-col gap-4 py-1">
       {/* 1. Neo-Brutalism "Việc cần làm hôm nay" + Weekly Scan + Collapsible Groups */}
       <DashboardTodayTasksPanel
         initialCards={todayTodoCards}
         initialDismissedSubstitutes={dismissedSubstitutes}
       />
-
-      {/* 1b. Quick Shortcut to Live Classroom Manager (v3.6.7) */}
-      <Link
-        href="/classroom-manager"
-        className="neo-ws-card neo-ws-indigo rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
-      >
-        <div className="flex items-center gap-3">
-          <span className="neo-ws-badge-indigo px-2.5 py-1 rounded-lg text-xs font-black shrink-0 mindx-dark-keep">
-            ⭐ Trong giờ học
-          </span>
-          <span className="neo-title-text text-xs sm:text-sm font-extrabold">
-            Quản lý Giờ học: Điểm danh, cộng Sao/Huy hiệu, chiếu bảng thi đua &amp; đẩy sang Nhận xét
-          </span>
-        </div>
-        <span className="neo-btn-yellow px-3.5 py-1 rounded-lg text-xs font-black inline-flex items-center gap-1 shrink-0">
-          <span>Mở Quản lý Giờ học</span>
-          <span>&rarr;</span>
-        </span>
-      </Link>
 
       {/* 2. 4 Core Workspaces Grid (Neo-Brutalism Tinted Cards + Yellow CTA Buttons) */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">

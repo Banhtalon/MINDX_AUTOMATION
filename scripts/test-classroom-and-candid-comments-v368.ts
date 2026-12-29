@@ -692,10 +692,20 @@ async function main() {
     );
     await page.waitForSelector(`[data-testid="cm-student-row-STU_PA"]`, { timeout: 60000 });
 
-    const kpiMedalsText = await page.textContent(`[data-testid="cm-kpi-medals"]`);
-    assert.ok(
-      kpiMedalsText?.includes("3/3"),
-      `[V368-04] KPI Huy hiệu phải hiển thị dạng Top 3: X/3 (thực tế: ${kpiMedalsText})`
+    assert.equal(
+      await page.locator(`[data-testid="cm-kpi-medals"]`).count(),
+      0,
+      "[V368-04] Đã gỡ dãy thẻ thống kê tổng trên thanh công cụ ClassroomToolbar"
+    );
+    const activeTableMedals = await page.evaluate(() =>
+      Array.from(document.querySelectorAll(`[data-testid^="cm-medal-box-"]`)).filter((el) =>
+        (el.textContent || "").includes("1")
+      ).length
+    );
+    assert.equal(
+      activeTableMedals,
+      3,
+      `[V368-04] Bảng học viên phải đang trao đúng 3/3 huy hiệu Top 3 (thực tế: ${activeTableMedals})`
     );
     assert.ok(
       (await page.textContent(`[data-testid="cm-medal-box-STU_TGK"]`))?.includes("1"),

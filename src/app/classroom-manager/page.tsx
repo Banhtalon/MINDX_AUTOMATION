@@ -21,7 +21,6 @@ import {
   applyIssueAction,
   applyManualStarDelta,
   applyPraiseAction,
-  computeClassroomSessionSummary,
   reconcileTop3ClassMedals,
   toggleStudentTop3Medal,
   type ClassroomCourseAccumulationRow,
@@ -673,8 +672,6 @@ export default function ClassroomManagerPage() {
     }
   };
 
-  const summary = computeClassroomSessionSummary(students);
-
   return (
     <div className="space-y-3 py-1">
       {!isProjectorMode && (
@@ -687,11 +684,6 @@ export default function ClassroomManagerPage() {
           sessions={sessions}
           sessionNumber={sessionNumber}
           onSessionChange={(num) => void handleSessionChange(num)}
-          presentAndLateCount={summary.presentOnTimeCount + summary.lateCount}
-          totalStudents={summary.totalStudents}
-          totalStars={summary.totalStars}
-          totalMedals={summary.totalMedals}
-          totalIssues={summary.totalIssues}
           isProjectorMode={isProjectorMode}
           onToggleProjector={() => setIsProjectorMode(true)}
           onOpenSummary={() => setIsSummaryOpen(true)}

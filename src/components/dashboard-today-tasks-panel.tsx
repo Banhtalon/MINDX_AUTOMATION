@@ -20,8 +20,6 @@ interface DashboardTodayTasksPanelProps {
   initialDismissedSubstitutes?: DismissedSubstituteClassViewItem[];
 }
 
-type FilterMode = "all" | "pending" | "done";
-
 function stripCircledNumber(label: string): string {
   return String(label || "")
     .replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, "")
@@ -179,7 +177,6 @@ export function DashboardTodayTasksPanel({
   const [updatingRoleCode, setUpdatingRoleCode] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [pendingExpanded, setPendingExpanded] = useState(true);
   // Mặc định thu gọn nhóm "Đã xong" khi còn lớp cần làm, và tự mở khi tất cả lớp đã hoàn thành
   const [doneExpanded, setDoneExpanded] = useState<boolean | null>(null);
@@ -502,17 +499,6 @@ export function DashboardTodayTasksPanel({
   const totalPendingCount = cards.filter((c) => !c.allDone).length;
   const totalDoneCount = cards.filter((c) => c.allDone).length;
 
-  const handleSelectFilter = (mode: FilterMode) => {
-    setFilterMode(mode);
-    if (mode === "pending") {
-      setPendingExpanded(true);
-    } else if (mode === "done") {
-      setDoneExpanded(true);
-    } else {
-      setPendingExpanded(true);
-    }
-  };
-
   const handleScanWeeklyTasks = async () => {
     if (isScanning) return;
     setIsScanning(true);
@@ -697,10 +683,7 @@ export function DashboardTodayTasksPanel({
     }
   };
 
-  const showPendingGroup =
-    filterMode === "pending" ||
-    (filterMode === "all" && pendingCards.length > 0);
-  const showDoneGroup = filterMode === "all" || filterMode === "done";
+  const showPendingGroup = pendingCards.length > 0;
   const isDoneGroupOpen =
     doneExpanded !== null ? doneExpanded : pendingCards.length === 0;
 
@@ -841,7 +824,7 @@ export function DashboardTodayTasksPanel({
         </div>
       )}
 
-      {/* 3. Search & Filter Row */}
+      {/* 3. Search Row */}
       {cards.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
@@ -864,36 +847,6 @@ export function DashboardTodayTasksPanel({
                 </button>
               )}
             </div>
-
-            <button
-              type="button"
-              onClick={() => handleSelectFilter("pending")}
-              className={`${
-                filterMode === "pending" ? "neo-filter-active" : "neo-filter-inactive"
-              } px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition`}
-            >
-              Cần làm ({pendingCards.length})
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleSelectFilter("done")}
-              className={`${
-                filterMode === "done" ? "neo-filter-active" : "neo-filter-inactive"
-              } px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition`}
-            >
-              Đã xong ({doneCards.length})
-            </button>
-
-            {filterMode !== "all" && (
-              <button
-                type="button"
-                onClick={() => handleSelectFilter("all")}
-                className="neo-filter-inactive px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition"
-              >
-                Hiện tất cả ({filteredCards.length})
-              </button>
-            )}
           </div>
         </div>
       )}
@@ -940,10 +893,8 @@ export function DashboardTodayTasksPanel({
 
               {pendingExpanded && (
                 <div>
-                  {pendingCards.length > 0 ? (
-                    <>
-                      <div
-                        data-testid="pending-table-header"
+                  <div
+                    data-testid="pending-table-header"
                         className={`hidden lg:grid ${pendingGridCols} lg:items-center lg:gap-x-2 px-3.5 py-1.5 border-t-2 border-[#0f172a] bg-slate-100 text-slate-700 dark:border-[#2b3f66] dark:bg-slate-800/90 dark:text-slate-200 text-[11px] font-black uppercase tracking-wider select-none`}
                       >
                         <span className="text-center">#</span>
@@ -1135,20 +1086,13 @@ export function DashboardTodayTasksPanel({
                           </div>
                         </div>
                       ))}
-                    </>
-                  ) : (
-                    <div className="neo-row rounded-b-[10px] px-4 py-3 text-xs font-bold text-[#15803d]">
-                      🎉 Tuyệt vời! Không còn lớp nào tồn đọng công việc cần làm.
-                    </div>
-                  )}
                 </div>
               )}
             </div>
           )}
 
           {/* 5. Collapsible Group 2: Danh sách lớp đã xong (Collapsed by default for compactness) */}
-          {showDoneGroup && (
-            <div className="neo-group-box rounded-xl">
+          <div className="neo-group-box rounded-xl">
               <button
                 type="button"
                 onClick={() =>
@@ -1375,8 +1319,7 @@ export function DashboardTodayTasksPanel({
                   )}
                 </div>
               )}
-            </div>
-          )}
+          </div>
         </div>
       )}
 

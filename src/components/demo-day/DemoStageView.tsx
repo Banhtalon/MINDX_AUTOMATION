@@ -24,13 +24,6 @@ interface DemoStageViewProps {
   onStopApps: () => void;
 }
 
-function formatTimerMMSS(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
-
 export function DemoStageView({
   students,
   currentStudentId,
@@ -47,9 +40,6 @@ export function DemoStageView({
   onStopApps,
 }: DemoStageViewProps) {
   const [failedThumbKeys, setFailedThumbKeys] = useState<Record<string, boolean>>({});
-  const [presetMinutes, setPresetMinutes] = useState<3 | 5>(3);
-  const [secondsLeft, setSecondsLeft] = useState<number>(180);
-  const [timerRunning, setTimerRunning] = useState<boolean>(false);
 
   const activeIdx = Math.max(
     0,
@@ -60,31 +50,6 @@ export function DemoStageView({
   useEffect(() => {
     setFailedThumbKeys((prev) => (Object.keys(prev).length > 100 ? {} : prev));
   }, [students]);
-
-  // Reset countdown cleanly when moving to another student
-  useEffect(() => {
-    setTimerRunning(false);
-    setSecondsLeft(presetMinutes * 60);
-  }, [currentStudentId, presetMinutes]);
-
-  // Tick showdown countdown while running
-  useEffect(() => {
-    if (!timerRunning) return;
-    if (secondsLeft <= 0) {
-      setTimerRunning(false);
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [timerRunning, secondsLeft]);
 
   if (!currentStudent) {
     return (
@@ -112,41 +77,12 @@ export function DemoStageView({
     currentStudent.hasCodeViewer || currentStudent.hasFolder
   );
 
-  const timerToneClass =
-    secondsLeft === 0
-      ? "dd-timer-expired"
-      : secondsLeft < 30
-      ? "dd-timer-warning"
-      : "dd-timer-normal";
-  const isTimerModified = timerRunning || secondsLeft !== presetMinutes * 60;
-
-  const handleToggleTimer = () => {
-    if (secondsLeft === 0) {
-      setSecondsLeft(presetMinutes * 60);
-      setTimerRunning(true);
-      return;
-    }
-    setTimerRunning((prev) => !prev);
-  };
-
-  const handleTogglePreset = () => {
-    const nextPreset: 3 | 5 = presetMinutes === 3 ? 5 : 3;
-    setPresetMinutes(nextPreset);
-    setTimerRunning(false);
-    setSecondsLeft(nextPreset * 60);
-  };
-
-  const handleResetTimer = () => {
-    setTimerRunning(false);
-    setSecondsLeft(presetMinutes * 60);
-  };
-
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
       {/* Left Stage Card */}
       <div className="lg:col-span-8 dd-shell-card rounded-2xl p-5 flex flex-col justify-between space-y-4">
         <div className="space-y-3">
-          {/* Top strip: Turn + Showdown Countdown Timer + optional Stop Running App */}
+          {/* Top strip: Turn + optional Stop Running App */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span
               data-testid="dd-stage-turn-badge"
@@ -155,50 +91,8 @@ export function DemoStageView({
               Lượt {activeIdx + 1} / {students.length}
             </span>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="dd-stage-timer-preset-btn"
-                onClick={handleTogglePreset}
-                title="Đổi mốc thời gian trình bày (3 phút / 5 phút)"
-                className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-extrabold cursor-pointer whitespace-nowrap"
-              >
-                {presetMinutes}p
-              </button>
-
-              <button
-                type="button"
-                data-testid="dd-stage-timer-btn"
-                onClick={handleToggleTimer}
-                title={
-                  timerRunning
-                    ? "Bấm để tạm dừng đồng hồ"
-                    : secondsLeft === 0
-                    ? "Hết giờ — bấm để chạy lại"
-                    : "Bấm để bắt đầu đếm ngược"
-                }
-                className={`px-3 py-1 rounded-lg text-xs sm:text-sm font-black tabular-nums cursor-pointer whitespace-nowrap ${timerToneClass}`}
-              >
-                {secondsLeft === 0
-                  ? `⏰ 00:00`
-                  : timerRunning
-                  ? `⏸ ${formatTimerMMSS(secondsLeft)}`
-                  : `⏱ ${formatTimerMMSS(secondsLeft)}`}
-              </button>
-
-              {isTimerModified && (
-                <button
-                  type="button"
-                  onClick={handleResetTimer}
-                  title="Đặt lại đồng hồ"
-                  aria-label="Đặt lại đồng hồ"
-                  className="dd-btn-slide px-2 py-1 rounded-lg text-xs font-extrabold cursor-pointer"
-                >
-                  ↺
-                </button>
-              )}
-
-              {activeProcessCount > 0 && (
+            {activeProcessCount > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   data-testid="dd-stop-app-btn"
@@ -208,8 +102,8 @@ export function DemoStageView({
                 >
                   ⏹ Đóng app
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Student Name & 1-Line Project Title */}
