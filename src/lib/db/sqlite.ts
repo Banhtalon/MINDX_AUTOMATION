@@ -809,6 +809,22 @@ function initSchema(db: Database.Database) {
       ON google_form_submissions(formId, periodKey, lmsStudentId, status);
     CREATE INDEX IF NOT EXISTS idx_google_form_sub_batch_id
       ON google_form_submissions(batchId, id);
+
+    -- 27. student_progress_ai_summaries (v3.9.75 — Scoped optional AI progress summary cache)
+    CREATE TABLE IF NOT EXISTS student_progress_ai_summaries (
+      teacherScopeKey TEXT NOT NULL,
+      classId TEXT NOT NULL,
+      studentId TEXT NOT NULL,
+      upToSessionNumber INTEGER NOT NULL,
+      templateVersion TEXT NOT NULL,
+      historyFingerprint TEXT NOT NULL,
+      excerptHash TEXT NOT NULL,
+      summaryJson TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      PRIMARY KEY (teacherScopeKey, classId, studentId, upToSessionNumber)
+    );
+    CREATE INDEX IF NOT EXISTS idx_student_progress_ai_summaries_lookup
+      ON student_progress_ai_summaries(classId, studentId);
   `);
 
   // Seed exactly 1 default administrative Google Form profile ONLY when table is empty.
@@ -18736,4 +18752,183 @@ export const googleFormRepo = {
     });
   },
 };
+
+// ==========================================
+// 27. STUDENT PROGRESS AI SUMMARIES CACHE (v3.9.75)
+// ==========================================
+
+export interface StudentProgressAiSummaryRecord {
+  teacherScopeKey: string;
+  classId: string;
+  studentId: string;
+  upToSessionNumber: number;
+  templateVersion: string;
+  historyFingerprint: string;
+  excerptHash: string;
+  summaryJson: string;
+  updatedAt: string;
+}
+
+export interface StudentProgressAiSummaryUpsertInput {
+  teacherScopeKey: string;
+  classId: string;
+  studentId: string;
+  upToSessionNumber: number;
+  templateVersion: string;
+  historyFingerprint: string;
+  excerptHash: string;
+  summaryJson: string;
+  updatedAt?: string;
+}
+
+function normalizeProgressSessionCutoff(raw: number): number {
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n) || n < 1 || n > 14) {
+    throw new Error(
+      `[studentProgressSummaryRepo] upToSessionNumber phải là số nguyên từ 1 đến 14 (nhận: ${String(raw)}).`
+    );
+  }
+  return n;
+}
+
+export const studentProgressSummaryRepo = {
+  findOne(
+    teacherScopeKey: string,
+    classId: string,
+    studentId: string,
+    upToSessionNumber: number
+  ): StudentProgressAiSummaryRecord | undefined {
+    const scopeKey = String(teacherScopeKey || "").trim();
+    const normClassId = String(classId || "").trim().toUpperCase();
+    const normStudentId = String(studentId || "").trim();
+    if (!scopeKey || !normClassId || !normStudentId) return undefined;
+    const cutoff = Math.trunc(Number(upToSessionNumber));
+    if (!Number.isFinite(cutoff) || cutoff < 1 || cutoff > 14) return undefined;
+
+    const db = getDb();
+    return db
+      .prepare(
+        `SELECT teacherScopeKey, classId, studentId, upToSessionNumber,
+                templateVersion, historyFingerprint, excerptHash, summaryJson, updatedAt
+         FROM student_progress_ai_summaries
+         WHERE teacherScopeKey = ?
+           AND classId = ?
+           AND studentId = ?
+           AND upToSessionNumber = ?
+         LIMIT 1`
+      )
+      .get(scopeKey, normClassId, normStudentId, cutoff) as
+      | StudentProgressAiSummaryRecord
+      | undefined;
+  },
+
+  upsert(record: StudentProgressAiSummaryUpsertInput): StudentProgressAiSummaryRecord {
+    const scopeKey = String(record?.teacherScopeKey || "").trim();
+    const normClassId = String(record?.classId || "").trim().toUpperCase();
+    const normStudentId = String(record?.studentId || "").trim();
+    const cutoff = normalizeProgressSessionCutoff(record?.upToSessionNumber);
+    const templateVersion = String(record?.templateVersion || "").trim();
+    const historyFingerprint = String(record?.historyFingerprint || "").trim();
+    const excerptHash = String(record?.excerptHash || "").trim();
+    const summaryJson = String(record?.summaryJson || "");
+    const updatedAt =
+      typeof record?.updatedAt === "string" && record.updatedAt.trim()
+        ? record.updatedAt.trim()
+        : new Date().toISOString();
+
+    if (!scopeKey || !normClassId || !normStudentId || !templateVersion || !historyFingerprint || !excerptHash) {
+      throw new Error(
+        "[studentProgressSummaryRepo] Thiếu khóa định danh bắt buộc khi lưu cache phân tích tiến bộ."
+      );
+    }
+
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO student_progress_ai_summaries (
+         teacherScopeKey, classId, studentId, upToSessionNumber,
+         templateVersion, historyFingerprint, excerptHash, summaryJson, updatedAt
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(teacherScopeKey, classId, studentId, upToSessionNumber) DO UPDATE SET
+         templateVersion = excluded.templateVersion,
+         historyFingerprint = excluded.historyFingerprint,
+         excerptHash = excluded.excerptHash,
+         summaryJson = excluded.summaryJson,
+         updatedAt = excluded.updatedAt`
+    ).run(
+      scopeKey,
+      normClassId,
+      normStudentId,
+      cutoff,
+      templateVersion,
+      historyFingerprint,
+      excerptHash,
+      summaryJson,
+      updatedAt
+    );
+
+    return {
+      teacherScopeKey: scopeKey,
+      classId: normClassId,
+      studentId: normStudentId,
+      upToSessionNumber: cutoff,
+      templateVersion,
+      historyFingerprint,
+      excerptHash,
+      summaryJson,
+      updatedAt,
+    };
+  },
+
+  deleteByStudent(
+    classId: string,
+    studentId: string,
+    teacherScopeKey?: string
+  ): number {
+    const normClassId = String(classId || "").trim().toUpperCase();
+    const normStudentId = String(studentId || "").trim();
+    if (!normClassId || !normStudentId) return 0;
+
+    const db = getDb();
+    const scopeKey = typeof teacherScopeKey === "string" ? teacherScopeKey.trim() : "";
+    if (scopeKey) {
+      const res = db
+        .prepare(
+          `DELETE FROM student_progress_ai_summaries
+           WHERE teacherScopeKey = ? AND classId = ? AND studentId = ?`
+        )
+        .run(scopeKey, normClassId, normStudentId);
+      return Number(res.changes || 0);
+    }
+    const res = db
+      .prepare(
+        `DELETE FROM student_progress_ai_summaries
+         WHERE classId = ? AND studentId = ?`
+      )
+      .run(normClassId, normStudentId);
+    return Number(res.changes || 0);
+  },
+
+  deleteByClass(classId: string, teacherScopeKey?: string): number {
+    const normClassId = String(classId || "").trim().toUpperCase();
+    if (!normClassId) return 0;
+
+    const db = getDb();
+    const scopeKey = typeof teacherScopeKey === "string" ? teacherScopeKey.trim() : "";
+    if (scopeKey) {
+      const res = db
+        .prepare(
+          `DELETE FROM student_progress_ai_summaries
+           WHERE teacherScopeKey = ? AND classId = ?`
+        )
+        .run(scopeKey, normClassId);
+      return Number(res.changes || 0);
+    }
+    const res = db
+      .prepare(`DELETE FROM student_progress_ai_summaries WHERE classId = ?`)
+      .run(normClassId);
+    return Number(res.changes || 0);
+  },
+};
+
 

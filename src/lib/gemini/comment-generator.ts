@@ -1,13 +1,18 @@
 import crypto from "node:crypto";
 import { getGeminiModel } from "./client";
 import {
+  classSessionRepo,
   computeFeedbackTextContextHash as _computeFeedbackTextContextHash,
   extractCheckpointCoreSnapshotHash as _extractCheckpointCoreSnapshotHash,
   sessionFeedbackRepo,
   studentRepo,
   type SessionFeedbackRecord,
 } from "../db/sqlite";
-import { getCoursesSyllabus, getQuickTags } from "../db/json-config";
+import {
+  doesClassCodeMatchCourseCode,
+  getCoursesSyllabus,
+  getQuickTags,
+} from "../db/json-config";
 import {
   anonymize as _anonymizePii,
   createRosterNameScrubber as _createRosterNameScrubber,
@@ -40,9 +45,15 @@ import {
   isLegacyVerbatimQuickTagPlusLine,
   parseThreeBulletComment,
   validateAiQuickFixProposal,
+  validateMemoryCommentAgainstTodayEvidence,
   type CheckpointDataWithOptionalSources,
   type QcWarning,
 } from "../comments/comment-qc-guard";
+import {
+  buildPriorMemoryForSessionAi,
+  isSyllabusPendingVerification,
+  type PriorMemoryForSessionAiResult,
+} from "../comments/student-progress-service";
 const safeResolveCheckpointStageCg =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
@@ -267,6 +278,9 @@ export interface StudentCommentInput {
   isActive?: boolean | number;
   attendanceStatus?: "PRESENT" | "ABSENT" | "LATE" | "UNKNOWN";
   quickTags?: string[];
+  quickTagsConfirmedToday?: boolean;
+  inheritedFromSession?: number | null;
+  isAutoDefaultTag?: boolean;
   teacherNote?: string;
   expectedRowVer?: number | null;
   checkpointData?: CheckpointStudentData | null;
@@ -280,6 +294,7 @@ export interface SessionContext {
   topic: string;
   keyKnowledge?: string[];
   isCheckpointSession?: boolean;
+  usePriorMemory?: boolean;
 }
 
 export interface GeneratedCommentResult {
@@ -292,6 +307,8 @@ export interface GeneratedCommentResult {
   formattedFullComment: string;
   errorMessage?: string;
   staleIgnored?: boolean;
+  memoryGuardRejected?: boolean;
+  rejectedCodes?: string[];
   versionMeta?: any;
   checkpointData?: CheckpointStudentData | null;
 }
@@ -956,6 +973,7 @@ export interface QuickFixProposalInput {
   topic: string;
   keyKnowledge?: string[];
   isCheckpointSession?: boolean;
+  usePriorMemory?: boolean;
   student: QuickFixProposalStudentInput;
   qcWarnings?: QcWarning[];
   allClassStudentNames?: string[];
@@ -2180,6 +2198,103 @@ export function normalizeCandidImprovementsWithPlusBullets(
   return `${leadLine}\n${filteredBullets.join("\n")}`;
 }
 
+function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
+  classId: string;
+  classCode: string;
+  sessionId: string;
+  sessionNumber: number;
+  rawTopic: string;
+  rawKeyKnowledge?: string[];
+  syllabusList: any[];
+  explicitContentStatus?: unknown;
+}): { topic: string; keyKnowledge: string[]; suppressedPendingSyllabus: boolean } {
+  const {
+    classId,
+    classCode,
+    sessionId,
+    sessionNumber,
+    rawTopic,
+    rawKeyKnowledge,
+    syllabusList,
+    explicitContentStatus,
+  } = params;
+
+  const matchedCourse = [...(syllabusList || [])]
+    .sort((a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length)
+    .find((c) => {
+      const code = String(c?.courseCode || "").trim().toUpperCase();
+      if (!code) return false;
+      if (typeof doesClassCodeMatchCourseCode === "function") {
+        return doesClassCodeMatchCourseCode(classCode, code);
+      }
+      return classCode === code || classCode.includes(code);
+    });
+
+  const matchedSession = Array.isArray(matchedCourse?.sessions)
+    ? matchedCourse.sessions.find((s: any) => Number(s?.sessionNumber) === Number(sessionNumber))
+    : undefined;
+
+  const isPending =
+    explicitContentStatus === "PENDING_VERIFICATION" ||
+    isSyllabusPendingVerification(matchedCourse, matchedSession);
+
+  const cleanRawTopic = String(rawTopic || "").trim();
+  const cleanRawKnowledge = Array.isArray(rawKeyKnowledge)
+    ? rawKeyKnowledge.map((k) => String(k || "").trim()).filter(Boolean)
+    : [];
+
+  if (!isPending) {
+    return {
+      topic: cleanRawTopic,
+      keyKnowledge: cleanRawKnowledge,
+      suppressedPendingSyllabus: false,
+    };
+  }
+
+  const dbSess =
+    typeof classSessionRepo?.findByClass === "function"
+      ? classSessionRepo
+          .findByClass(classId)
+          .find(
+            (s) =>
+              s.sessionId === sessionId ||
+              Number(s.sessionNumber) === Number(sessionNumber)
+          )
+      : undefined;
+  const verifiedLmsTopic = String(dbSess?.lmsTopic || "").trim();
+  const pendingSylTopic = String(matchedSession?.topic || "").trim().toLowerCase();
+  const pendingSylCourseName = String(matchedCourse?.courseName || "").trim().toLowerCase();
+  const pendingKnowledgeSet = new Set(
+    (Array.isArray(matchedSession?.keyKnowledge) ? matchedSession.keyKnowledge : [])
+      .map((k: any) => String(k || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const rawTopicLower = cleanRawTopic.toLowerCase();
+  const topicLooksLikePendingSyllabus =
+    !cleanRawTopic ||
+    explicitContentStatus === "PENDING_VERIFICATION" ||
+    (pendingSylTopic !== "" && rawTopicLower === pendingSylTopic) ||
+    (pendingSylCourseName !== "" && rawTopicLower === pendingSylCourseName);
+
+  const safeTopic = topicLooksLikePendingSyllabus
+    ? verifiedLmsTopic || `Buổi học ${sessionNumber}`
+    : cleanRawTopic;
+
+  const safeKnowledge = cleanRawKnowledge.filter(
+    (k) =>
+      explicitContentStatus !== "PENDING_VERIFICATION" &&
+      !pendingKnowledgeSet.has(k.toLowerCase()) &&
+      (pendingSylTopic === "" || k.toLowerCase() !== pendingSylTopic)
+  );
+
+  return {
+    topic: safeTopic,
+    keyKnowledge: safeKnowledge.length > 0 ? safeKnowledge : [safeTopic],
+    suppressedPendingSyllabus: true,
+  };
+}
+
 export class CommentGenerator {
   private static latestBatchSeq = 0;
   private static latestStudentCallSeq = new Map<string, number>();
@@ -2294,7 +2409,9 @@ export class CommentGenerator {
       initialSnapshot: CandidateSnapshot;
       extractedIssues?: ExtractedStudentIssues;
       checkpointData?: CheckpointStudentData | null;
+      priorMemory?: PriorMemoryForSessionAiResult | null;
     }[] = [];
+    const usePriorMemory = session?.usePriorMemory === true;
 
     const rawCategories = typeof getQuickTags === "function" ? getQuickTags() || [] : [];
     const isSession14CategoryObj = (cat: any): boolean => {
@@ -2440,7 +2557,22 @@ export class CommentGenerator {
       const resolvedCpData: CheckpointStudentData | null = isResolvedCheckpointSession
         ? safeMergeCheckpointDataCg(primaryCp, computedCheckpointByStudent[student.studentId] ?? null)
         : null;
-      const hasTags = regularQuickTags.length > 0;
+      const hasRawTags = regularQuickTags.length > 0;
+      const hasUnconfirmedInheritedOrDefaultTags =
+        student.quickTagsConfirmedToday === false ||
+        (student.quickTagsConfirmedToday !== true &&
+          ((typeof student.inheritedFromSession === "number" &&
+            Number.isFinite(student.inheritedFromSession) &&
+            student.inheritedFromSession > 0) ||
+            student.isAutoDefaultTag === true));
+      // Regular sessions: unconfirmed auto-inherited or batch-default tags alone MUST NOT bypass INSUFFICIENT_INFO
+      // when `usePriorMemory` is true (or `quickTagsConfirmedToday === false`), and prior memory itself NEVER bypasses INSUFFICIENT_INFO.
+      // Checkpoint sessions: preserve existing `hasCpEvidence` contract identically.
+      const hasTags = isResolvedCheckpointSession
+        ? hasRawTags
+        : usePriorMemory
+          ? hasRawTags && !hasUnconfirmedInheritedOrDefaultTags
+          : hasRawTags && student.quickTagsConfirmedToday !== false;
       const hasNote = Boolean(student.teacherNote && student.teacherNote.trim().length > 0);
       const hasCpEvidence = Boolean(
         resolvedCpData &&
@@ -2449,10 +2581,12 @@ export class CommentGenerator {
             (resolvedCpData.processSummary?.priorSessionsObserved || 0) > 0)
       );
 
-      // IRON RULE 5: Nếu học viên không có Quick Tags, không có ghi chú và không có dữ liệu điểm/quá trình Checkpoint -> INSUFFICIENT_INFO (CẤM AI BỊA)
+      // IRON RULE 5: Nếu học viên không có Quick Tags xác nhận hôm nay, không có ghi chú và không có dữ liệu điểm/quá trình Checkpoint -> INSUFFICIENT_INFO (CẤM AI BỊA)
       if (!hasTags && !hasNote && !hasCpEvidence) {
         const defaultInsufficientNotice =
-          "Chưa đủ thông tin để nhận xét. Vui lòng chọn ít nhất 1 Quick Tag hoặc nhập ghi chú của giáo viên.";
+          hasRawTags && hasUnconfirmedInheritedOrDefaultTags && !isResolvedCheckpointSession
+            ? "Chưa đủ thông tin quan sát của buổi hôm nay. Thẻ Quick Tag kế thừa/mặc định chưa được xác nhận — vui lòng xác nhận Quick Tag hoặc nhập ghi chú buổi học hôm nay."
+            : "Chưa đủ thông tin để nhận xét. Vui lòng chọn ít nhất 1 Quick Tag hoặc nhập ghi chú của giáo viên.";
         const preservedStrengths = initialDbRecord?.strengths ?? "";
         const preservedImprovements = initialDbRecord?.improvements ?? "";
         const preservedActionPlan = initialDbRecord?.actionPlan ?? "";
@@ -2721,14 +2855,34 @@ export class CommentGenerator {
     const isCheckpoint = isResolvedCheckpointSession;
     const isLegoClass = safeIsLegoCg(normalizedClassCode);
 
-    const sanitizedTopic = scrubStudentNames(session.topic || "", "", "STUDENT_PEER");
+    const syllabusGuarded = sanitizeTopicAndKnowledgeAgainstPendingSyllabus({
+      classId: normalizedClassId,
+      classCode: normalizedClassCode,
+      sessionId: normalizedSessionId,
+      sessionNumber: Number(session.sessionNumber || 0),
+      rawTopic: session.topic || "",
+      rawKeyKnowledge: session.keyKnowledge,
+      syllabusList,
+      explicitContentStatus: (session as any)?.contentStatus ?? (session as any)?.syllabusContentStatus,
+    });
+
+    const sanitizedTopic = scrubStudentNames(syllabusGuarded.topic || "", "", "STUDENT_PEER");
     const sanitizedKnowledgeItems =
-      session.keyKnowledge && session.keyKnowledge.length > 0
-        ? session.keyKnowledge
+      syllabusGuarded.keyKnowledge.length > 0
+        ? syllabusGuarded.keyKnowledge
             .map((k) => scrubStudentNames(String(k || "").trim(), "", "STUDENT_PEER"))
             .filter((k) => k.length > 0)
         : [sanitizedTopic];
     const keyKnowledgeText = sanitizedKnowledgeItems.join("; ");
+
+    const allClassNamesForMemoryScrub = Array.from(
+      new Set(
+        [
+          ...rosterEntries.map((r) => r.fullName),
+          ...peerNames,
+        ].filter(Boolean)
+      )
+    );
 
     // Group candidates sharing the same level + sorted quickTags so each peer gets a distinct narrative angle
     const peerGroupMembers = new Map<string, string[]>();
@@ -2874,6 +3028,23 @@ export class CommentGenerator {
             }
           : undefined;
 
+      if (usePriorMemory) {
+        try {
+          c.priorMemory = buildPriorMemoryForSessionAi({
+            classId: normalizedClassId,
+            studentId: c.input.studentId,
+            currentSessionNumber: Number(session.sessionNumber || 0),
+            targetFullName: c.input.fullName,
+            targetAnonId: c.anonymousId,
+            allClassStudentNames: allClassNamesForMemoryScrub,
+          });
+        } catch {
+          c.priorMemory = null;
+        }
+      } else {
+        c.priorMemory = null;
+      }
+
       return {
         anonymousId: c.anonymousId,
         matchedLevel,
@@ -2890,6 +3061,9 @@ export class CommentGenerator {
         narrativeAngle,
         focusKnowledgeAspect: primaryKnowledge,
         antiDuplicateDirective,
+        ...(usePriorMemory && c.priorMemory?.memoryText
+          ? { priorMemoryContext: c.priorMemory.memoryText }
+          : {}),
         ...(anonymizedCheckpoint ? { checkpointAssessment: anonymizedCheckpoint } : {}),
       };
     });
@@ -2907,6 +3081,13 @@ export class CommentGenerator {
         ? "\n    * **RIÊNG LỚP LEGO (\`isLego: true\`):** TUYỆT ĐỐI KHÔNG nhắc tới điểm Lý thuyết (LT) hay điểm Thực hành (TH); chỉ nhận xét theo 7 tiêu chí ĐNL và quá trình học."
         : "\n    * Kết hợp hài hòa điểm Lý thuyết, Thực hành (nếu khác `null`; nếu `null` tuyệt đối không tự bịa điểm), chi tiết 9 tiêu chí `[ĐNL]` và quá trình học nhiều buổi trước trong `checkpointAssessment.processStats`."
     }`
+      : "";
+
+    const priorMemoryPromptNotice = usePriorMemory
+      ? `\n5. **QUY TẮC BỘ NHỚ CÁC BUỔI TRƯỚC (\`priorMemoryContext\` — CHỈ LÀ NGỮ CẢNH LIỀN MẠCH):**
+   - CHỈ dùng \`priorMemoryContext\` như ngữ cảnh nền nhẹ nhàng để giữ mạch liền mạch về tiến độ học tập.
+   - **TUYỆT ĐỐI CẤM** lặp lại lỗi kỷ luật/chuyên cần hoặc số lần vi phạm (\`2 lần\`...) của buổi trước như lỗi của buổi hôm nay nếu buổi hôm nay (\`recordedIssues\`, \`teacherNote\`) không ghi nhận.
+   - **TUYỆT ĐỐI CẤM** khẳng định quá mức như *"đã khắc phục hoàn toàn"*, *"không còn mất tập trung"*, *"cải thiện triệt để"* nếu ghi chú buổi hôm nay không có bằng chứng xác nhận trực tiếp.`
       : "";
 
     const prompt = `
@@ -2952,7 +3133,7 @@ Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của t�
 - **Lời khuyên:** {actionPlan}
 4. **QUY TẮC CHỐNG TRÙNG LẶP & ĐA DẠNG HÓA DIỄN ĐẠT (BẮT BUỘC TUYỆT ĐỐI):**
    - **Cấm tuyệt đối copy-paste hoặc dùng chung khung câu mở đầu giữa các học sinh:** Kể cả khi nhiều học sinh cùng \`matchedLevel\`, cùng Top 3, cùng \`quickTags\`/\`improvementFocusHints\` hoặc cùng có \`issueCount >= 2\`, mỗi học sinh BẮT BUỘC phải có câu mở đầu, câu dẫn và cách diễn đạt khác nhau theo \`narrativeAngle\`, \`focusKnowledgeAspect\` và \`antiDuplicateDirective\`.
-   - **Cấm chép nguyên văn tên Quick Tag hoặc cụm gợi ý dài trong \`quickTags\`, \`improvementFocusHints\` hay \`matchedLevel\`**; riêng phần \`recordedIssues\` phải bảo toàn đủ 100% dữ kiện lỗi và chính xác con số lần (\`2 lần\` / \`(2 lần)\`).
+   - **Cấm chép nguyên văn tên Quick Tag hoặc cụm gợi ý dài trong \`quickTags\`, \`improvementFocusHints\` hay \`matchedLevel\`**; riêng phần \`recordedIssues\` phải bảo toàn đủ 100% dữ kiện lỗi và chính xác con số lần (\`2 lần\` / \`(2 lần)\`).${priorMemoryPromptNotice}
 
 ### DANH SÁCH DỮ LIỆU ĐÁNH GIÁ (ANONYMIZED STUDENTS):
 ${JSON.stringify(anonymousRoster, null, 2)}
@@ -3055,7 +3236,11 @@ Hãy VIẾT LẠI hoàn toàn mới nhận xét cho các học viên trong danh 
    - \`issueCount >= 2\`: dùng 1 câu dẫn ấm áp, sư phạm hợp tác (đa dạng hóa câu dẫn giữa các bạn, VD: *"Để con theo kịp tiến độ hoàn thiện sản phẩm tốt hơn, con cần khắc phục một số hạn chế trong buổi hôm nay:"*) kết thúc bằng \`:\`, xuống dòng \`\\n  + \` liệt kê ĐẦY ĐỦ 100% \`recordedIssues\` kèm ngữ cảnh ngắn gọn và GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`.
    - CẤM dùng cụm từ nặng nề hoặc phóng đại như *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"* và KHÔNG trộn lỗi vào mục Điểm mạnh. Lời khuyên cân xứng theo \`recordedIssuesMeta.kind\`.
 4. Nếu là buổi Checkpoint: bám sát \`checkpointAssessment.competencyBreakdown\` (${isLegoClass ? "7 tiêu chí LEGO, TUYỆT ĐỐI KHÔNG nhắc LT/TH" : "9 tiêu chí ĐNL"}): cấm chê yếu tiêu chí \`4–5★\`, bắt buộc nêu hướng luyện tập cho \`1–2★\`, cấm quy kết sao thấp thành lỗi kỷ luật, không tự viết lại dòng tiêu đề \`📊 Kết quả Checkpoint...\`.
-5. TUYỆT ĐỐI KHÔNG lặp lại câu mở đầu, câu dẫn, cách khen Top 3 hay cấu trúc câu của "CÁC NHẬN XÉT ĐÃ DÙNG" và phải khác hẳn nhau giữa từng học viên được viết lại (độ trùng lặp từ ngữ dưới 35%).
+5. TUYỆT ĐỐI KHÔNG lặp lại câu mở đầu, câu dẫn, cách khen Top 3 hay cấu trúc câu của "CÁC NHẬN XÉT ĐÃ DÙNG" và phải khác hẳn nhau giữa từng học viên được viết lại (độ trùng lặp từ ngữ dưới 35%).${
+              usePriorMemory
+                ? "\n6. Nếu có `priorMemoryContext`: CHỈ dùng làm ngữ cảnh liền mạch nhẹ nhàng, TUYỆT ĐỐI KHÔNG lặp lỗi/số lần kỷ luật buổi trước sang buổi hôm nay và KHÔNG khẳng định quá mức 'đã khắc phục hoàn toàn' khi hôm nay không có bằng chứng."
+                : ""
+            }
 
 ### CÁC NHẬN XÉT ĐÃ DÙNG (CẤM LẶP LẠI CẤU TRÚC CÂU):
 ${JSON.stringify(referenceComments, null, 2)}
@@ -3252,6 +3437,52 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
             isLego: Boolean(item.checkpointData.isLego ?? safeIsLegoCg(normalizedClassCode)),
           });
           fullComment = safeUpsertCheckpointHeaderCg(fullComment, scoreHeaderLine);
+        }
+
+        // Pre-Save Output Guard when Optional AI Memory (`usePriorMemory`) is enabled (covers both batch & single-student regenerate)
+        if (usePriorMemory) {
+          const preNormalizedAssembled = [
+            `- **Điểm mạnh của học viên:** ${cleanStrengths}`,
+            "",
+            `- **Điểm cần cải thiện:** ${rawCleanImprovements}`,
+            "",
+            `- **Lời khuyên:** ${cleanActionPlan}`,
+          ].join("\n");
+          const memoryGuardBase = {
+            todayRecordedIssues: extractedForStudent.recordedIssues,
+            todayTeacherNote: student.teacherNote || "",
+            todayQuickTags: item.regularQuickTags,
+            priorMemoryExcerpt: item.priorMemory?.memoryText || "",
+            priorIssueCategories: item.priorMemory?.priorIssueCategories || [],
+            priorIssueCounts: item.priorMemory?.priorIssueCounts || {},
+            isCheckpointSession: isCheckpoint,
+          };
+          const preNormCheck = validateMemoryCommentAgainstTodayEvidence({
+            ...memoryGuardBase,
+            commentText: preNormalizedAssembled,
+          });
+          const finalMemoryCheck = preNormCheck.valid
+            ? validateMemoryCommentAgainstTodayEvidence({
+                ...memoryGuardBase,
+                commentText: fullComment,
+              })
+            : preNormCheck;
+
+          if (!finalMemoryCheck.valid) {
+            results.push({
+              studentId: student.studentId,
+              fullName: student.fullName,
+              status: "FAILED",
+              strengths: "",
+              improvements: "",
+              actionPlan: "",
+              formattedFullComment: "",
+              memoryGuardRejected: true,
+              rejectedCodes: finalMemoryCheck.codes,
+              errorMessage: `AI vi phạm quy tắc bộ nhớ buổi trước (đã chặn lưu): ${finalMemoryCheck.reasons.join(" ")}`,
+            });
+            continue;
+          }
         }
 
         // R15-02 Guardrail: Re-verify student active status, attendance, and version/content snapshot in SQLite
@@ -3649,14 +3880,44 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
     const scrub = (raw: string) =>
       scrubPeerNamesAndContacts(raw, student.fullName || "", targetAnonId, allClassStudentNames);
 
+    const usePriorMemory = input?.usePriorMemory === true;
+    const syllabusGuardedQuickFix = sanitizeTopicAndKnowledgeAgainstPendingSyllabus({
+      classId: normalizedClassId,
+      classCode: normalizedClassCode,
+      sessionId: normalizedSessionId,
+      sessionNumber,
+      rawTopic: input.topic || "",
+      rawKeyKnowledge: input.keyKnowledge,
+      syllabusList,
+      explicitContentStatus: (input as any)?.contentStatus ?? (input as any)?.syllabusContentStatus,
+    });
+
+    let quickFixPriorMemory: PriorMemoryForSessionAiResult | null = null;
+    if (usePriorMemory) {
+      try {
+        quickFixPriorMemory = buildPriorMemoryForSessionAi({
+          classId: normalizedClassId,
+          studentId: student.studentId,
+          currentSessionNumber: sessionNumber,
+          targetFullName: student.fullName || "",
+          targetAnonId,
+          allClassStudentNames,
+        });
+      } catch {
+        quickFixPriorMemory = null;
+      }
+    }
+
     const scrubbedCurrentComment = scrub(stripExistingCheckpointHeaderLine(currentCommentText));
     const scrubbedTeacherNote = scrub(teacherNoteRaw);
     const scrubbedPositiveQuickTags = quickTagsRaw
       .filter((t) => !resolveQuickTagPedagogicalMeta(t, quickFixCategories, isRoboticsClass).isConstructive)
       .map(scrub);
     const scrubbedImprovementFocusHints = extractedFromNote.quickTagImprovementHints.map(scrub);
-    const scrubbedTopic = scrub(input.topic || "");
-    const scrubbedKeyKnowledge = (input.keyKnowledge || []).map((k) => scrub(String(k || ""))).filter(Boolean);
+    const scrubbedTopic = scrub(syllabusGuardedQuickFix.topic || "");
+    const scrubbedKeyKnowledge = syllabusGuardedQuickFix.keyKnowledge
+      .map((k) => scrub(String(k || "")))
+      .filter(Boolean);
     const scrubbedLockedIssues = lockedIssues.map(scrub);
     const scrubbedWarnings = textFixableWarnings.map((w) => ({
       code: w.code,
@@ -3695,8 +3956,15 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
       warningsToFix: scrubbedWarnings,
       lockedIssues: scrubbedLockedIssues,
       improvementsFormatMode: quickFixFormatMode,
+      ...(usePriorMemory && quickFixPriorMemory?.memoryText
+        ? { priorMemoryContext: quickFixPriorMemory.memoryText }
+        : {}),
       ...(competencyBreakdown ? { competencyBreakdown } : {}),
     };
+
+    const quickFixPriorMemoryRule = usePriorMemory
+      ? `\n6. **QUY TẮC BỘ NHỚ BUỔI TRƯỚC (\`priorMemoryContext\`):**\n   - CHỈ dùng làm ngữ cảnh liền mạch nhẹ nhàng; TUYỆT ĐỐI KHÔNG lặp lại lỗi/số lần kỷ luật buổi trước sang buổi hôm nay nếu không có trong \`lockedIssues\`/\`teacherNote\`, và TUYỆT ĐỐI KHÔNG khẳng định quá mức như *"đã khắc phục hoàn toàn"* khi hôm nay không có bằng chứng.`
+      : "";
 
     const quickFixPrompt = `
 Bạn là Trợ lý Biên tập Sư phạm tại MindX Technology School.
@@ -3723,7 +3991,7 @@ Nhiệm vụ: CHỈ sửa các lỗi câu chữ được liệt kê trong \`warn
 5. **QUY TẮC CHECKPOINT (NẾU \`isCheckpoint = true\`):**
    - Tiêu chí \`high_4_5\` (4–5★): cho phép gợi ý nâng cao nhẹ nhàng, CẤM chê yếu/thiếu/cần khắc phục tiêu chí đó.
    - Tiêu chí \`low_1_2\` (1–2★): bổ sung gợi ý luyện tập cụ thể ở \`Điểm cần cải thiện\` hoặc \`Lời khuyên\` (KHÔNG quy kết thành lỗi kỷ luật).
-   - Nếu \`isLego = true\`: TUYỆT ĐỐI KHÔNG nhắc tới điểm Lý thuyết (LT) hoặc Thực hành (TH).
+   - Nếu \`isLego = true\`: TUYỆT ĐỐI KHÔNG nhắc tới điểm Lý thuyết (LT) hoặc Thực hành (TH).${quickFixPriorMemoryRule}
 
 ### DỮ LIỆU CẦN SỬA (ĐÃ ẨN DANH):
 ${JSON.stringify(quickFixPayload, null, 2)}
@@ -3852,6 +4120,39 @@ ${JSON.stringify(quickFixPayload, null, 2)}
           remainingWarnings: activeWarnings,
           contextPin,
         };
+      }
+
+      if (usePriorMemory) {
+        const memoryGuardBase = {
+          todayRecordedIssues: lockedIssues,
+          todayTeacherNote: teacherNoteRaw,
+          todayQuickTags: quickTagsRaw,
+          priorMemoryExcerpt: quickFixPriorMemory?.memoryText || "",
+          priorIssueCategories: quickFixPriorMemory?.priorIssueCategories || [],
+          priorIssueCounts: quickFixPriorMemory?.priorIssueCounts || {},
+          isCheckpointSession: isCheckpoint,
+        };
+        const memoryCheckCandidate = validateMemoryCommentAgainstTodayEvidence({
+          ...memoryGuardBase,
+          commentText: candidateFullComment,
+        });
+        const memoryCheckRaw =
+          memoryCheckCandidate.valid && rawFull
+            ? validateMemoryCommentAgainstTodayEvidence({
+                ...memoryGuardBase,
+                commentText: rawFull,
+              })
+            : memoryCheckCandidate;
+        if (!memoryCheckRaw.valid) {
+          return {
+            success: false,
+            rejected: true,
+            rejectedReason: memoryCheckRaw.reasons.join(" "),
+            rejectedCodes: memoryCheckRaw.codes,
+            remainingWarnings: activeWarnings,
+            contextPin,
+          };
+        }
       }
 
       const afterQc = inspectSessionCommentQc({

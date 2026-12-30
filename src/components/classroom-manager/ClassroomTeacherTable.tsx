@@ -17,6 +17,7 @@ interface ClassroomTeacherTableProps {
   onPraise: (studentId: string, key: ClassroomPraiseKey, delta: 1 | -1) => void;
   onIssue: (studentId: string, key: ClassroomIssueKey, delta: 1 | -1) => void;
   onSaveQuickNote: (studentId: string, note: string) => void;
+  onOpenProgress?: (student: ClassroomStudentState) => void;
   onOpenAccumulation: () => void;
   onApplyToComments: () => void;
   isApplying: boolean;
@@ -29,6 +30,7 @@ export function ClassroomTeacherTable({
   onPraise,
   onIssue,
   onSaveQuickNote,
+  onOpenProgress,
   onOpenAccumulation,
   onApplyToComments,
   isApplying,
@@ -107,20 +109,34 @@ export function ClassroomTeacherTable({
                     >
                       {/* Col 1: Student */}
                       <td className="cm-td-base px-2.5 py-3 align-middle">
-                        <div className={`flex items-center gap-2 ${isAbsent ? "opacity-45" : ""}`}>
-                          <span
-                            className={`w-6 h-6 rounded-md text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
-                              isLate ? "cm-idx-late" : "cm-idx-badge"
-                            }`}
-                          >
-                            {String(idx + 1).padStart(2, "0")}
-                          </span>
-                          <span
-                            className="text-[13px] font-extrabold truncate"
-                            title={stu.fullName}
-                          >
-                            {stu.fullName}
-                          </span>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className={`flex items-center gap-2 min-w-0 ${isAbsent ? "opacity-45" : ""}`}>
+                            <span
+                              className={`w-6 h-6 rounded-md text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
+                                isLate ? "cm-idx-late" : "cm-idx-badge"
+                              }`}
+                            >
+                              {String(idx + 1).padStart(2, "0")}
+                            </span>
+                            <span
+                              className="text-[13px] font-extrabold truncate"
+                              title={stu.fullName}
+                            >
+                              {stu.fullName}
+                            </span>
+                          </div>
+                          {onOpenProgress && (
+                            <button
+                              type="button"
+                              data-testid={`cm-progress-btn-${stu.studentId}`}
+                              aria-label={`Xem hồ sơ tiến độ của ${stu.fullName}`}
+                              title="Xem tiến độ 14 buổi (chỉ đọc)"
+                              onClick={() => onOpenProgress(stu)}
+                              className="cm-act-idle w-7 h-7 rounded-md inline-flex items-center justify-center text-xs shrink-0 cursor-pointer transition"
+                            >
+                              📊
+                            </button>
+                          )}
                         </div>
                       </td>
 

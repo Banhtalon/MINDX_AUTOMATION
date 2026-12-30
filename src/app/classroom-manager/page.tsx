@@ -29,6 +29,7 @@ import {
   type ClassroomStudentState,
 } from "@/lib/classroom/classroom-manager-helpers";
 import { isRoboticsClassCodePure } from "@/lib/checkpoint/competency-specs";
+import { StudentProgressDrawer } from "@/components/student-progress-drawer";
 
 export default function ClassroomManagerPage() {
   const router = useRouter();
@@ -51,6 +52,10 @@ export default function ClassroomManagerPage() {
   const [isProjectorMode, setIsProjectorMode] = useState(false);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
   const [isAccumulationOpen, setIsAccumulationOpen] = useState(false);
+  const [progressTarget, setProgressTarget] = useState<{
+    studentId: string;
+    fullName: string;
+  } | null>(null);
 
   const studentsRef = useRef<ClassroomStudentState[]>([]);
   const activeScopeRef = useRef<{ classId: string; sessionNumber: number }>({
@@ -464,6 +469,7 @@ export default function ClassroomManagerPage() {
   const handleClassChange = async (nextCode: string) => {
     const cleanCode = String(nextCode || "").trim().toUpperCase();
     if (!cleanCode || cleanCode === classId) return;
+    setProgressTarget(null);
     await flushPendingSaves();
     dirtySeqByStudentRef.current.clear();
     await fetchState(cleanCode, undefined);
@@ -744,6 +750,9 @@ export default function ClassroomManagerPage() {
           onSaveQuickNote={(id, note) =>
             mutateStudent(id, (s) => ({ ...s, teacherQuickNote: note }))
           }
+          onOpenProgress={(stu) =>
+            setProgressTarget({ studentId: stu.studentId, fullName: stu.fullName })
+          }
           onOpenAccumulation={() => setIsAccumulationOpen(true)}
           onApplyToComments={() => void handleApplyToComments()}
           isApplying={isApplying}
@@ -769,6 +778,15 @@ export default function ClassroomManagerPage() {
         classId={classId}
         rows={courseAccumulation}
         onClose={() => setIsAccumulationOpen(false)}
+      />
+
+      <StudentProgressDrawer
+        open={Boolean(progressTarget)}
+        onClose={() => setProgressTarget(null)}
+        classId={classId}
+        studentId={progressTarget?.studentId || ""}
+        studentName={progressTarget?.fullName || ""}
+        upToSessionNumber={sessionNumber}
       />
     </div>
   );

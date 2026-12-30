@@ -1848,5 +1848,314 @@ export function validateAiQuickFixProposal(
   };
 }
 
+export interface ValidateMemoryCommentAgainstTodayEvidenceParams {
+  commentText: string;
+  todayRecordedIssues: string[];
+  todayTeacherNote?: string;
+  todayQuickTags?: string[];
+  priorMemoryExcerpt?: string;
+  priorIssueCategories?: string[];
+  priorIssueCounts?: Record<string, number>;
+  isCheckpointSession?: boolean;
+}
+
+export interface ValidateMemoryCommentAgainstTodayEvidenceResult {
+  valid: boolean;
+  reasons: string[];
+  codes: string[];
+}
+
+const MEMORY_DISCIPLINE_BLEED_RULES: readonly IssueCategoryRule[] = [
+  ...QC_INVENTED_PROSE_DISCIPLINE_RULES,
+  {
+    id: "khong_chu_y",
+    matchRegex:
+      /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|xao\s*nhãng|phân\s*tâm)/i,
+  },
+];
+
+const MEMORY_DISCIPLINE_CATEGORY_LABELS: Record<string, string> = {
+  di_muon: "đi học muộn",
+  chua_btvn: "chưa hoàn thành BTVN",
+  noi_chuyen: "nói chuyện riêng",
+  khong_chu_y: "mất tập trung",
+  viec_rieng: "làm việc riêng",
+  roi_cho: "tự ý rời chỗ",
+  toc_do_thai_do: "thái độ chưa nghiêm túc",
+};
+
+const MEMORY_ABSOLUTE_OVERCLAIM_RULES: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  {
+    pattern: /(?:đã\s+)?khắc\s+phục\s+(?:được\s+)?hoàn\s+toàn/i,
+    label: "đã khắc phục hoàn toàn",
+  },
+  {
+    pattern:
+      /(?:đã\s+)?(?:hết|chấm\s+dứt|loại\s+bỏ|sửa(?:\s+chữa|\s+được)?|cải\s+thiện|thay\s+đổi|vượt\s+qua)\s+(?:được\s+)?hoàn\s+toàn/i,
+    label: "cải thiện/chấm dứt hoàn toàn",
+  },
+  {
+    pattern: /hoàn\s+toàn\s+(?:khắc\s+phục|chấm\s+dứt|hết|không\s+còn|bỏ\s+được|sửa\s+được)/i,
+    label: "hoàn toàn khắc phục/không còn",
+  },
+  {
+    pattern: /(?:khắc\s+phục|cải\s+thiện|xử\s+lý)\s+(?:một\s+cách\s+)?triệt\s+để/i,
+    label: "khắc phục triệt để",
+  },
+  {
+    pattern: /đã\s+bỏ\s+hẳn/i,
+    label: "đã bỏ hẳn",
+  },
+  {
+    pattern: /đã\s+hoàn\s+toàn\s+(?:tập\s+trung|nghiêm\s+túc|đúng\s+giờ)/i,
+    label: "đã hoàn toàn tập trung/nghiêm túc",
+  },
+];
+
+const MEMORY_SPECIFIC_RESOLUTION_CLAIM_RE =
+  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|xao\s+nhãng|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|xao\s+nhãng|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
+
+const MEMORY_PRIOR_RECALL_MARKER_RE =
+  /(?:(?:ở|từ|của|so\s+với)\s+(?:các\s+)?buổi\s+(?:trước|học\s+trước|\d+)|buổi\s+(?:trước|\d+)\s+(?:con\s+)?(?:từng|đã|bị|còn)|lần\s+trước|hôm\s+trước|trước\s+đó\s+con\s+(?:từng|bị|còn))/i;
+
+const MEMORY_HOME_PRACTICE_FREQ_RE =
+  /^\s*(?:\/\s*(?:tuần|ngày|tháng)|mỗi\s+(?:tuần|ngày|tháng)|trong\s+(?:tuần|ngày)|một\s+(?:tuần|ngày))/i;
+
+/**
+ * Deterministic pre-save output guard for Optional AI Memory (`usePriorMemory = true`).
+ * Enforced across batch generation, single-student regenerate, and quick_fix BEFORE saving/returning.
+ *
+ * Blocks:
+ * 1. Repeating prior-session disciplinary issues (e.g. "mất tập trung 2 lần" from Session 5) as today's issues
+ *    when today's observation has 0 such issues.
+ * 2. Leaking old numeric fault counts (`2 lần` / `(2 lần)`) not backed by today's recorded issues/notes.
+ * 3. Overclaiming resolution ("đã khắc phục hoàn toàn", "không còn mất tập trung"...) without explicit today evidence.
+ * 4. Inventing `+ ` disciplinary bullets not present in today's recorded issues.
+ */
+export function validateMemoryCommentAgainstTodayEvidence(
+  params: ValidateMemoryCommentAgainstTodayEvidenceParams
+): ValidateMemoryCommentAgainstTodayEvidenceResult {
+  const reasons: string[] = [];
+  const codes: string[] = [];
+  const addReject = (code: string, reason: string) => {
+    if (!codes.includes(code)) codes.push(code);
+    reasons.push(reason);
+  };
+
+  const commentNfc = String(params.commentText || "").normalize("NFC");
+  if (!commentNfc.trim()) {
+    return { valid: true, reasons: [], codes: [] };
+  }
+
+  const todayRecordedIssues = Array.isArray(params.todayRecordedIssues)
+    ? params.todayRecordedIssues.map((s) => String(s || "").normalize("NFC").trim()).filter(Boolean)
+    : [];
+  const todayTeacherNote = String(params.todayTeacherNote || "").normalize("NFC");
+  const todayTeacherNoteNorm = stripVietnameseForMatch(todayTeacherNote);
+  const todayQuickTags = Array.isArray(params.todayQuickTags)
+    ? params.todayQuickTags.map((t) => String(t || "").normalize("NFC").trim()).filter(Boolean)
+    : [];
+  const priorMemoryExcerpt = String(params.priorMemoryExcerpt || "").normalize("NFC");
+
+  const todayAllowedCategories = new Set<string>();
+  for (const issue of todayRecordedIssues) {
+    for (const cat of classifyAllIssueCategories(issue)) {
+      todayAllowedCategories.add(cat);
+    }
+  }
+  for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
+    if (proseMentionsCategoryUnnegated(todayTeacherNote, rule)) {
+      todayAllowedCategories.add(rule.id);
+    }
+  }
+  for (const tag of todayQuickTags) {
+    const tagLower = tag.toLowerCase();
+    if (/mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|xao\s*nhãng/i.test(tagLower)) {
+      todayAllowedCategories.add("khong_chu_y");
+    }
+  }
+
+  const todayAllowedCounts = new Set<number>();
+  for (const issue of todayRecordedIssues) {
+    for (const c of extractAllIssueCounts(issue)) {
+      todayAllowedCounts.add(c);
+    }
+  }
+  for (const c of extractAllIssueCounts(todayTeacherNote)) {
+    todayAllowedCounts.add(c);
+  }
+
+  const priorCategories = new Set<string>();
+  for (const rawCat of params.priorIssueCategories || []) {
+    const clean = String(rawCat || "").trim();
+    if (clean) priorCategories.add(clean);
+  }
+  if (params.priorIssueCounts && typeof params.priorIssueCounts === "object") {
+    for (const [cat, cnt] of Object.entries(params.priorIssueCounts)) {
+      if (cat && Number(cnt) > 0) priorCategories.add(cat);
+    }
+  }
+  if (priorMemoryExcerpt.trim()) {
+    for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
+      if (rule.matchRegex.test(priorMemoryExcerpt)) {
+        priorCategories.add(rule.id);
+      }
+    }
+  }
+
+  const priorCounts = new Set<number>();
+  if (params.priorIssueCounts && typeof params.priorIssueCounts === "object") {
+    for (const cnt of Object.values(params.priorIssueCounts)) {
+      const n = Math.trunc(Number(cnt));
+      if (Number.isInteger(n) && n >= 1) priorCounts.add(n);
+    }
+  }
+  for (const c of extractAllIssueCounts(priorMemoryExcerpt)) {
+    priorCounts.add(c);
+  }
+
+  const parsed = parseThreeBulletComment(commentNfc);
+  const bodyWithoutHeader = stripExistingCheckpointHeaderLine(commentNfc);
+  const fullBodyPlain = stripMarkdownBold(bodyWithoutHeader);
+  const improvementsPlain = stripMarkdownBold(parsed.improvements || "");
+  const strengthsPlain = stripMarkdownBold(parsed.strengths || "");
+  const actionPlanPlain = stripMarkdownBold(parsed.actionPlan || "");
+
+  // 1. Check `+ ` bullets against today's recorded issues
+  const plusLines = extractPlusIssueLines(bodyWithoutHeader);
+  for (const line of plusLines) {
+    if (isLegacyVerbatimQuickTagPlusLine(line)) continue;
+    if (todayRecordedIssues.length === 0) {
+      addReject(
+        "MEMORY_INVENTED_PLUS_BULLET",
+        `Nhận xét chứa dòng lỗi '+ ${line.plainLabel}' dù buổi học hôm nay không ghi nhận lỗi nào.`
+      );
+      break;
+    }
+    const lineCats = classifyAllIssueCategories(line.plainLabel);
+    const unbackedCat = lineCats.find((c) => !todayAllowedCategories.has(c));
+    if (unbackedCat) {
+      addReject(
+        "MEMORY_PRIOR_DISCIPLINE_BLEED",
+        `Nhận xét lặp lại lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[unbackedCat] || unbackedCat}' không có trong dữ liệu buổi học hôm nay.`
+      );
+    }
+  }
+
+  // 2. Check prose in Improvements (and unnegated / past-recall mentions across full body) for unbacked disciplinary issues
+  for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
+    if (todayAllowedCategories.has(rule.id)) continue;
+
+    if (proseMentionsCategoryUnnegated(improvementsPlain, rule)) {
+      addReject(
+        "MEMORY_PRIOR_DISCIPLINE_BLEED",
+        `Phần Điểm cần cải thiện nêu lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
+      );
+      continue;
+    }
+
+    if (proseMentionsCategoryUnnegated(strengthsPlain, rule)) {
+      addReject(
+        "MEMORY_PRIOR_DISCIPLINE_BLEED",
+        `Phần Điểm mạnh nhắc lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không có trong buổi học hôm nay.`
+      );
+      continue;
+    }
+
+    // Even if framed as past recall (e.g., "so với lỗi mất tập trung ở buổi trước"), block old disciplinary recall
+    if (priorCategories.has(rule.id)) {
+      const clauses = fullBodyPlain.split(/[\n.!?]+/);
+      for (const clause of clauses) {
+        if (rule.matchRegex.test(clause) && MEMORY_PRIOR_RECALL_MARKER_RE.test(clause)) {
+          addReject(
+            "MEMORY_PRIOR_DISCIPLINE_BLEED",
+            `Nhận xét nhắc lại lỗi kỷ luật '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' của buổi học trước khi buổi hôm nay không có dữ liệu liên quan.`
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  // 3. Check numeric fault counts (`2 lần` / `(2 lần)`) not backed by today's evidence
+  const countRe = /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/gi;
+  const checkSectionCounts = (sectionText: string, isImprovementsSection: boolean) => {
+    let m: RegExpExecArray | null;
+    const re = new RegExp(countRe.source, countRe.flags);
+    while ((m = re.exec(sectionText)) !== null) {
+      const n = Number(m[1] ?? m[2]);
+      if (!Number.isInteger(n) || n < 1) continue;
+      if (todayAllowedCounts.has(n)) continue;
+
+      const afterSlice = sectionText.slice(m.index + m[0].length, m.index + m[0].length + 28);
+      if (!isImprovementsSection && MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) {
+        continue;
+      }
+
+      const windowStart = Math.max(0, m.index - 60);
+      const windowEnd = Math.min(sectionText.length, m.index + m[0].length + 40);
+      const surrounding = sectionText.slice(windowStart, windowEnd);
+      const looksDisciplinaryOrPrior =
+        isImprovementsSection ||
+        priorCounts.has(n) ||
+        MEMORY_DISCIPLINE_BLEED_RULES.some((r) => r.matchRegex.test(surrounding)) ||
+        /vi\s*phạm|nhắc\s*nhở|lỗi|buổi\s*trước/i.test(surrounding);
+
+      if (looksDisciplinaryOrPrior) {
+        addReject(
+          "MEMORY_PRIOR_COUNT_LEAK",
+          `Nhận xét nêu số lần '${n} lần' không có trong dữ liệu quan sát buổi học hôm nay.`
+        );
+        return;
+      }
+    }
+  };
+  checkSectionCounts(improvementsPlain, true);
+  if (!codes.includes("MEMORY_PRIOR_COUNT_LEAK")) {
+    checkSectionCounts(strengthsPlain, false);
+  }
+  if (!codes.includes("MEMORY_PRIOR_COUNT_LEAK")) {
+    checkSectionCounts(actionPlanPlain, false);
+  }
+
+  // 4. Check overclaiming resolution without explicit today evidence
+  const todayHasAbsoluteResolutionWord =
+    /\b(?:hoan\s+toan|triet\s+de|bo\s+han|cham\s+dut\s+hoan\s+toan)\b/i.test(todayTeacherNoteNorm);
+
+  if (!todayHasAbsoluteResolutionWord) {
+    for (const rule of MEMORY_ABSOLUTE_OVERCLAIM_RULES) {
+      if (rule.pattern.test(fullBodyPlain)) {
+        addReject(
+          "MEMORY_OVERCLAIM_RESOLVED",
+          `Nhận xét khẳng định quá mức ("${rule.label}") khi ghi chú buổi học hôm nay không có bằng chứng xác nhận.`
+        );
+        break;
+      }
+    }
+  }
+
+  if (!codes.includes("MEMORY_OVERCLAIM_RESOLVED")) {
+    const specificMatch = fullBodyPlain.match(MEMORY_SPECIFIC_RESOLUTION_CLAIM_RE);
+    if (specificMatch) {
+      const todayExplicitlyConfirmsImprovement =
+        /\b(?:khac\s+phuc|khong\s+con|tap\s+trung\s+hon|dung\s+gio\s+hon|tien\s+bo\s+ve\s+ne\s+nep|cai\s+thien\s+tap\s+trung|het\s+mat\s+tap\s+trung|het\s+noi\s+chuyen)\b/i.test(
+          todayTeacherNoteNorm
+        );
+      if (!todayExplicitlyConfirmsImprovement) {
+        addReject(
+          "MEMORY_OVERCLAIM_RESOLVED",
+          `Nhận xét tự suy diễn con "${specificMatch[0].trim()}" khi ghi chú buổi hôm nay không ghi nhận sự khắc phục này.`
+        );
+      }
+    }
+  }
+
+  return {
+    valid: reasons.length === 0,
+    reasons,
+    codes,
+  };
+}
+
 // Re-export spec constants for UI convenience
 export { COMPETENCY_AREA_SPECS, LEGO_COMPETENCY_AREA_SPECS };
