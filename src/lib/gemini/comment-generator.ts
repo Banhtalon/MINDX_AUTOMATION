@@ -9,9 +9,13 @@ import {
   type SessionFeedbackRecord,
 } from "../db/sqlite";
 import {
-  doesClassCodeMatchCourseCode,
+  getClassSyllabusOverrides,
   getCoursesSyllabus,
   getQuickTags,
+  isSyllabusContentPendingVerification,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
+  resolveCourseSyllabusForClass,
 } from "../db/json-config";
 import {
   anonymize as _anonymizePii,
@@ -51,7 +55,6 @@ import {
 } from "../comments/comment-qc-guard";
 import {
   buildPriorMemoryForSessionAi,
-  isSyllabusPendingVerification,
   type PriorMemoryForSessionAiResult,
 } from "../comments/student-progress-service";
 const safeResolveCheckpointStageCg =
@@ -2198,7 +2201,7 @@ export function normalizeCandidImprovementsWithPlusBullets(
   return `${leadLine}\n${filteredBullets.join("\n")}`;
 }
 
-function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
+export function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
   classId: string;
   classCode: string;
   sessionId: string;
@@ -2219,16 +2222,25 @@ function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
     explicitContentStatus,
   } = params;
 
-  const matchedCourse = [...(syllabusList || [])]
-    .sort((a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length)
-    .find((c) => {
-      const code = String(c?.courseCode || "").trim().toUpperCase();
-      if (!code) return false;
-      if (typeof doesClassCodeMatchCourseCode === "function") {
-        return doesClassCodeMatchCourseCode(classCode, code);
-      }
-      return classCode === code || classCode.includes(code);
-    });
+  let classOverrides: Record<string, string> = {};
+  try {
+    if (typeof getClassSyllabusOverrides === "function") {
+      classOverrides = getClassSyllabusOverrides() || {};
+    }
+  } catch {
+    classOverrides = {};
+  }
+
+  const matchedCourse =
+    typeof resolveCourseSyllabusForClass === "function"
+      ? resolveCourseSyllabusForClass(classCode, syllabusList || [], classOverrides).course ||
+        undefined
+      : [...(syllabusList || [])]
+          .sort((a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length)
+          .find((c) => {
+            const code = String(c?.courseCode || "").trim().toUpperCase();
+            return Boolean(code && (classCode === code || classCode.includes(code)));
+          });
 
   const matchedSession = Array.isArray(matchedCourse?.sessions)
     ? matchedCourse.sessions.find((s: any) => Number(s?.sessionNumber) === Number(sessionNumber))
@@ -2236,14 +2248,44 @@ function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
 
   const isPending =
     explicitContentStatus === "PENDING_VERIFICATION" ||
-    isSyllabusPendingVerification(matchedCourse, matchedSession);
+    (typeof isSyllabusContentPendingVerification === "function"
+      ? isSyllabusContentPendingVerification(matchedCourse, matchedSession)
+      : (matchedCourse as any)?.contentStatus === "PENDING_VERIFICATION" ||
+        (matchedSession as any)?.contentStatus === "PENDING_VERIFICATION");
 
   const cleanRawTopic = String(rawTopic || "").trim();
   const cleanRawKnowledge = Array.isArray(rawKeyKnowledge)
     ? rawKeyKnowledge.map((k) => String(k || "").trim()).filter(Boolean)
     : [];
 
-  if (!isPending) {
+  const isTextUnverifiedLeak = (val: string): boolean => {
+    const clean = String(val || "").trim();
+    if (!clean) return false;
+    if (
+      typeof isUnverifiedSyllabusPlaceholderText === "function" &&
+      isUnverifiedSyllabusPlaceholderText(clean)
+    ) {
+      return true;
+    }
+    if (
+      typeof isTopicFromUnverifiedSyllabus === "function" &&
+      isTopicFromUnverifiedSyllabus({
+        topic: clean,
+        classCode,
+        sessionNumber,
+        syllabusList: syllabusList || [],
+        classOverrides,
+      })
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const rawTopicIsUnverifiedLeak = isTextUnverifiedLeak(cleanRawTopic);
+  const hasAnyKnowledgeLeak = cleanRawKnowledge.some((k) => isTextUnverifiedLeak(k));
+
+  if (!isPending && !rawTopicIsUnverifiedLeak && !hasAnyKnowledgeLeak) {
     return {
       topic: cleanRawTopic,
       keyKnowledge: cleanRawKnowledge,
@@ -2261,7 +2303,9 @@ function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
               Number(s.sessionNumber) === Number(sessionNumber)
           )
       : undefined;
-  const verifiedLmsTopic = String(dbSess?.lmsTopic || "").trim();
+  const rawLmsTopic = String(dbSess?.lmsTopic || "").trim();
+  const verifiedLmsTopic =
+    rawLmsTopic && !isTextUnverifiedLeak(rawLmsTopic) ? rawLmsTopic : "";
   const pendingSylTopic = String(matchedSession?.topic || "").trim().toLowerCase();
   const pendingSylCourseName = String(matchedCourse?.courseName || "").trim().toLowerCase();
   const pendingKnowledgeSet = new Set(
@@ -2274,6 +2318,7 @@ function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
   const topicLooksLikePendingSyllabus =
     !cleanRawTopic ||
     explicitContentStatus === "PENDING_VERIFICATION" ||
+    rawTopicIsUnverifiedLeak ||
     (pendingSylTopic !== "" && rawTopicLower === pendingSylTopic) ||
     (pendingSylCourseName !== "" && rawTopicLower === pendingSylCourseName);
 
@@ -2284,6 +2329,7 @@ function sanitizeTopicAndKnowledgeAgainstPendingSyllabus(params: {
   const safeKnowledge = cleanRawKnowledge.filter(
     (k) =>
       explicitContentStatus !== "PENDING_VERIFICATION" &&
+      !isTextUnverifiedLeak(k) &&
       !pendingKnowledgeSet.has(k.toLowerCase()) &&
       (pendingSylTopic === "" || k.toLowerCase() !== pendingSylTopic)
   );
@@ -2565,14 +2611,17 @@ export class CommentGenerator {
             Number.isFinite(student.inheritedFromSession) &&
             student.inheritedFromSession > 0) ||
             student.isAutoDefaultTag === true));
-      // Regular sessions: unconfirmed auto-inherited or batch-default tags alone MUST NOT bypass INSUFFICIENT_INFO
-      // when `usePriorMemory` is true (or `quickTagsConfirmedToday === false`), and prior memory itself NEVER bypasses INSUFFICIENT_INFO.
+      // Regular sessions:
+      // - When `usePriorMemory` is FALSE (default): preserve 100% backward-compatible workflow
+      //   (inherited tags from previous session and 1-click "Có mặt cả lớp" auto-default tags continue to work).
+      // - When `usePriorMemory` is TRUE (opt-in): unconfirmed auto-inherited or batch-default tags alone MUST NOT
+      //   bypass INSUFFICIENT_INFO, and prior memory itself NEVER bypasses INSUFFICIENT_INFO.
       // Checkpoint sessions: preserve existing `hasCpEvidence` contract identically.
       const hasTags = isResolvedCheckpointSession
         ? hasRawTags
         : usePriorMemory
           ? hasRawTags && !hasUnconfirmedInheritedOrDefaultTags
-          : hasRawTags && student.quickTagsConfirmedToday !== false;
+          : hasRawTags;
       const hasNote = Boolean(student.teacherNote && student.teacherNote.trim().length > 0);
       const hasCpEvidence = Boolean(
         resolvedCpData &&

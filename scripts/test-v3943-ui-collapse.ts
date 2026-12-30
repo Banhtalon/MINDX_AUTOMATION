@@ -164,6 +164,8 @@ async function main() {
   const cpCompMod = await import("../src/lib/checkpoint/checkpoint-competency");
   const lmsClassUrlMod = await import("../src/lib/lms/lms-class-url");
   const hwCompMod = await import("../src/lib/report-card/homework-completion-helpers");
+  const zaloRichMod = await import("../src/lib/zalo/zalo-rich-text");
+  const courseProgMod = await import("../src/lib/curriculum/course-progression");
   const { ScoreScraper } = await import("../src/lib/playwright/scrape-scores");
   const { taskQueue } = await import("../src/lib/queue/task-queue");
   const {
@@ -289,6 +291,16 @@ async function main() {
       },
       "@/lib/lms/lms-class-url": lmsClassUrlMod,
       "@/lib/zalo/zalo-summary": zaloMod,
+      "@/lib/zalo/zalo-rich-text": zaloRichMod,
+      "@/lib/curriculum/course-progression": courseProgMod,
+      "@/components/syllabus-qr-modal": {
+        SyllabusQrModal: (props: any) =>
+          props?.open ? createVElement("div", { "data-testid": "syllabus-qr-modal-stub", ...props }) : null,
+      },
+      "@/components/student-progress-drawer": {
+        StudentProgressDrawer: (props: any) =>
+          props?.open ? createVElement("div", { "data-testid": "student-progress-drawer-stub", ...props }) : null,
+      },
       "@/lib/comments/comment-qc-guard": qcGuardMod,
       "@/lib/quick-tags": quickTagMod,
       "@/lib/checkpoint/checkpoint-competency": cpCompMod,

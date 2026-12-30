@@ -16,6 +16,7 @@ import {
   type SessionFeedbackRecord,
 } from "../db/sqlite";
 import {
+  ConfigFileCorruptError,
   detectUnverifiedSyllabusPayloadLeak,
   getClassSyllabusOverrides,
   getCoursesSyllabus,
@@ -166,6 +167,11 @@ const safeParseCompScoresSc =
     : typeof parseCompetencyScoresPure === "function"
       ? (raw: unknown) => parseCompetencyScoresPure(raw)
       : (x: any) => x;
+const isConfigFileCorruptErrorSc = (err: unknown): boolean =>
+  Boolean(
+    (typeof ConfigFileCorruptError === "function" && err instanceof ConfigFileCorruptError) ||
+      (err && typeof err === "object" && (err as { name?: unknown }).name === "ConfigFileCorruptError")
+  );
 const getSafeSyllabusListSc = () => {
   try {
     return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
@@ -181,6 +187,27 @@ const getSafeClassSyllabusOverridesSc = () => {
   } catch {
     return {};
   }
+};
+const getStrictSyllabusConfigForOutgoingMetaSc = () => {
+  let syllabusList: ReturnType<typeof getCoursesSyllabus> = [];
+  if (typeof getCoursesSyllabus === "function") {
+    try {
+      syllabusList = getCoursesSyllabus() || [];
+    } catch (err) {
+      if (isConfigFileCorruptErrorSc(err)) throw err;
+      syllabusList = [];
+    }
+  }
+  let classOverrides: Record<string, string> = {};
+  if (typeof getClassSyllabusOverrides === "function") {
+    try {
+      classOverrides = getClassSyllabusOverrides() || {};
+    } catch (err) {
+      if (isConfigFileCorruptErrorSc(err)) throw err;
+      classOverrides = {};
+    }
+  }
+  return { syllabusList, classOverrides };
 };
 const safeDetectUnverifiedSyllabusLeakSc =
   typeof detectUnverifiedSyllabusPayloadLeak === "function"
@@ -3333,17 +3360,19 @@ export class CommentSaver {
     // Fail-closed guard: block pushing unverified PENDING_VERIFICATION syllabus content to LMS Summary/Homework
     if (
       Boolean(options.topic?.trim()) ||
-      (Array.isArray(options.keyKnowledge) && options.keyKnowledge.length > 0) ||
+      (Array.isArray(options.keyKnowledge) && options.keyKnowledge.some((k) => String(k || "").trim().length > 0)) ||
       Boolean(options.homeworkBrief?.trim())
     ) {
+      const { syllabusList: strictSyllabusListSc, classOverrides: strictOverridesSc } =
+        getStrictSyllabusConfigForOutgoingMetaSc();
       const leakCheckSc = safeDetectUnverifiedSyllabusLeakSc({
         classCode,
         sessionNumber: parsedSessionNumEarly,
         topic: options.topic,
         keyKnowledge: options.keyKnowledge,
         homeworkBrief: options.homeworkBrief,
-        syllabusList: getSafeSyllabusListSc(),
-        classOverrides: getSafeClassSyllabusOverridesSc(),
+        syllabusList: strictSyllabusListSc,
+        classOverrides: strictOverridesSc,
       });
       if (leakCheckSc.blocked) {
         const blockMsg =
@@ -5510,8 +5539,7 @@ export class CommentSaver {
           (!resolvedTopic || resolvedKeyKnowledge.length === 0 || !resolvedHomeworkBrief) &&
           typeof getCoursesSyllabus === "function"
         ) {
-          const syllabusList = getCoursesSyllabus() || [];
-          const classOverrides = getSafeClassSyllabusOverridesSc();
+          const { syllabusList, classOverrides } = getStrictSyllabusConfigForOutgoingMetaSc();
           const matchedCourse = safeResolveCourseSyllabusSc
             ? safeResolveCourseSyllabusSc(classCode, syllabusList, classOverrides).course
             : (() => {
@@ -5708,6 +5736,9 @@ export class CommentSaver {
         await fillSlotSection("Summary", summaryLines);
         await fillSlotSection("Homework", homeworkLines);
       } catch (slotMetaErr) {
+        if (isConfigFileCorruptErrorSc(slotMetaErr)) {
+          throw slotMetaErr;
+        }
         jobLogRepo.add({
           jobId,
           jobType: "SAVE_COMMENTS",

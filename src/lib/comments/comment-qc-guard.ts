@@ -1870,7 +1870,7 @@ const MEMORY_DISCIPLINE_BLEED_RULES: readonly IssueCategoryRule[] = [
   {
     id: "khong_chu_y",
     matchRegex:
-      /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|xao\s*nhãng|phân\s*tâm)/i,
+      /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|phân\s*tâm)/i,
   },
 ];
 
@@ -1913,7 +1913,7 @@ const MEMORY_ABSOLUTE_OVERCLAIM_RULES: ReadonlyArray<{ pattern: RegExp; label: s
 ];
 
 const MEMORY_SPECIFIC_RESOLUTION_CLAIM_RE =
-  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|xao\s+nhãng|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|xao\s+nhãng|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
+  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
 
 const MEMORY_PRIOR_RECALL_MARKER_RE =
   /(?:(?:ở|từ|của|so\s+với)\s+(?:các\s+)?buổi\s+(?:trước|học\s+trước|\d+)|buổi\s+(?:trước|\d+)\s+(?:con\s+)?(?:từng|đã|bị|còn)|lần\s+trước|hôm\s+trước|trước\s+đó\s+con\s+(?:từng|bị|còn))/i;
@@ -1970,7 +1970,7 @@ export function validateMemoryCommentAgainstTodayEvidence(
   }
   for (const tag of todayQuickTags) {
     const tagLower = tag.toLowerCase();
-    if (/mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|xao\s*nhãng/i.test(tagLower)) {
+    if (/mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)/i.test(tagLower)) {
       todayAllowedCategories.add("khong_chu_y");
     }
   }
@@ -2058,6 +2058,14 @@ export function validateMemoryCommentAgainstTodayEvidence(
       addReject(
         "MEMORY_PRIOR_DISCIPLINE_BLEED",
         `Phần Điểm mạnh nhắc lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không có trong buổi học hôm nay.`
+      );
+      continue;
+    }
+
+    if (proseMentionsCategoryUnnegated(actionPlanPlain, rule)) {
+      addReject(
+        "MEMORY_PRIOR_DISCIPLINE_BLEED",
+        `Phần Lời khuyên nhắc khắc phục lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
       );
       continue;
     }

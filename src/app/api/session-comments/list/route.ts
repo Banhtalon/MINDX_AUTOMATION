@@ -13,6 +13,8 @@ import {
   getQuickTags,
   getCoursesSyllabus,
   isSyllabusContentPendingVerification,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
   resolveCourseSyllabusForClass,
   resolveSessionStudyMaterials,
   type CourseSyllabus,
@@ -502,19 +504,56 @@ export async function GET(req: Request) {
       };
     })();
 
-    const sanitizedSessions = syllabusPendingVerification
-      ? allSessions.map((s) => {
-          const hasLmsTopic = Boolean(String(s.lmsTopic || "").trim());
-          if (hasLmsTopic) return s;
-          const isSyllabusSourced =
-            String(s.topicSource || "").trim().toUpperCase() === "SYLLABUS";
-          if (!isSyllabusSourced) return s;
-          return {
-            ...s,
-            topic: "",
-          };
-        })
-      : allSessions;
+    const sanitizedSessions = allSessions.map((s) => {
+      const rowNum = Number(s.sessionNumber || 0);
+      const rowSyllabusSess =
+        matchedCourse && rowNum > 0 && Array.isArray(matchedCourse.sessions)
+          ? matchedCourse.sessions.find((item) => Number(item?.sessionNumber) === rowNum)
+          : undefined;
+      const rowPending = Boolean(
+        matchedCourse && isSyllabusPendingSafe(matchedCourse, rowSyllabusSess)
+      );
+      const rawTopic = String(s.topic || "").trim();
+      const rawLmsTopic = String(s.lmsTopic || "").trim();
+      const topicSourceUpper = String(s.topicSource || "").trim().toUpperCase();
+      const isTopicLeakedUnverified =
+        Boolean(rawTopic) &&
+        ((typeof isUnverifiedSyllabusPlaceholderText === "function" &&
+          isUnverifiedSyllabusPlaceholderText(rawTopic)) ||
+          (typeof isTopicFromUnverifiedSyllabus === "function" &&
+            isTopicFromUnverifiedSyllabus({
+              topic: rawTopic,
+              classCode: classId,
+              sessionNumber: rowNum,
+              syllabusList,
+              classOverrides: classSyllabusOverrides,
+            })));
+      const isLmsTopicLeaked =
+        Boolean(rawLmsTopic) &&
+        ((typeof isUnverifiedSyllabusPlaceholderText === "function" &&
+          isUnverifiedSyllabusPlaceholderText(rawLmsTopic)) ||
+          (typeof isTopicFromUnverifiedSyllabus === "function" &&
+            isTopicFromUnverifiedSyllabus({
+              topic: rawLmsTopic,
+              classCode: classId,
+              sessionNumber: rowNum,
+              syllabusList,
+              classOverrides: classSyllabusOverrides,
+            })));
+      const cleanLmsTopic = isLmsTopicLeaked ? "" : rawLmsTopic;
+
+      if (
+        isTopicLeakedUnverified ||
+        (rowPending && (topicSourceUpper === "SYLLABUS" || topicSourceUpper === ""))
+      ) {
+        return {
+          ...s,
+          topic: cleanLmsTopic,
+          ...(isLmsTopicLeaked ? { lmsTopic: "" } : {}),
+        };
+      }
+      return isLmsTopicLeaked ? { ...s, lmsTopic: "" } : s;
+    });
 
     const matchedCourseResolution = {
       status: courseResolution.status,

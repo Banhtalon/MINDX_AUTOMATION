@@ -9,7 +9,13 @@ import {
   type ClassroomSessionLogRecord,
   type ClassroomSessionLogUpsertInput,
 } from "@/lib/db/sqlite";
-import { findLessonInSyllabus } from "@/lib/db/json-config";
+import {
+  findLessonInSyllabus,
+  getClassSyllabusOverrides,
+  getCoursesSyllabus,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
+} from "@/lib/db/json-config";
 import { listClasses, listStudents } from "@/lib/classes/class-directory";
 import {
   CLASSROOM_ISSUE_ITEMS,
@@ -66,12 +72,40 @@ export function buildClassroomSessionsList(classId: string): Array<{
     }
   }
 
+  let syllabusList: ReturnType<typeof getCoursesSyllabus> = [];
+  let classOverrides: Record<string, string> = {};
+  try {
+    syllabusList = typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+    classOverrides =
+      typeof getClassSyllabusOverrides === "function" ? getClassSyllabusOverrides() || {} : {};
+  } catch {
+    syllabusList = [];
+    classOverrides = {};
+  }
+
   const out: Array<{ sessionNumber: number; sessionId: string; topic: string; date: string }> = [];
   for (let n = 1; n <= 14; n++) {
     const existing = byNum.get(n);
     const syllabusLesson = findLessonInSyllabus(classId, n);
+    const rawExistingTopic = String(existing?.topic || "").trim();
+    const rawExistingLmsTopic = String(existing?.lmsTopic || "").trim();
+    const isUnverified = (val: string) =>
+      Boolean(val) &&
+      ((typeof isUnverifiedSyllabusPlaceholderText === "function" &&
+        isUnverifiedSyllabusPlaceholderText(val)) ||
+        (typeof isTopicFromUnverifiedSyllabus === "function" &&
+          isTopicFromUnverifiedSyllabus({
+            topic: val,
+            classCode: classId,
+            sessionNumber: n,
+            syllabusList,
+            classOverrides,
+          })));
+    const safeExistingTopic = !isUnverified(rawExistingTopic) ? rawExistingTopic : "";
+    const safeExistingLmsTopic = !isUnverified(rawExistingLmsTopic) ? rawExistingLmsTopic : "";
     const topic =
-      (existing?.topic && existing.topic.trim()) ||
+      safeExistingTopic ||
+      safeExistingLmsTopic ||
       syllabusLesson?.topic ||
       `Buổi học ${n}`;
     out.push({

@@ -601,6 +601,95 @@ function normalizeSyllabusCompareText(raw: string): string {
     .toLocaleLowerCase("vi-VN");
 }
 
+function stripPendingVerificationMarkerCore(normalizedText: string): string {
+  return String(normalizedText || "")
+    .replace(/\s*\(\s*chờ\s+xác\s+minh[^)]*\)\s*/giu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const UNVERIFIED_SYLLABUS_PLACEHOLDER_RE =
+  /(?:\(\s*chờ\s+xác\s+minh[^)]*\)|chờ\s+xác\s+minh(?:\s+(?:giáo\s+trình|nội\s+dung))?|^khung\s+buổi\s+\d+\s*[—–-])/iu;
+
+/**
+ * Returns true if `raw` carries an unverified syllabus placeholder marker
+ * (e.g. `(Chờ xác minh)`, `Chờ xác minh giáo trình/nội dung`, or `Khung buổi N — ...`),
+ * regardless of leading `BÀI N:` / `BUỔI N:` prefix or case/whitespace drift.
+ */
+export function isUnverifiedSyllabusPlaceholderText(raw?: string | null): boolean {
+  const norm = normalizeSyllabusCompareText(String(raw || ""));
+  if (!norm) return false;
+  return UNVERIFIED_SYLLABUS_PLACEHOLDER_RE.test(norm);
+}
+
+function doesNormalizedTextMatchUnverifiedFrame(
+  incomingNorm: string,
+  syllabusNorm: string
+): boolean {
+  if (!incomingNorm) return false;
+  if (UNVERIFIED_SYLLABUS_PLACEHOLDER_RE.test(incomingNorm)) return true;
+  if (!syllabusNorm) return false;
+  if (incomingNorm === syllabusNorm) return true;
+  const incomingCore = stripPendingVerificationMarkerCore(incomingNorm);
+  const syllabusCore = stripPendingVerificationMarkerCore(syllabusNorm);
+  return Boolean(incomingCore && syllabusCore && incomingCore === syllabusCore);
+}
+
+/**
+ * Checks whether a topic string matches a `PENDING_VERIFICATION` syllabus session topic
+ * (including stripped `(Chờ xác minh)` core, `BÀI N:` prefix, or placeholder markers),
+ * also checking candidate `PENDING_VERIFICATION` LEGO courses when `classCode` is `NEEDS_SELECTION`.
+ */
+export function isTopicFromUnverifiedSyllabus<TCourse extends SyllabusCourseLike>(params: {
+  topic?: string | null;
+  classCode?: string | null;
+  sessionNumber?: number | null;
+  syllabusList?: readonly TCourse[] | null;
+  classOverrides?: Readonly<Record<string, string>> | null;
+}): boolean {
+  const incomingNorm = normalizeSyllabusCompareText(String(params.topic || ""));
+  if (!incomingNorm) return false;
+  if (UNVERIFIED_SYLLABUS_PLACEHOLDER_RE.test(incomingNorm)) return true;
+
+  const list = Array.isArray(params.syllabusList) ? params.syllabusList : [];
+  if (list.length === 0 || !params.classCode) return false;
+
+  const resolution = resolveCourseSyllabusForClass(
+    params.classCode,
+    list,
+    params.classOverrides
+  );
+  const sessNum = Number(params.sessionNumber || 0);
+  const coursesToCheck: TCourse[] = [];
+  if (resolution.course) {
+    coursesToCheck.push(resolution.course);
+  } else if (resolution.status === "NEEDS_SELECTION" && resolution.candidateCourseCodes.length > 0) {
+    const candSet = new Set(resolution.candidateCourseCodes.map((c) => c.toUpperCase()));
+    for (const c of list) {
+      if (candSet.has(String(c?.courseCode || "").trim().toUpperCase())) {
+        coursesToCheck.push(c);
+      }
+    }
+  }
+
+  for (const course of coursesToCheck) {
+    const sessionsArr = Array.isArray(course.sessions) ? course.sessions : [];
+    const targetSessions =
+      Number.isInteger(sessNum) && sessNum > 0
+        ? sessionsArr.filter((s) => Number(s?.sessionNumber) === sessNum)
+        : sessionsArr;
+    for (const sess of targetSessions) {
+      if (!isSyllabusContentPendingVerification(course, sess)) continue;
+      const sylTopicNorm = normalizeSyllabusCompareText(sess?.topic || "");
+      if (doesNormalizedTextMatchUnverifiedFrame(incomingNorm, sylTopicNorm)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export interface UnverifiedSyllabusLeakResult {
   blocked: boolean;
   isPendingVerification: boolean;
@@ -613,7 +702,8 @@ export interface UnverifiedSyllabusLeakResult {
 
 /**
  * Fail-closed detector checking whether outgoing LMS slot Summary/Homework metadata
- * originates from (or matches) a `PENDING_VERIFICATION` syllabus course/session.
+ * originates from (or matches) a `PENDING_VERIFICATION` syllabus course/session
+ * (including placeholder markers even when `course === null` or candidate LEGO courses in `NEEDS_SELECTION`).
  *
  * Allows genuine manual teacher text or live LMS topics that differ from the unverified
  * syllabus placeholder frame, while blocking any unverified syllabus frame content from
@@ -628,84 +718,137 @@ export function detectUnverifiedSyllabusPayloadLeak<TCourse extends SyllabusCour
   syllabusList?: readonly TCourse[] | null;
   classOverrides?: Readonly<Record<string, string>> | null;
 }): UnverifiedSyllabusLeakResult {
+  const list = Array.isArray(params.syllabusList) ? params.syllabusList : [];
   const resolution = resolveCourseSyllabusForClass(
     params.classCode,
-    params.syllabusList,
+    list,
     params.classOverrides
   );
-  const course = resolution.course;
   const sessNum = Number(params.sessionNumber);
-  const matchedSess =
-    course && Number.isInteger(sessNum) && sessNum > 0 && Array.isArray(course.sessions)
-      ? course.sessions.find((s) => Number(s?.sessionNumber) === sessNum)
-      : undefined;
-
-  const isPending = Boolean(course && isSyllabusContentPendingVerification(course, matchedSess));
-  if (!isPending || !course) {
-    return {
-      blocked: false,
-      isPendingVerification: false,
-      matchedFields: [],
-    };
-  }
-
-  const matchedFields: Array<"topic" | "keyKnowledge" | "homeworkBrief"> = [];
   const incomingTopicNorm = normalizeSyllabusCompareText(params.topic || "");
-  const syllabusTopicNorm = normalizeSyllabusCompareText(matchedSess?.topic || "");
-  if (
-    incomingTopicNorm &&
-    ((syllabusTopicNorm && incomingTopicNorm === syllabusTopicNorm) ||
-      /chờ\s+xác\s+minh/i.test(incomingTopicNorm))
-  ) {
-    matchedFields.push("topic");
-  }
-
   const incomingKnowledge = Array.isArray(params.keyKnowledge)
     ? params.keyKnowledge.map((k) => normalizeSyllabusCompareText(String(k || ""))).filter(Boolean)
     : [];
-  const syllabusKnowledgeSet = new Set(
-    Array.isArray(matchedSess?.keyKnowledge)
-      ? matchedSess.keyKnowledge
-          .map((k) => normalizeSyllabusCompareText(String(k || "")))
-          .filter(Boolean)
-      : []
-  );
-  if (
-    incomingKnowledge.length > 0 &&
-    incomingKnowledge.some(
-      (k) => syllabusKnowledgeSet.has(k) || /chờ\s+xác\s+minh/i.test(k)
-    )
+  const incomingHwNorm = normalizeSyllabusCompareText(params.homeworkBrief || "");
+
+  // Collect all PENDING_VERIFICATION course/session targets (matched course OR candidate LEGO courses when NEEDS_SELECTION)
+  const pendingTargets: Array<{ course: TCourse; sess?: SyllabusSessionLike }> = [];
+  if (resolution.course) {
+    const matchedSess =
+      Number.isInteger(sessNum) && sessNum > 0 && Array.isArray(resolution.course.sessions)
+        ? resolution.course.sessions.find((s: SyllabusSessionLike) => Number(s?.sessionNumber) === sessNum)
+        : undefined;
+    if (isSyllabusContentPendingVerification(resolution.course, matchedSess)) {
+      pendingTargets.push({ course: resolution.course, sess: matchedSess });
+    }
+  } else if (
+    resolution.status === "NEEDS_SELECTION" &&
+    resolution.candidateCourseCodes.length > 0
   ) {
-    matchedFields.push("keyKnowledge");
+    const candSet = new Set(resolution.candidateCourseCodes.map((c) => c.toUpperCase()));
+    for (const cand of list) {
+      if (!candSet.has(String(cand?.courseCode || "").trim().toUpperCase())) continue;
+      const candSess =
+        Number.isInteger(sessNum) && sessNum > 0 && Array.isArray(cand.sessions)
+          ? cand.sessions.find((s: SyllabusSessionLike) => Number(s?.sessionNumber) === sessNum)
+          : undefined;
+      if (isSyllabusContentPendingVerification(cand, candSess)) {
+        pendingTargets.push({ course: cand, sess: candSess });
+      }
+    }
   }
 
-  const incomingHwNorm = normalizeSyllabusCompareText(params.homeworkBrief || "");
-  const syllabusHwNorm = normalizeSyllabusCompareText(matchedSess?.homeworkBrief || "");
-  if (
-    incomingHwNorm &&
-    ((syllabusHwNorm && incomingHwNorm === syllabusHwNorm) ||
-      /chờ\s+xác\s+minh/i.test(incomingHwNorm))
-  ) {
-    matchedFields.push("homeworkBrief");
+  const isPending = pendingTargets.length > 0;
+  const matchedFields: Array<"topic" | "keyKnowledge" | "homeworkBrief"> = [];
+  let matchedCourseCode: string | undefined = pendingTargets[0]?.course?.courseCode;
+
+  // 1) Topic check: ALWAYS check placeholder markers even when course === null, plus pending targets (full & stripped core)
+  const topicMatchesPlaceholder = Boolean(
+    incomingTopicNorm && UNVERIFIED_SYLLABUS_PLACEHOLDER_RE.test(incomingTopicNorm)
+  );
+  let topicMatchesPendingFrame = false;
+  if (incomingTopicNorm && isPending) {
+    for (const t of pendingTargets) {
+      const sylTopicNorm = normalizeSyllabusCompareText(t.sess?.topic || "");
+      if (doesNormalizedTextMatchUnverifiedFrame(incomingTopicNorm, sylTopicNorm)) {
+        topicMatchesPendingFrame = true;
+        matchedCourseCode = t.course.courseCode;
+        break;
+      }
+    }
+  }
+  if (topicMatchesPlaceholder || topicMatchesPendingFrame) {
+    matchedFields.push("topic");
+  }
+
+  // 2) Key knowledge check: ALWAYS check placeholder markers even when course === null, plus pending targets
+  if (incomingKnowledge.length > 0) {
+    const knowledgeMatchesPlaceholder = incomingKnowledge.some((k) =>
+      UNVERIFIED_SYLLABUS_PLACEHOLDER_RE.test(k)
+    );
+    let knowledgeMatchesPending = false;
+    if (isPending && !knowledgeMatchesPlaceholder) {
+      for (const t of pendingTargets) {
+        const sylItems = Array.isArray(t.sess?.keyKnowledge)
+          ? t.sess!.keyKnowledge
+              .map((k) => normalizeSyllabusCompareText(String(k || "")))
+              .filter(Boolean)
+          : [];
+        if (
+          incomingKnowledge.some((k) =>
+            sylItems.some((sk) => doesNormalizedTextMatchUnverifiedFrame(k, sk))
+          )
+        ) {
+          knowledgeMatchesPending = true;
+          matchedCourseCode = t.course.courseCode;
+          break;
+        }
+      }
+    }
+    if (knowledgeMatchesPlaceholder || knowledgeMatchesPending) {
+      matchedFields.push("keyKnowledge");
+    }
+  }
+
+  // 3) Homework brief check: ALWAYS check placeholder markers even when course === null, plus pending targets
+  if (incomingHwNorm) {
+    const hwMatchesPlaceholder = UNVERIFIED_SYLLABUS_PLACEHOLDER_RE.test(incomingHwNorm);
+    let hwMatchesPending = false;
+    if (isPending && !hwMatchesPlaceholder) {
+      for (const t of pendingTargets) {
+        const sylHwNorm = normalizeSyllabusCompareText(t.sess?.homeworkBrief || "");
+        if (doesNormalizedTextMatchUnverifiedFrame(incomingHwNorm, sylHwNorm)) {
+          hwMatchesPending = true;
+          matchedCourseCode = t.course.courseCode;
+          break;
+        }
+      }
+    }
+    if (hwMatchesPlaceholder || hwMatchesPending) {
+      matchedFields.push("homeworkBrief");
+    }
   }
 
   if (matchedFields.length > 0) {
+    const scopeLabel = matchedCourseCode
+      ? `khóa '${matchedCourseCode}' Buổi ${sessNum}`
+      : `lớp '${String(params.classCode || "").trim().toUpperCase()}' Buổi ${sessNum}`;
     return {
       blocked: true,
       isPendingVerification: true,
       code: "UNVERIFIED_SYLLABUS_CONTENT_BLOCKED",
-      courseCode: course.courseCode,
+      ...(matchedCourseCode ? { courseCode: matchedCourseCode } : {}),
       sessionNumber: sessNum,
       matchedFields,
-      reason: `[UNVERIFIED_SYLLABUS_CONTENT_BLOCKED] Đã chặn ghi nội dung giáo trình chưa xác minh (PENDING_VERIFICATION) của khóa '${course.courseCode}' Buổi ${sessNum} lên LMS (${matchedFields.join(", ")}). Vui lòng xác minh giáo trình tại Cài đặt Giáo trình hoặc chỉ lưu nhận xét học viên.`,
+      reason: `[UNVERIFIED_SYLLABUS_CONTENT_BLOCKED] Đã chặn ghi nội dung giáo trình chưa xác minh (PENDING_VERIFICATION) của ${scopeLabel} lên LMS (${matchedFields.join(", ")}). Vui lòng xác minh giáo trình tại Cài đặt Giáo trình hoặc chỉ lưu nhận xét học viên.`,
     };
   }
 
   return {
     blocked: false,
-    isPendingVerification: true,
-    courseCode: course.courseCode,
-    sessionNumber: sessNum,
+    isPendingVerification: isPending,
+    ...(matchedCourseCode ? { courseCode: matchedCourseCode } : {}),
+    ...(isPending ? { sessionNumber: sessNum } : {}),
     matchedFields: [],
   };
 }

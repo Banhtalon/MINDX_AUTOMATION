@@ -29,7 +29,23 @@ import {
   buildAutoZaloBroadcastText as sharedBuildAutoZaloBroadcastText,
   doesZaloTextContainExactUrl as sharedDoesZaloTextContainExactUrl,
   sanitizeZaloPlainText as sharedSanitizeZaloPlainText,
+  type ZaloBroadcastTemplateMode,
 } from "@/lib/zalo/zalo-summary";
+import {
+  convertZaloTextToRichHtml as sharedConvertZaloTextToRichHtml,
+  copyZaloToClipboard as sharedCopyZaloToClipboard,
+  extractZaloNewHomeworkOnly as sharedExtractZaloNewHomeworkOnly,
+  extractZaloOldBtvnStatusOnly as sharedExtractZaloOldBtvnStatusOnly,
+  type CopyZaloClipboardResult,
+  type ZaloSectionExtractResult,
+} from "@/lib/zalo/zalo-rich-text";
+import {
+  isSyllabusContentPendingVerification as sharedIsSyllabusContentPendingVerification,
+  resolveCourseSyllabusForClass as sharedResolveCourseSyllabusForClass,
+  type CourseSyllabusResolution,
+} from "@/lib/curriculum/course-progression";
+import { SyllabusQrModal } from "@/components/syllabus-qr-modal";
+import { StudentProgressDrawer } from "@/components/student-progress-drawer";
 import {
   inspectSessionCommentQc as sharedInspectSessionCommentQc,
   inspectSessionSummaryQc as sharedInspectSessionSummaryQc,
@@ -93,6 +109,8 @@ interface StudentItem {
   attendanceStatus?: "PRESENT" | "ABSENT" | "LATE" | "UNKNOWN";
   quickTags?: string[];
   inheritedFromSession?: number;
+  quickTagsConfirmedToday?: boolean;
+  isAutoDefaultTag?: boolean;
   teacherNote?: string;
   strengths?: string;
   improvements?: string;
@@ -464,15 +482,39 @@ interface SyllabusSession {
   homeworkBrief: string;
   studyMaterialsUrl?: string;
   studyMaterialsLabel?: string;
+  slideUrl?: string;
+  reviewDocUrl?: string;
+  reviewDocLabel?: string;
+  buildGuides?: Array<{ title: string; url: string }>;
+  parentDiscussionQuestions?: string[];
+  studentBookPages?: string;
+  contentStatus?: "VERIFIED" | "PENDING_VERIFICATION";
 }
 
 interface SyllabusCourse {
   courseCode: string;
   courseName: string;
+  platform?: string;
   checkpointSessions?: number[];
   studyMaterialsUrl?: string;
   studyMaterialsLabel?: string;
+  studentBookUrl?: string;
+  studentBookLabel?: string;
+  contentStatus?: "VERIFIED" | "PENDING_VERIFICATION";
   sessions: SyllabusSession[];
+}
+
+interface MatchedCourseResolutionDto {
+  status: "MATCHED" | "NEEDS_SELECTION" | "UNMATCHED";
+  classCode: string;
+  isLego: boolean;
+  isRobotics: boolean;
+  courseCode: string | null;
+  courseName: string | null;
+  matchedBy: "override" | "class_code" | "none";
+  candidateCourseCodes: string[];
+  contentStatus: string | null;
+  reason?: string;
 }
 
 interface RunningClassOption {
@@ -1016,6 +1058,85 @@ export default function SessionCommentsPage() {
     }
     return String(text ?? "");
   };
+  const safeIsSyllabusPendingUi = (
+    course?: Pick<SyllabusCourse, "contentStatus"> | null,
+    sess?: Pick<SyllabusSession, "contentStatus"> | null
+  ): boolean => {
+    if (typeof sharedIsSyllabusContentPendingVerification === "function") {
+      return sharedIsSyllabusContentPendingVerification(course, sess);
+    }
+    return (
+      String(course?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION" ||
+      String(sess?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION"
+    );
+  };
+  const safeResolveCourseSyllabusUi = (
+    code: string,
+    list: SyllabusCourse[],
+    overrides?: Record<string, string>
+  ): CourseSyllabusResolution<SyllabusCourse> => {
+    if (typeof sharedResolveCourseSyllabusForClass === "function") {
+      return sharedResolveCourseSyllabusForClass(code, list, overrides);
+    }
+    const matched = matchCourseForClassUi(code, list) || null;
+    const clean = String(code || "").trim().toUpperCase();
+    const isLego = isLegoRoboticsClassCodeSafe(clean);
+    return {
+      status: matched ? "MATCHED" : isLego ? "NEEDS_SELECTION" : "UNMATCHED",
+      classCode: clean,
+      isLego,
+      isRobotics: isRoboticsClassCodeSafe(clean),
+      course: matched,
+      matchedBy: matched ? "class_code" : "none",
+      candidateCourseCodes: isLego
+        ? list
+            .filter((c) => isLegoRoboticsClassCodeSafe(c.courseCode))
+            .map((c) => c.courseCode)
+        : [],
+    };
+  };
+  const safeConvertZaloTextToRichHtml = (plainText: string): string => {
+    if (typeof sharedConvertZaloTextToRichHtml === "function") {
+      return sharedConvertZaloTextToRichHtml(plainText);
+    }
+    return `<div>${escapeHtmlInline(plainText).replace(/\n/g, "<br />")}</div>`;
+  };
+  const safeCopyZaloToClipboard = async (
+    plainText: string,
+    mode: "plain" | "rich"
+  ): Promise<CopyZaloClipboardResult> => {
+    if (typeof sharedCopyZaloToClipboard === "function") {
+      return sharedCopyZaloToClipboard(plainText, mode);
+    }
+    const ok = await copyToClipboard(plainText);
+    return {
+      ok,
+      actualMode: ok ? "plain" : "failed",
+      fallbackUsed: mode === "rich",
+    };
+  };
+  const safeExtractZaloNewHomeworkOnly = (fullText: string): ZaloSectionExtractResult => {
+    if (typeof sharedExtractZaloNewHomeworkOnly === "function") {
+      return sharedExtractZaloNewHomeworkOnly(fullText);
+    }
+    return {
+      ok: false,
+      text: "",
+      ambiguous: true,
+      reason: "Chức năng tách mục bài tập mới chưa sẵn sàng.",
+    };
+  };
+  const safeExtractZaloOldBtvnStatusOnly = (fullText: string): ZaloSectionExtractResult => {
+    if (typeof sharedExtractZaloOldBtvnStatusOnly === "function") {
+      return sharedExtractZaloOldBtvnStatusOnly(fullText);
+    }
+    return {
+      ok: false,
+      text: "",
+      ambiguous: false,
+      reason: "Không tìm thấy Phần 2 tình trạng BTVN.",
+    };
+  };
 
   const initialSavedClass = (() => {
     try {
@@ -1053,6 +1174,23 @@ export default function SessionCommentsPage() {
     detectTrackByClassCode(initialSavedClass)
   );
   const [syllabusList, setSyllabusList] = useState<SyllabusCourse[]>([]);
+  const [classSyllabusOverrides, setClassSyllabusOverrides] = useState<Record<string, string>>({});
+  const [syllabusPendingFromApi, setSyllabusPendingFromApi] = useState(false);
+  const [matchedCourseResolutionFromApi, setMatchedCourseResolutionFromApi] =
+    useState<MatchedCourseResolutionDto | null>(null);
+  const [isSavingSyllabusOverride, setIsSavingSyllabusOverride] = useState(false);
+  const [qrModalTarget, setQrModalTarget] = useState<{
+    url: string;
+    title: string;
+    subtitle?: string;
+  } | null>(null);
+
+  // 14-Session Student Progress Drawer & Opt-In AI Memory (`usePriorMemory` DEFAULT OFF)
+  const [progressDrawerTarget, setProgressDrawerTarget] = useState<{
+    studentId: string;
+    fullName: string;
+  } | null>(null);
+  const [usePriorMemoryForAi, setUsePriorMemoryForAi] = useState(false);
 
   // Selected topic details & course metadata
   const [isSessionPanelCollapsed, setIsSessionPanelCollapsed] = useState(false);
@@ -1091,6 +1229,26 @@ export default function SessionCommentsPage() {
     undefined
   );
   const [zaloReplaceDefaultHomework, setZaloReplaceDefaultHomework] = useState(false);
+  const [zaloTemplateMode, setZaloTemplateMode] =
+    useState<ZaloBroadcastTemplateMode>("standard");
+  const [zaloIncludeParentQuestions, setZaloIncludeParentQuestions] = useState(false);
+  const [zaloIncludeStudentBookPages, setZaloIncludeStudentBookPages] = useState(false);
+  const [showZaloColorPreview, setShowZaloColorPreview] = useState(false);
+  const [isZaloCopyMenuOpen, setIsZaloCopyMenuOpen] = useState(false);
+  const [zaloCopyNotice, setZaloCopyNotice] = useState<{
+    type: "success" | "warning" | "error";
+    text: string;
+  } | null>(null);
+  const [pendingZaloTemplateChange, setPendingZaloTemplateChange] = useState<{
+    label: string;
+    apply: () => void;
+  } | null>(null);
+  const [pendingZaloExtractReview, setPendingZaloExtractReview] = useState<{
+    mode: "new_homework" | "old_btvn";
+    text: string;
+    ambiguous: boolean;
+    reason?: string;
+  } | null>(null);
   const [isAnalyzingBtvnImage, setIsAnalyzingBtvnImage] = useState(false);
   const [isFetchingBtvnLms, setIsFetchingBtvnLms] = useState(false);
   const [isCheckingBtvnCache, setIsCheckingBtvnCache] = useState(false);
@@ -1375,10 +1533,22 @@ export default function SessionCommentsPage() {
       setZaloIncludeCheckpointSummary(undefined);
       setZaloIncludePart3Media(undefined);
       setZaloReplaceDefaultHomework(false);
+      setZaloTemplateMode("standard");
+      setZaloIncludeParentQuestions(false);
+      setZaloIncludeStudentBookPages(false);
+      setShowZaloColorPreview(false);
+      setIsZaloCopyMenuOpen(false);
+      setZaloCopyNotice(null);
+      setPendingZaloTemplateChange(null);
+      setPendingZaloExtractReview(null);
+      setQrModalTarget(null);
       if (classChanged) {
         setClassTimeSlot("");
         setListStudyMaterialsUrl("");
         setListStudyMaterialsLabel("");
+        setProgressDrawerTarget(null);
+        setSyllabusPendingFromApi(false);
+        setMatchedCourseResolutionFromApi(null);
       }
       clearAllDebouncedTimers();
       unsavedDraftPatchRef.current = {};
@@ -1493,6 +1663,19 @@ export default function SessionCommentsPage() {
         }
         if (json.data.quickTags) setQuickTags(json.data.quickTags);
         if (json.data.syllabusList) setSyllabusList(json.data.syllabusList);
+        if (
+          json.data.classSyllabusOverrides &&
+          typeof json.data.classSyllabusOverrides === "object" &&
+          !Array.isArray(json.data.classSyllabusOverrides)
+        ) {
+          setClassSyllabusOverrides(json.data.classSyllabusOverrides);
+        }
+        setSyllabusPendingFromApi(Boolean(json.data.syllabusPendingVerification));
+        setMatchedCourseResolutionFromApi(
+          json.data.matchedCourseResolution && typeof json.data.matchedCourseResolution === "object"
+            ? (json.data.matchedCourseResolution as MatchedCourseResolutionDto)
+            : null
+        );
         if (typeof json.data.timeSlot === "string") {
           setClassTimeSlot(json.data.timeSlot.trim());
         }
@@ -1782,6 +1965,12 @@ export default function SessionCommentsPage() {
               attendanceStatus: fb?.attendanceStatus || "UNKNOWN",
               quickTags: tags,
               inheritedFromSession,
+              quickTagsConfirmedToday: inheritedFromSession
+                ? false
+                : tags.length > 0
+                  ? true
+                  : undefined,
+              isAutoDefaultTag: false,
               teacherNote: fb?.teacherNote || "",
               strengths: fb?.strengths || "",
               improvements: fb?.improvements || "",
@@ -2278,10 +2467,65 @@ export default function SessionCommentsPage() {
     setCurrentTopic(nextTopicVal);
   };
 
+  const handleSelectClassSyllabusOverride = async (nextCourseCode: string) => {
+    const targetClass = normalizedActiveCode;
+    if (!targetClass || isSavingSyllabusOverride) return;
+    const cleanCourse = String(nextCourseCode || "").trim().toUpperCase();
+    setIsSavingSyllabusOverride(true);
+    try {
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          section: "classSyllabusOverrides",
+          classCode: targetClass,
+          courseCode: cleanCourse || null,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        setStatusMessage({
+          type: "error",
+          text: json?.error || "Không thể lưu lựa chọn giáo trình cho lớp.",
+        });
+        return;
+      }
+      if (json.classSyllabusOverrides && typeof json.classSyllabusOverrides === "object") {
+        setClassSyllabusOverrides(json.classSyllabusOverrides);
+      } else {
+        setClassSyllabusOverrides((prev) => {
+          const next = { ...prev };
+          if (cleanCourse) next[targetClass] = cleanCourse;
+          else delete next[targetClass];
+          return next;
+        });
+      }
+      setStatusMessage({
+        type: "success",
+        text: cleanCourse
+          ? `Đã gắn giáo trình ${cleanCourse} cho lớp ${targetClass} (không thay đổi mã lớp LMS).`
+          : `Đã gỡ ánh xạ giáo trình thủ công của lớp ${targetClass}.`,
+      });
+      if (selectedSessionId) {
+        await loadClassData(targetClass, selectedSessionId, {
+          preserveLocalUnsavedEdits: true,
+        });
+      }
+    } catch (err: any) {
+      setStatusMessage({
+        type: "error",
+        text: `Lỗi lưu giáo trình lớp: ${err?.message || String(err)}`,
+      });
+    } finally {
+      setIsSavingSyllabusOverride(false);
+    }
+  };
+
   // Auto-detect lesson title & syllabus details whenever session/course changes:
-  // 1. Strict token-aware course matching (ZERO fallback to syllabusList[0] / PTA!)
-  // 2. Prioritize real non-generic LMS topic (`sess.lmsTopic`) over syllabus topic
-  // 3. NEVER overwrite teacher's manually edited topic when async refresh completes
+  // 1. Strict 3-layer course resolution (override -> exact token -> NEEDS_SELECTION; ZERO PTA fallback!)
+  // 2. NEVER pull PENDING_VERIFICATION syllabus content into topic/keyKnowledge/homeworkBrief!
+  // 3. Prioritize real non-generic LMS topic (`sess.lmsTopic`) over verified syllabus topic
+  // 4. NEVER overwrite teacher's manually edited topic when async refresh completes
   useEffect(() => {
     const sess = sessions.find((s) => s.sessionId === selectedSessionId);
     const sessionNum = sess?.sessionNumber || 1;
@@ -2289,8 +2533,13 @@ export default function SessionCommentsPage() {
     const normSess = selectedSessionId.trim();
     const scopeKey = normClass && normSess ? `${normClass}::${normSess}` : "";
 
-    const matchedCourse = matchCourseForClassUi(normClass, syllabusList);
-    const lesson = matchedCourse?.sessions?.find((s) => s.sessionNumber === sessionNum);
+    const resolution = safeResolveCourseSyllabusUi(normClass, syllabusList, classSyllabusOverrides);
+    const matchedCourse = resolution.course || undefined;
+    const rawLesson = matchedCourse?.sessions?.find((s) => s.sessionNumber === sessionNum);
+    const lessonIsPending = Boolean(
+      matchedCourse && safeIsSyllabusPendingUi(matchedCourse, rawLesson)
+    );
+    const lesson = lessonIsPending ? undefined : rawLesson;
 
     const rawLmsTopic = String(sess?.lmsTopic || "").trim();
     const hasRealLmsTopic = Boolean(rawLmsTopic && !isGenericLessonTopicUi(rawLmsTopic));
@@ -2309,15 +2558,15 @@ export default function SessionCommentsPage() {
       setCurrentTopic(resolvedTopic);
     }
 
-    if (matchedCourse && lesson) {
+    if (matchedCourse && lesson && !lessonIsPending) {
       setCurrentKeyKnowledge(Array.isArray(lesson.keyKnowledge) ? lesson.keyKnowledge : []);
       setCurrentHomeworkBrief(lesson.homeworkBrief || "");
     } else {
-      // Unmatched course MUST NEVER pull another course's keyKnowledge or homeworkBrief
+      // Unmatched or PENDING_VERIFICATION course MUST NEVER pull unverified keyKnowledge or homeworkBrief
       setCurrentKeyKnowledge([]);
       setCurrentHomeworkBrief("");
     }
-  }, [selectedSessionId, sessions, classCode, classId, syllabusList]);
+  }, [selectedSessionId, sessions, classCode, classId, syllabusList, classSyllabusOverrides]);
 
   const formatShortZaloName = (fullName: string) => {
     if (typeof sharedFormatShortZaloName === "function") {
@@ -2367,7 +2616,12 @@ export default function SessionCommentsPage() {
     return `${weekdays[d.getDay()] || ""}, ngày ${dd}/${mm}/${yyyy}`;
   };
 
-  const matchedCourseForActiveClass = matchCourseForClassUi(normalizedActiveCode, syllabusList);
+  const activeCourseResolution = safeResolveCourseSyllabusUi(
+    normalizedActiveCode,
+    syllabusList,
+    classSyllabusOverrides
+  );
+  const matchedCourseForActiveClass = activeCourseResolution.course || undefined;
   const parsedSelectedSessNumForMaterials = parseInt(
     selectedSessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i)?.[1] || "0",
     10
@@ -2381,16 +2635,25 @@ export default function SessionCommentsPage() {
           (s) => Number(s?.sessionNumber) === Number(activeSessionNumForMaterials)
         )
       : undefined;
-  const effectiveStudyMaterialsUrl = matchedCourseForActiveClass
-    ? String(matchedSyllabusSessForActive?.studyMaterialsUrl || "").trim() ||
-      String(matchedCourseForActiveClass.studyMaterialsUrl || "").trim()
-    : syllabusList.length > 0
+  const isCurrentSyllabusPending = Boolean(
+    (matchedCourseForActiveClass &&
+      safeIsSyllabusPendingUi(matchedCourseForActiveClass, matchedSyllabusSessForActive)) ||
+      (!matchedCourseForActiveClass && syllabusPendingFromApi)
+  );
+  const verifiedMatchedCourse = isCurrentSyllabusPending ? undefined : matchedCourseForActiveClass;
+  const verifiedMatchedSyllabusSess = isCurrentSyllabusPending
+    ? undefined
+    : matchedSyllabusSessForActive;
+  const effectiveStudyMaterialsUrl = verifiedMatchedCourse
+    ? String(verifiedMatchedSyllabusSess?.studyMaterialsUrl || "").trim() ||
+      String(verifiedMatchedCourse.studyMaterialsUrl || "").trim()
+    : syllabusList.length > 0 || isCurrentSyllabusPending
     ? ""
     : String(listStudyMaterialsUrl || "").trim();
-  const effectiveStudyMaterialsLabel = matchedCourseForActiveClass
-    ? String(matchedSyllabusSessForActive?.studyMaterialsLabel || "").trim() ||
-      String(matchedCourseForActiveClass.studyMaterialsLabel || "").trim()
-    : syllabusList.length > 0
+  const effectiveStudyMaterialsLabel = verifiedMatchedCourse
+    ? String(verifiedMatchedSyllabusSess?.studyMaterialsLabel || "").trim() ||
+      String(verifiedMatchedCourse.studyMaterialsLabel || "").trim()
+    : syllabusList.length > 0 || isCurrentSyllabusPending
     ? ""
     : String(listStudyMaterialsLabel || "").trim();
 
@@ -2402,6 +2665,9 @@ export default function SessionCommentsPage() {
       includeSpckProgress?: boolean;
       includePart3MediaReminder?: boolean;
       replaceDefaultHomework?: boolean;
+      templateMode?: ZaloBroadcastTemplateMode;
+      includeParentQuestions?: boolean;
+      includeStudentBookPages?: boolean;
     }
   ) => {
     const activePart2 = part2Override !== undefined ? part2Override : zaloBtvnPart2Text;
@@ -2415,21 +2681,27 @@ export default function SessionCommentsPage() {
       sess?.sessionNumber || (parsedSessNumFromId > 0 ? parsedSessNumFromId : 1);
     const nextSessionNum = sessionNum + 1;
     const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
-    const matchedCourse = matchCourseForClassUi(upperCode, syllabusList);
-    const currentSyllabusSess =
+    const courseRes = safeResolveCourseSyllabusUi(upperCode, syllabusList, classSyllabusOverrides);
+    const matchedCourse = courseRes.course || undefined;
+    const rawCurrentSyllabusSess =
       sessionNum > 0 && Array.isArray(matchedCourse?.sessions)
         ? matchedCourse!.sessions.find((s) => Number(s?.sessionNumber) === Number(sessionNum))
         : undefined;
-    const courseMaterialsUrl = matchedCourse
+    const isMatchedPending = Boolean(
+      matchedCourse && safeIsSyllabusPendingUi(matchedCourse, rawCurrentSyllabusSess)
+    );
+    const currentSyllabusSess = isMatchedPending ? undefined : rawCurrentSyllabusSess;
+    const verifiedCourse = isMatchedPending ? undefined : matchedCourse;
+    const courseMaterialsUrl = verifiedCourse
       ? String(currentSyllabusSess?.studyMaterialsUrl || "").trim() ||
-        String(matchedCourse.studyMaterialsUrl || "").trim()
-      : syllabusList.length > 0
+        String(verifiedCourse.studyMaterialsUrl || "").trim()
+      : syllabusList.length > 0 || isMatchedPending
       ? ""
       : String(listStudyMaterialsUrl || "").trim();
-    const courseMaterialsLabel = matchedCourse
+    const courseMaterialsLabel = verifiedCourse
       ? String(currentSyllabusSess?.studyMaterialsLabel || "").trim() ||
-        String(matchedCourse.studyMaterialsLabel || "").trim()
-      : syllabusList.length > 0
+        String(verifiedCourse.studyMaterialsLabel || "").trim()
+      : syllabusList.length > 0 || isMatchedPending
       ? ""
       : String(listStudyMaterialsLabel || "").trim();
     const derivedNextTimeSlot =
@@ -2464,6 +2736,20 @@ export default function SessionCommentsPage() {
       optionsOverride?.replaceDefaultHomework !== undefined
         ? optionsOverride.replaceDefaultHomework
         : zaloReplaceDefaultHomework;
+    const effTemplateMode: ZaloBroadcastTemplateMode =
+      sessionNum === 1
+        ? optionsOverride?.templateMode !== undefined
+          ? optionsOverride.templateMode
+          : zaloTemplateMode
+        : "standard";
+    const effParentQuestions =
+      optionsOverride?.includeParentQuestions !== undefined
+        ? optionsOverride.includeParentQuestions
+        : zaloIncludeParentQuestions;
+    const effStudentBookPages =
+      optionsOverride?.includeStudentBookPages !== undefined
+        ? optionsOverride.includeStudentBookPages
+        : zaloIncludeStudentBookPages;
 
     return sharedBuildAutoZaloBroadcastText({
       classCode: upperCode,
@@ -2471,14 +2757,18 @@ export default function SessionCommentsPage() {
       sessionNumber: sessionNum,
       sessions,
       students,
-      currentTopic,
-      currentKeyKnowledge,
-      currentHomeworkBrief,
+      currentTopic: isMatchedPending && !sess?.lmsTopic ? "" : currentTopic,
+      currentKeyKnowledge: isMatchedPending ? [] : currentKeyKnowledge,
+      currentHomeworkBrief: isMatchedPending ? "" : currentHomeworkBrief,
       replaceDefaultHomework: effReplaceDefaultHomework || undefined,
       nextSessionTimeSlot: derivedNextTimeSlot || undefined,
       studyMaterialsUrl: courseMaterialsUrl,
       studyMaterialsLabel: courseMaterialsLabel,
       syllabusList,
+      classSyllabusOverrides,
+      templateMode: effTemplateMode,
+      includeParentQuestions: effParentQuestions,
+      includeStudentBookPages: effStudentBookPages,
       part2Text: activePart2,
       includeCheckpointSummary: effCheckpointSummary,
       includeGeneralUpdate: effGeneralUpdate,
@@ -3141,6 +3431,7 @@ export default function SessionCommentsPage() {
     currentKeyKnowledge,
     currentHomeworkBrief,
     syllabusList,
+    classSyllabusOverrides,
     classTimeSlot,
     listStudyMaterialsUrl,
     listStudyMaterialsLabel,
@@ -3150,6 +3441,9 @@ export default function SessionCommentsPage() {
     zaloIncludeSpckProgress,
     zaloIncludePart3Media,
     zaloReplaceDefaultHomework,
+    zaloTemplateMode,
+    zaloIncludeParentQuestions,
+    zaloIncludeStudentBookPages,
   ]);
 
   // Persist Zalo draft (broadcastText, part2Text, isManuallyEdited) per class + session after client mount
@@ -3239,6 +3533,8 @@ export default function SessionCommentsPage() {
           ...s,
           quickTags: newTags,
           inheritedFromSession: undefined,
+          quickTagsConfirmedToday: true,
+          isAutoDefaultTag: false,
           status: demotedStatus,
           contentHash: demotedStatus !== s.status ? undefined : s.contentHash,
         };
@@ -4440,6 +4736,9 @@ export default function SessionCommentsPage() {
           ...(prep.payloadItem.quickTags !== undefined
             ? { quickTags: prep.payloadItem.quickTags }
             : {}),
+          ...(prep.shouldAddDefaultTag
+            ? { isAutoDefaultTag: true, quickTagsConfirmedToday: false }
+            : {}),
           status: wasApprovedOrVerified ? "DRAFT" : s.status || "DRAFT",
           contentHash: wasApprovedOrVerified ? undefined : s.contentHash,
         };
@@ -5149,6 +5448,7 @@ export default function SessionCommentsPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          usePriorMemory: usePriorMemoryForAi,
           session: {
             classId: reqClassId,
             classCode: reqClassCode,
@@ -5156,6 +5456,7 @@ export default function SessionCommentsPage() {
             sessionNumber,
             topic: currentTopic,
             keyKnowledge: currentKeyKnowledge,
+            usePriorMemory: usePriorMemoryForAi,
           },
           students: eligibleStudents.map((s) => ({
             studentId: s.studentId,
@@ -5163,6 +5464,11 @@ export default function SessionCommentsPage() {
             isActive: s.isActive,
             attendanceStatus: s.attendanceStatus,
             quickTags: s.quickTags || [],
+            ...(s.inheritedFromSession ? { inheritedFromSession: s.inheritedFromSession } : {}),
+            ...(typeof s.quickTagsConfirmedToday === "boolean"
+              ? { quickTagsConfirmedToday: s.quickTagsConfirmedToday }
+              : {}),
+            ...(s.isAutoDefaultTag === true ? { isAutoDefaultTag: true } : {}),
             teacherNote: s.teacherNote || "",
             expectedRowVer: studentServerMetaRef.current[s.studentId]?.rowVer ?? 0,
             ...(s.checkpointData ? { checkpointData: s.checkpointData } : {}),
@@ -5330,6 +5636,7 @@ export default function SessionCommentsPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          usePriorMemory: usePriorMemoryForAi,
           session: {
             classId: reqClassId,
             classCode: reqClassCode,
@@ -5337,6 +5644,7 @@ export default function SessionCommentsPage() {
             sessionNumber,
             topic: currentTopic,
             keyKnowledge: currentKeyKnowledge,
+            usePriorMemory: usePriorMemoryForAi,
           },
           students: [
             {
@@ -5345,6 +5653,13 @@ export default function SessionCommentsPage() {
               isActive: freshStudent.isActive,
               attendanceStatus: freshStudent.attendanceStatus,
               quickTags: freshStudent.quickTags || [],
+              ...(freshStudent.inheritedFromSession
+                ? { inheritedFromSession: freshStudent.inheritedFromSession }
+                : {}),
+              ...(typeof freshStudent.quickTagsConfirmedToday === "boolean"
+                ? { quickTagsConfirmedToday: freshStudent.quickTagsConfirmedToday }
+                : {}),
+              ...(freshStudent.isAutoDefaultTag === true ? { isAutoDefaultTag: true } : {}),
               teacherNote: freshStudent.teacherNote || "",
               expectedRowVer: studentServerMetaRef.current[targetStudentId]?.rowVer ?? 0,
               ...(freshStudent.checkpointData
@@ -6742,13 +7057,22 @@ export default function SessionCommentsPage() {
     try {
       const normalizedClassId = classId.trim().toUpperCase();
       const normalizedClassCode = (classCode.trim() || classId.trim()).toUpperCase();
+      const saveScopeKey =
+        normalizedClassId && selectedSessionId
+          ? `${normalizedClassId}::${selectedSessionId.trim()}`
+          : "";
+      const allowVerifiedSlotTopic =
+        !isCurrentSyllabusPending ||
+        (saveScopeKey !== "" && topicManualEditScopeRef.current === saveScopeKey) ||
+        Boolean(String(activeSessionObj?.lmsTopic || "").trim());
       const reqBody: Record<string, any> = {
         classId: normalizedClassId,
         classCode: normalizedClassCode,
         sessionId: selectedSessionId,
-        topic: currentTopic,
-        keyKnowledge: currentKeyKnowledge,
-        homeworkBrief: currentHomeworkBrief,
+        ...(allowVerifiedSlotTopic ? { topic: currentTopic } : {}),
+        ...(!isCurrentSyllabusPending
+          ? { keyKnowledge: currentKeyKnowledge, homeworkBrief: currentHomeworkBrief }
+          : {}),
       };
       if (targetStudentId) {
         reqBody.studentId = targetStudentId;
@@ -7167,6 +7491,7 @@ export default function SessionCommentsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: "quick_fix",
+          usePriorMemory: usePriorMemoryForAi,
           session: {
             classId: reqClassId,
             classCode: reqClassCode,
@@ -7175,6 +7500,7 @@ export default function SessionCommentsPage() {
             topic: currentTopic,
             keyKnowledge: currentKeyKnowledge,
             isCheckpointSession: isCurrentSessionCheckpoint,
+            usePriorMemory: usePriorMemoryForAi,
           },
           student: {
             studentId: freshStu.studentId,
@@ -7716,6 +8042,143 @@ export default function SessionCommentsPage() {
       ? zaloIncludePart3Media
       : Boolean(effectiveStudyMaterialsUrl);
 
+  const verifiedSlideUrl = String(verifiedMatchedSyllabusSess?.slideUrl || "").trim();
+  const verifiedStudentBookUrl = String(verifiedMatchedCourse?.studentBookUrl || "").trim();
+  const verifiedReviewDocUrl = String(verifiedMatchedSyllabusSess?.reviewDocUrl || "").trim();
+  const verifiedReviewDocLabel = String(verifiedMatchedSyllabusSess?.reviewDocLabel || "").trim();
+  const verifiedBuildGuides = Array.isArray(verifiedMatchedSyllabusSess?.buildGuides)
+    ? verifiedMatchedSyllabusSess!.buildGuides.filter(
+        (g) => Boolean(g && typeof g.url === "string" && g.url.trim())
+      )
+    : [];
+  const hasVerifiedSessionResources = Boolean(
+    verifiedSlideUrl ||
+      verifiedStudentBookUrl ||
+      verifiedReviewDocUrl ||
+      verifiedBuildGuides.length > 0
+  );
+
+  const verifiedParentQuestionsList = Array.isArray(
+    verifiedMatchedSyllabusSess?.parentDiscussionQuestions
+  )
+    ? verifiedMatchedSyllabusSess!.parentDiscussionQuestions
+        .map((q) => String(q || "").trim())
+        .filter(Boolean)
+    : [];
+  const verifiedStudentBookPagesText = String(
+    verifiedMatchedSyllabusSess?.studentBookPages || ""
+  ).trim();
+  const hasConfirmedZaloPart2Btvn = Boolean(
+    zaloBtvnPart2Text.trim() ||
+      zaloBroadcastText.includes("📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:")
+  );
+
+  const needsLegoSyllabusSelection = Boolean(
+    normalizedActiveCode &&
+      !matchedCourseForActiveClass &&
+      (activeCourseResolution.status === "NEEDS_SELECTION" ||
+        matchedCourseResolutionFromApi?.status === "NEEDS_SELECTION")
+  );
+  const legoCandidateCourseCodes =
+    activeCourseResolution.candidateCourseCodes.length > 0
+      ? activeCourseResolution.candidateCourseCodes
+      : Array.isArray(matchedCourseResolutionFromApi?.candidateCourseCodes) &&
+          matchedCourseResolutionFromApi!.candidateCourseCodes.length > 0
+        ? matchedCourseResolutionFromApi!.candidateCourseCodes
+        : syllabusList
+            .filter((c) => isLegoRoboticsClassCodeSafe(c.courseCode))
+            .map((c) => c.courseCode);
+
+  const requestZaloTemplateChange = (label: string, applyFn: () => void) => {
+    if (isZaloManuallyEditedRef.current) {
+      setPendingZaloTemplateChange({
+        label,
+        apply: () => {
+          restoredManualLockRef.current = "";
+          setIsZaloManuallyEdited(false);
+          applyFn();
+          setPendingZaloTemplateChange(null);
+        },
+      });
+      return;
+    }
+    setPendingZaloTemplateChange(null);
+    applyFn();
+  };
+
+  const handleCopyZaloRich = async () => {
+    setIsZaloCopyMenuOpen(false);
+    const res = await safeCopyZaloToClipboard(zaloBroadcastText, "rich");
+    if (res.ok && res.actualMode === "rich") {
+      setCopiedZalo(true);
+      setTimeout(() => setCopiedZalo(false), 2000);
+      setZaloCopyNotice({
+        type: "success",
+        text: "🎨 Đã sao chép Zalo có màu (dán trực tiếp vào Zalo PC giữ màu nổi bật).",
+      });
+      return;
+    }
+    if (res.ok && res.fallbackUsed) {
+      setCopiedZalo(true);
+      setTimeout(() => setCopiedZalo(false), 2000);
+      setZaloCopyNotice({
+        type: "warning",
+        text: `⚠️ Trình duyệt không hỗ trợ copy màu HTML — đã tự chuyển sang copy văn bản thuần.${
+          res.error ? ` (${res.error})` : ""
+        }`,
+      });
+      return;
+    }
+    setCopiedZalo(false);
+    setZaloCopyNotice({
+      type: "error",
+      text: `❌ Không thể sao chép vào Clipboard: ${res.error || "Trình duyệt từ chối quyền."}`,
+    });
+  };
+
+  const handleCopyZaloNewHomeworkOnly = async () => {
+    setIsZaloCopyMenuOpen(false);
+    const extracted = safeExtractZaloNewHomeworkOnly(zaloBroadcastText);
+    if (extracted.ok && !extracted.ambiguous && extracted.text) {
+      setPendingZaloExtractReview(null);
+      const ok = await copyToClipboard(extracted.text);
+      if (ok) {
+        setZaloCopyNotice({
+          type: "success",
+          text: "📝 Đã sao chép riêng mục Bài tập mới & hạn nộp (tuyệt đối không kèm tên HS BTVN cũ).",
+        });
+      }
+      return;
+    }
+    if (extracted.ambiguous) {
+      setPendingZaloExtractReview({
+        mode: "new_homework",
+        text: extracted.text || "",
+        ambiguous: true,
+        reason:
+          extracted.reason ||
+          "Tiêu đề mục bài tập mới có thể đã bị sửa tay. Vui lòng kiểm tra kỹ trước khi sao chép.",
+      });
+      return;
+    }
+    setZaloCopyNotice({
+      type: "warning",
+      text: extracted.reason || "Thông báo hiện tại không có mục Bài tập mới để tách.",
+    });
+  };
+
+  const handleOpenCopyWithOldBtvnReview = () => {
+    setIsZaloCopyMenuOpen(false);
+    const part2Res = safeExtractZaloOldBtvnStatusOnly(zaloBroadcastText);
+    const previewPart2 = part2Res.ok && part2Res.text ? part2Res.text : zaloBtvnPart2Text.trim();
+    setPendingZaloExtractReview({
+      mode: "old_btvn",
+      text: previewPart2 || zaloBroadcastText,
+      ambiguous: Boolean(part2Res.ambiguous && !previewPart2),
+      reason: part2Res.reason,
+    });
+  };
+
   return (
     <div className="space-y-6">
       <div className="space-y-4">
@@ -7883,6 +8346,15 @@ export default function SessionCommentsPage() {
                   [Checkpoint]
                 </span>
               )}
+              {isCurrentSyllabusPending && (
+                <span
+                  data-testid="syllabus-pending-verification-badge"
+                  title="Giáo trình này đang ở trạng thái chờ xác minh — Bot không tự điền hay đẩy khung nội dung chưa xác minh lên LMS/Zalo."
+                  className="px-2 py-0.5 rounded-md border-2 border-[#0f172a] dark:border-amber-400 bg-amber-200 text-amber-950 dark:bg-amber-950 dark:text-amber-100 text-[11px] font-black shrink-0"
+                >
+                  ⏳ Chờ xác minh giáo trình
+                </span>
+              )}
               {currentTopic.trim() && (
                 <span
                   className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate"
@@ -7954,9 +8426,20 @@ export default function SessionCommentsPage() {
 
             <div className="md:col-span-2">
               <div className="min-h-[28px] flex items-center justify-between gap-2 mb-1.5">
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                  Chủ đề buổi học
-                </label>
+                <div className="flex items-center flex-wrap gap-2">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                    Chủ đề buổi học
+                  </label>
+                  {isCurrentSyllabusPending && (
+                    <span
+                      data-testid="syllabus-pending-verification-badge"
+                      title="Giáo trình này đang ở trạng thái chờ xác minh — Bot không tự điền hay đẩy khung nội dung chưa xác minh lên LMS/Zalo."
+                      className="px-2 py-0.5 rounded-md border-2 border-[#0f172a] dark:border-amber-400 bg-amber-200 text-amber-950 dark:bg-amber-950 dark:text-amber-100 text-[11px] font-black"
+                    >
+                      ⏳ Chờ xác minh giáo trình
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
                   data-testid="toggle-session-panel-btn"
@@ -7976,6 +8459,39 @@ export default function SessionCommentsPage() {
                 className="w-full bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-slate-600 rounded-xl px-3 py-2 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
                 placeholder="Chủ đề buổi học hôm nay..."
               />
+              {needsLegoSyllabusSelection && (
+                <div
+                  data-testid="lego-syllabus-override-picker"
+                  className="mt-2 px-3 py-2 rounded-xl border-2 border-[#0f172a] dark:border-amber-400 bg-amber-100 text-[#0f172a] dark:bg-amber-950/80 dark:text-amber-100 text-xs flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="font-black">
+                    🧩 Chọn giáo trình LEGO cho {normalizedActiveCode}:
+                  </span>
+                  <select
+                    data-testid="lego-syllabus-override-select"
+                    aria-label={`Chọn giáo trình LEGO cho lớp ${normalizedActiveCode}`}
+                    value={classSyllabusOverrides[normalizedActiveCode] || ""}
+                    disabled={isSavingSyllabusOverride}
+                    onChange={(e) => {
+                      void handleSelectClassSyllabusOverride(e.target.value);
+                    }}
+                    className="bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-500 rounded-lg px-2.5 py-1 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    <option value="">-- Chọn cấp độ LEGO --</option>
+                    {legoCandidateCourseCodes.map((code) => {
+                      const found = syllabusList.find(
+                        (c) => String(c.courseCode || "").toUpperCase() === code.toUpperCase()
+                      );
+                      return (
+                        <option key={code} value={code}>
+                          {code}
+                          {found?.courseName ? ` — ${found.courseName}` : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
               {sessionSummaryQc && sessionSummaryQc.hasWarning && (
                 <div
                   data-testid="session-summary-qc-warning"
@@ -7995,20 +8511,131 @@ export default function SessionCommentsPage() {
                   ))}
                 </div>
               )}
-              {currentKeyKnowledge.length > 0 && (
-                <details className="neo-details-bar mt-2.5 px-3 py-2 rounded-xl text-xs">
+              {(currentKeyKnowledge.length > 0 ||
+                hasVerifiedSessionResources ||
+                activeCourseResolution.matchedBy === "override") && (
+                <details
+                  data-testid="session-syllabus-details-bar"
+                  className="neo-details-bar mt-2.5 px-3 py-2 rounded-xl text-xs"
+                >
                   <summary className="font-extrabold cursor-pointer select-none flex items-center justify-between gap-2">
                     <span>
-                      📚 Nội dung buổi {activeSessionNumber} &amp; BTVN ({currentKeyKnowledge.length} ý)
+                      📚 Nội dung buổi {activeSessionNumber} &amp; Học liệu
+                      {currentKeyKnowledge.length > 0 ? ` (${currentKeyKnowledge.length} ý)` : ""}
                     </span>
                     <span className="text-[11px] font-bold opacity-80">Xem chi tiết ▾</span>
                   </summary>
-                  <div className="mt-2 pt-2 border-t border-amber-500/30 space-y-1">
-                    <ul className="list-disc list-inside space-y-0.5">
-                      {currentKeyKnowledge.map((item, idx) => (
-                        <li key={idx}>{item}</li>
-                      ))}
-                    </ul>
+                  <div className="mt-2 pt-2 border-t border-amber-500/30 space-y-2">
+                    {hasVerifiedSessionResources && (
+                      <div
+                        data-testid="session-verified-resources-bar"
+                        className="flex flex-wrap items-center gap-1.5"
+                      >
+                        {verifiedSlideUrl && (
+                          <button
+                            type="button"
+                            data-testid="session-resource-slide-btn"
+                            onClick={() =>
+                              setQrModalTarget({
+                                url: verifiedSlideUrl,
+                                title: `Slide bài giảng — Buổi ${activeSessionNumber}`,
+                                subtitle: verifiedMatchedCourse?.courseCode,
+                              })
+                            }
+                            className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-extrabold cursor-pointer"
+                            title="Mở Slide hoặc quét mã QR cục bộ"
+                          >
+                            🎞 Slide
+                          </button>
+                        )}
+                        {verifiedStudentBookUrl && (
+                          <button
+                            type="button"
+                            data-testid="session-resource-studentbook-btn"
+                            onClick={() =>
+                              setQrModalTarget({
+                                url: verifiedStudentBookUrl,
+                                title:
+                                  verifiedMatchedCourse?.studentBookLabel ||
+                                  `StudentBook — ${verifiedMatchedCourse?.courseCode || ""}`,
+                                subtitle: verifiedStudentBookPagesText || undefined,
+                              })
+                            }
+                            className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-extrabold cursor-pointer"
+                            title="Mở StudentBook hoặc quét mã QR cục bộ"
+                          >
+                            📘 StudentBook
+                          </button>
+                        )}
+                        {verifiedReviewDocUrl && (
+                          <button
+                            type="button"
+                            data-testid="session-resource-review-btn"
+                            onClick={() =>
+                              setQrModalTarget({
+                                url: verifiedReviewDocUrl,
+                                title:
+                                  verifiedReviewDocLabel ||
+                                  `Tài liệu ôn tập — Buổi ${activeSessionNumber}`,
+                                subtitle: verifiedMatchedCourse?.courseCode,
+                              })
+                            }
+                            className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-extrabold cursor-pointer"
+                            title="Mở tài liệu ôn tập hoặc quét mã QR cục bộ"
+                          >
+                            📄 Ôn tập
+                          </button>
+                        )}
+                        {verifiedBuildGuides.map((guide, gIdx) => (
+                          <button
+                            key={`${guide.url}-${gIdx}`}
+                            type="button"
+                            data-testid={
+                              gIdx === 0
+                                ? "session-resource-qr-build-btn"
+                                : `session-resource-qr-build-btn-${gIdx}`
+                            }
+                            onClick={() =>
+                              setQrModalTarget({
+                                url: guide.url,
+                                title: guide.title || `Hướng dẫn lắp ráp — B${activeSessionNumber}`,
+                                subtitle: verifiedMatchedCourse?.courseCode,
+                              })
+                            }
+                            className="neo-btn-yellow mindx-dark-keep px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer"
+                            title={`Mở mã QR hướng dẫn lắp ráp: ${guide.title || guide.url}`}
+                          >
+                            📱 {verifiedBuildGuides.length > 1 && guide.title ? `QR: ${guide.title}` : "QR Lắp ráp"}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {activeCourseResolution.matchedBy === "override" &&
+                      matchedCourseForActiveClass && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
+                          <span>
+                            🔗 Giáo trình gắn thủ công:{" "}
+                            <strong>{matchedCourseForActiveClass.courseCode}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isSavingSyllabusOverride}
+                            onClick={() => {
+                              void handleSelectClassSyllabusOverride("");
+                            }}
+                            className="neo-btn-neutral px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                          >
+                            Đổi giáo trình
+                          </button>
+                        </div>
+                      )}
+                    {currentKeyKnowledge.length > 0 && (
+                      <ul className="list-disc list-inside space-y-0.5">
+                        {currentKeyKnowledge.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
                     {currentHomeworkBrief && (
                       <div className="pt-1">
                         <span className="font-bold">BTVN:</span> {currentHomeworkBrief}
@@ -8189,6 +8816,20 @@ export default function SessionCommentsPage() {
           </button>
 
           <button
+            type="button"
+            data-testid="toggle-prior-memory-btn"
+            aria-pressed={usePriorMemoryForAi}
+            onClick={() => setUsePriorMemoryForAi((prev) => !prev)}
+            disabled={isGeneratingAi || isApplyingClassroomLogs || isSyncingCheckpoint}
+            className={`${
+              usePriorMemoryForAi ? "neo-btn-yellow mindx-dark-keep" : "neo-btn-neutral"
+            } flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 text-xs font-extrabold cursor-pointer`}
+            title="Tùy chọn (mặc định tắt): gửi trích lược nhận xét đã duyệt/lưu LMS các buổi trước để AI viết liền mạch hơn; không lặp lỗi cũ và không thay thế quan sát buổi hôm nay"
+          >
+            <span>{usePriorMemoryForAi ? "✓ 🧠 Nhớ buổi trước" : "🧠 Nhớ buổi trước"}</span>
+          </button>
+
+          <button
             onClick={() => handleGenerateAi()}
             disabled={
               isGeneratingAi || isApplyingClassroomLogs || isSyncingCheckpoint || students.length === 0
@@ -8302,13 +8943,30 @@ export default function SessionCommentsPage() {
                     >
                       {/* Name & Attendance (3.6: No STT column, no studentId subtext) */}
                       <td className="px-4 py-4">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-white">{student.fullName}</span>
-                          {!student.isActive && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-400 border border-slate-700">
-                              Nghỉ/Bảo lưu
-                            </span>
-                          )}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-bold text-white truncate">{student.fullName}</span>
+                            {!student.isActive && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-400 border border-slate-700 shrink-0">
+                                Nghỉ/Bảo lưu
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`open-student-progress-${student.studentId}`}
+                            title="Xem Hồ sơ tiến độ 14 buổi"
+                            aria-label={`Xem Hồ sơ tiến độ 14 buổi của ${student.fullName}`}
+                            onClick={() =>
+                              setProgressDrawerTarget({
+                                studentId: student.studentId,
+                                fullName: student.fullName,
+                              })
+                            }
+                            className="neo-btn-neutral w-7 h-7 rounded-lg inline-flex items-center justify-center text-xs shrink-0 cursor-pointer"
+                          >
+                            📊
+                          </button>
                         </div>
                         <div className="mt-2 flex items-center gap-1.5">
                           <button
@@ -9332,11 +9990,117 @@ export default function SessionCommentsPage() {
               </button>
             )}
 
+            {/* Flexible Templates: Session 1 Opening, Verified Parent Questions & Opt-in StudentBook Pages */}
+            {activeSessionNumber === 1 && (
+              <button
+                type="button"
+                data-testid="toggle-zalo-opening-b1-btn"
+                aria-pressed={zaloTemplateMode === "opening_b1"}
+                onClick={() => {
+                  const nextMode: ZaloBroadcastTemplateMode =
+                    zaloTemplateMode === "opening_b1" ? "standard" : "opening_b1";
+                  requestZaloTemplateChange(
+                    nextMode === "opening_b1" ? "Mẫu Khai giảng Buổi 1" : "Mẫu Tổng kết chuẩn",
+                    () => {
+                      setZaloTemplateMode(nextMode);
+                      setZaloBroadcastText(
+                        buildAutoZaloBroadcastText(undefined, { templateMode: nextMode })
+                      );
+                    }
+                  );
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border-2 text-xs font-extrabold transition cursor-pointer ${
+                  zaloTemplateMode === "opening_b1"
+                    ? "neo-btn-yellow mindx-dark-keep"
+                    : "neo-btn-neutral"
+                }`}
+                title="Chuyển giữa mẫu Chào mừng Khai giảng Buổi 1 và mẫu Tổng kết buổi học chuẩn"
+              >
+                {zaloTemplateMode === "opening_b1" ? "✓ 🎉 Mẫu Khai giảng" : "🎉 Mẫu Khai giảng"}
+              </button>
+            )}
+
+            {!isCurrentSyllabusPending && verifiedParentQuestionsList.length > 0 && (
+              <button
+                type="button"
+                data-testid="toggle-zalo-parent-questions-btn"
+                aria-pressed={zaloIncludeParentQuestions}
+                onClick={() => {
+                  const nextVal = !zaloIncludeParentQuestions;
+                  requestZaloTemplateChange(
+                    nextVal ? "thêm Câu hỏi gợi ý phụ huynh" : "ẩn Câu hỏi gợi ý phụ huynh",
+                    () => {
+                      setZaloIncludeParentQuestions(nextVal);
+                      setZaloBroadcastText(
+                        buildAutoZaloBroadcastText(undefined, {
+                          includeParentQuestions: nextVal,
+                        })
+                      );
+                    }
+                  );
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border-2 text-xs font-extrabold transition cursor-pointer ${
+                  zaloIncludeParentQuestions
+                    ? "neo-btn-yellow mindx-dark-keep"
+                    : "neo-btn-neutral"
+                }`}
+                title="Bật/tắt mục Gợi ý ba mẹ trò chuyện cùng con từ giáo trình đã xác minh"
+              >
+                {zaloIncludeParentQuestions ? "✓ 💬 Câu hỏi PH" : "💬 Câu hỏi PH"}
+              </button>
+            )}
+
+            {!isCurrentSyllabusPending && Boolean(verifiedStudentBookPagesText) && (
+              <button
+                type="button"
+                data-testid="toggle-zalo-studentbook-pages-btn"
+                aria-pressed={zaloIncludeStudentBookPages}
+                onClick={() => {
+                  const nextVal = !zaloIncludeStudentBookPages;
+                  requestZaloTemplateChange(
+                    nextVal ? "thêm Trang StudentBook" : "ẩn Trang StudentBook",
+                    () => {
+                      setZaloIncludeStudentBookPages(nextVal);
+                      setZaloBroadcastText(
+                        buildAutoZaloBroadcastText(undefined, {
+                          includeStudentBookPages: nextVal,
+                        })
+                      );
+                    }
+                  );
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border-2 text-xs font-extrabold transition cursor-pointer ${
+                  zaloIncludeStudentBookPages
+                    ? "neo-btn-yellow mindx-dark-keep"
+                    : "neo-btn-neutral"
+                }`}
+                title={`Tùy chọn (mặc định tắt): chèn ghi chú trang StudentBook (${verifiedStudentBookPagesText})`}
+              >
+                {zaloIncludeStudentBookPages ? "✓ 📘 Trang StudentBook" : "📘 Trang StudentBook"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="toggle-zalo-color-preview-btn"
+              aria-pressed={showZaloColorPreview}
+              onClick={() => setShowZaloColorPreview((prev) => !prev)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                showZaloColorPreview ? "neo-btn-yellow mindx-dark-keep" : "neo-btn-neutral"
+              }`}
+              title="Xem trước bố cục màu chuẩn WCAG AA khi dán Zalo PC (mặc định tắt)"
+            >
+              {showZaloColorPreview ? "✓ 👁 Xem màu" : "👁 Xem màu"}
+            </button>
+
             <button
               type="button"
               data-testid="reset-zalo-template-btn"
               onClick={() => {
                 restoredManualLockRef.current = "";
+                setPendingZaloTemplateChange(null);
+                setPendingZaloExtractReview(null);
+                setZaloCopyNotice(null);
                 const hadStaleWarning = Boolean(btvnStaleCopyWarning);
                 if (hadStaleWarning) {
                   setZaloBtvnPart2Text("");
@@ -9352,17 +10116,75 @@ export default function SessionCommentsPage() {
               ↺ Đặt lại mẫu
             </button>
 
-            <button
-              type="button"
-              data-testid="copy-zalo-btn"
-              onClick={() => {
-                void copyToClipboard(zaloBroadcastText);
-              }}
-              className="neo-btn-emerald flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-black cursor-pointer mindx-dark-keep"
-            >
-              {copiedZalo ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              {copiedZalo ? "Đã sao chép!" : "Copy Zalo"}
-            </button>
+            <div className="relative inline-flex items-stretch">
+              <button
+                type="button"
+                data-testid="copy-zalo-btn"
+                onClick={() => {
+                  setIsZaloCopyMenuOpen(false);
+                  setZaloCopyNotice(null);
+                  void copyToClipboard(zaloBroadcastText);
+                }}
+                className="neo-btn-emerald flex items-center gap-1.5 px-3.5 py-2 rounded-l-lg text-xs font-black cursor-pointer mindx-dark-keep"
+                title="Sao chép văn bản thuần để dán vào Zalo"
+              >
+                {copiedZalo ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedZalo ? "Đã sao chép!" : "Copy Zalo"}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="copy-zalo-menu-toggle"
+                aria-expanded={isZaloCopyMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Tùy chọn sao chép Zalo nâng cao"
+                title="Tùy chọn copy có màu hoặc tách riêng bài tập mới"
+                onClick={() => setIsZaloCopyMenuOpen((prev) => !prev)}
+                className="neo-btn-emerald px-2.5 py-2 rounded-r-lg border-l-2 border-[#0f172a] text-xs font-black cursor-pointer mindx-dark-keep"
+              >
+                ▾
+              </button>
+              {isZaloCopyMenuOpen && (
+                <div
+                  role="menu"
+                  data-testid="copy-zalo-menu"
+                  className="absolute right-0 top-full mt-1.5 z-30 w-64 rounded-xl bg-white text-[#0f172a] border-2 border-[#0f172a] shadow-[3px_3px_0px_#0f172a] dark:bg-[#141f38] dark:text-[#f8fafc] dark:border-slate-500 dark:shadow-[3px_3px_0px_#020617] p-1.5 space-y-1"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="copy-zalo-rich-btn"
+                    onClick={() => {
+                      void handleCopyZaloRich();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-extrabold hover:bg-amber-100 dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    🎨 Copy Zalo (Có màu)
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="copy-zalo-homework-only-btn"
+                    onClick={() => {
+                      void handleCopyZaloNewHomeworkOnly();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-extrabold hover:bg-amber-100 dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    📝 Copy bài mới &amp; hạn nộp
+                  </button>
+                  {hasConfirmedZaloPart2Btvn && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="copy-zalo-with-btvn-btn"
+                      onClick={handleOpenCopyWithOldBtvnReview}
+                      className="w-full text-left px-3 py-2 rounded-lg text-xs font-extrabold hover:bg-amber-100 dark:hover:bg-slate-700 cursor-pointer"
+                    >
+                      📊 Copy kèm tình trạng BTVN cũ
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -9538,6 +10360,146 @@ export default function SessionCommentsPage() {
           >
             <span>{btvnStaleCopyWarning}</span>
           </div>
+        )}
+
+        {zaloCopyNotice && (
+          <div
+            data-testid="zalo-copy-status-banner"
+            role="status"
+            className={`rounded-xl border-2 px-3.5 py-2 text-xs font-bold flex items-center justify-between gap-2 ${
+              zaloCopyNotice.type === "success"
+                ? "border-emerald-700 bg-emerald-100 text-emerald-950 dark:bg-emerald-950/70 dark:text-emerald-100 dark:border-emerald-400"
+                : zaloCopyNotice.type === "error"
+                  ? "border-rose-700 bg-rose-100 text-rose-950 dark:bg-rose-950/70 dark:text-rose-100 dark:border-rose-400"
+                  : "border-amber-600 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400"
+            }`}
+          >
+            <span>{zaloCopyNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setZaloCopyNotice(null)}
+              className="px-2 py-0.5 rounded font-black cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {pendingZaloTemplateChange && (
+          <div
+            data-testid="zalo-manual-edit-confirm-bar"
+            role="alert"
+            className="rounded-xl border-2 border-[#0f172a] dark:border-amber-400 bg-amber-100 text-amber-950 dark:bg-amber-950/80 dark:text-amber-100 px-3.5 py-2.5 text-xs font-bold flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              ⚠️ Bạn đang có nội dung Zalo sửa tay. Chuyển sang{" "}
+              <strong>{pendingZaloTemplateChange.label}</strong> sẽ tạo lại bản tự động — xác nhận thay thế?
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="zalo-manual-edit-confirm-yes"
+                onClick={() => pendingZaloTemplateChange.apply()}
+                className="neo-btn-yellow mindx-dark-keep px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer"
+              >
+                ✓ Áp dụng mẫu mới
+              </button>
+              <button
+                type="button"
+                data-testid="zalo-manual-edit-confirm-no"
+                onClick={() => setPendingZaloTemplateChange(null)}
+                className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-extrabold cursor-pointer"
+              >
+                Giữ bản sửa tay
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingZaloExtractReview && (
+          <div
+            data-testid="zalo-extract-review-bar"
+            role="alert"
+            className="rounded-xl border-2 border-[#0f172a] dark:border-amber-400 bg-amber-100 text-amber-950 dark:bg-amber-950/80 dark:text-amber-100 p-3 text-xs space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-black">
+                {pendingZaloExtractReview.mode === "new_homework"
+                  ? "⚠️ Cần kiểm tra mục Bài tập mới trước khi sao chép"
+                  : "📊 Xác nhận sao chép thông báo kèm Phần 2 (Tình trạng BTVN cũ)"}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPendingZaloExtractReview(null)}
+                className="neo-btn-neutral px-2 py-0.5 rounded text-xs font-black cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            {pendingZaloExtractReview.reason && (
+              <div className="font-bold">{pendingZaloExtractReview.reason}</div>
+            )}
+            {pendingZaloExtractReview.text && (
+              <pre className="whitespace-pre-wrap font-sans text-xs rounded-lg bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-600 p-2.5 max-h-40 overflow-y-auto">
+                {pendingZaloExtractReview.text}
+              </pre>
+            )}
+            {pendingZaloExtractReview.mode === "old_btvn" && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="zalo-extract-confirm-copy-full-btn"
+                  onClick={() => {
+                    setPendingZaloExtractReview(null);
+                    void copyToClipboard(zaloBroadcastText).then((ok) => {
+                      if (ok) {
+                        setZaloCopyNotice({
+                          type: "success",
+                          text: "📊 Đã xác nhận sao chép toàn bộ thông báo kèm tình trạng BTVN cũ.",
+                        });
+                      }
+                    });
+                  }}
+                  className="neo-btn-emerald mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-black cursor-pointer"
+                >
+                  ✓ Xác nhận copy kèm BTVN cũ
+                </button>
+                {pendingZaloExtractReview.text &&
+                  pendingZaloExtractReview.text !== zaloBroadcastText && (
+                    <button
+                      type="button"
+                      data-testid="zalo-extract-confirm-copy-part2-only-btn"
+                      onClick={() => {
+                        const part2Only = pendingZaloExtractReview.text;
+                        setPendingZaloExtractReview(null);
+                        void copyToClipboard(part2Only).then((ok) => {
+                          if (ok) {
+                            setZaloCopyNotice({
+                              type: "success",
+                              text: "📊 Đã sao chép riêng Phần 2 (Tình trạng BTVN cũ).",
+                            });
+                          }
+                        });
+                      }}
+                      className="neo-btn-neutral px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer"
+                    >
+                      Chỉ copy Phần 2 BTVN
+                    </button>
+                  )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {showZaloColorPreview && (
+          <div
+            data-testid="zalo-rich-color-preview"
+            aria-label="Xem trước tin nhắn Zalo có màu"
+            className="mindx-dark-keep rounded-xl bg-white text-[#1e293b] border-2 border-[#0f172a] dark:border-slate-500 shadow-[3px_3px_0px_#0f172a] p-4 max-h-96 overflow-y-auto"
+            dangerouslySetInnerHTML={{
+              __html: safeConvertZaloTextToRichHtml(zaloBroadcastText),
+            }}
+          />
         )}
 
         <div className="relative">
@@ -10009,6 +10971,22 @@ export default function SessionCommentsPage() {
           </div>
         </div>
       )}
+      <SyllabusQrModal
+        open={Boolean(qrModalTarget)}
+        onClose={() => setQrModalTarget(null)}
+        url={qrModalTarget?.url || ""}
+        title={qrModalTarget?.title || ""}
+        subtitle={qrModalTarget?.subtitle}
+      />
+
+      <StudentProgressDrawer
+        open={Boolean(progressDrawerTarget)}
+        onClose={() => setProgressDrawerTarget(null)}
+        classId={normalizedActiveCode}
+        studentId={progressDrawerTarget?.studentId || ""}
+        studentName={progressDrawerTarget?.fullName || ""}
+        upToSessionNumber={activeSessionNumber || 1}
+      />
       </div>
     </div>
   );

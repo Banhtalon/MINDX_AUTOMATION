@@ -1,5 +1,38 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.75] - 2026-12-30
+
+> **Kho 27 Giáo Trình LEGO ROB4, Zalo Chuẩn Màu & Mẫu Linh Hoạt, Hồ Sơ Tiến Độ 14 Buổi Chỉ-Đọc & AI Nhớ Buổi Trước Opt-In — Đạt Kiểm Định Đối Kháng Độc Lập `Gemini Carbon (High)` 2 Vòng (`#16 → #21`, đóng sạch `6/6` phát hiện `3` P1 + `3` P2 RED → GREEN, `VERDICT: GO`, `0` lỗi P0/P1/P2/P3 mở); `tsc --noEmit --incremental false` `0` lỗi, Isolated `next build --webpack` PASS (`70/70` trang tĩnh + `87` API routes, `32` bảng SQLite, `27` khóa học, `0` `ROBOGEN`), `24/24` kiểm thử mới (`test-v3975-zalo-syllabus-progress.ts`) + `23/23` bộ hồi quy PASS, `test-local-qr-and-version-v3930.ts` PASS (`v3.9.75`), `release-gate-verify.ts --scope external --live` đạt `VERDICT: GO` (exit 0 — `11/11` tệp dữ liệu thật bảo toàn `100%` SHA-256 kể cả `.db-shm`).**
+
+### 1. Kho 27 Giáo Trình, Khảo Sát LMS LEGO ROB4 & Chặn Rò Nội Dung Chưa Xác Minh
+- **Giáo trình & Nối khóa (`data/config/courses_syllabus.json`, `src/lib/curriculum/course-progression.ts`, `src/lib/db/json-config.ts`, `src/app/api/config/route.ts`, `src/app/syllabus-config/page.tsx`, `src/components/syllabus-qr-modal.tsx`):**
+  - Bảo toàn nguyên vẹn `24` khóa học cũ và bổ sung đúng `3` khóa LEGO `ROB4B`, `ROB4A`, `ROB4I` (`14` buổi/khóa, `checkpointSessions: [5, 9]`, `contentStatus: "PENDING_VERIFICATION"`, không thêm `ROBOGEN`).
+  - Tách 2 bước nhận diện: `VT-KIND-ROB4B04 → ROB4B` (LEGO, 7 `[ĐNL]`, B5/9), `VT-KIRO01 → NEEDS_SELECTION` (hiển thị bộ chọn nhanh trong `/session-comments` lưu vào `class_syllabus_overrides.json` không sửa mã lớp LMS), `VT-ROG01 → UNMATCHED`.
+  - Hỗ trợ `slideUrl`, `studentBookUrl`, `reviewDocUrl`, `buildGuides`, `parentDiscussionQuestions`, `studentBookPages`, hiển thị bộ lọc 27 khóa + nút xem mã QR 100% offline (`LocalQrCode`) trên `/syllabus-config` và thanh chi tiết thu gọn trên `/session-comments`.
+- **Tương thích LMS LEGO `checkpointSessions: []` & Khóa fail-closed nội dung chưa xác minh (`checkpoint-column-resolver.ts`, `lms-write-client.ts`, `save-comments.ts`, `sync-class.ts`, `session-comments/list/route.ts`, `save-lms/route.ts`, `classroom-server-helpers.ts`):**
+  - `checkpoint-column-resolver.ts` trả đúng `5 & 9` cho LEGO/Coding và `4 & 8` cho VEX; cả `uploadSessionCommentsViaApi` và `CommentSaver` ghi trơn tru `7` `[ĐNL]` `RATE` + `CONTENT` + Read-after-Write cho lớp LEGO thật có `courseProcess.checkpointSessions = []` và `checkpointGradeTrees = []` mà không ép `slotType: "CheckPoint"` hay vùng `CHECKPOINT` LT/TH.
+  - Khóa fail-closed `UNVERIFIED_SYLLABUS_CONTENT_BLOCKED` trên `save-lms`, `uploadSessionCommentsViaApi` và `CommentSaver` (bắt cả khung đã bỏ nhãn `(Chờ xác minh)`, ứng viên LEGO chưa chọn và cụm giữ chỗ khi `course === null`, ném nguyên `ConfigFileCorruptError` nếu tệp cấu hình hỏng), đồng thời lọc sạch chủ đề `PENDING_VERIFICATION` ở `sync-class.ts`, `list/route.ts` (trên đủ 14 buổi), `classroom-server-helpers.ts`, `zalo-summary.ts`, `student-progress-service.ts` và `comment-generator.ts`.
+
+### 2. Zalo Chuẩn Màu, Mẫu Linh Hoạt & Tách Bài Mới Fail-Closed
+- **Động cơ Zalo (`src/lib/zalo/zalo-rich-text.ts`, `src/lib/zalo/zalo-summary.ts`, `src/app/session-comments/page.tsx`):**
+  - Giữ nút chính `📋 Copy Zalo` (Plain Text mặc định) kèm menu thả gọn: `🎨 Copy Zalo (Có màu)` (WCAG AA `#c2410c` / `#dc2626` / `#1d4ed8` / `#15803d` / `#1e293b`, thoát HTML chống XSS, bảo toàn `*.py`/`a * b`/`x ** 2`/`__init__`/URL, báo rõ kết quả HTML/fallback), `📝 Copy bài mới & hạn nộp` (`extractZaloNewHomeworkOnly` fail-closed tuyệt đối không lộ tên học sinh Phần 2 kể cả khi sửa tiêu đề hay có dòng lạ sau `⏰ Hạn nộp:`), `📊 Copy kèm tình trạng BTVN cũ`.
+  - Bổ sung nút xem trước màu nền giấy Zalo `👁 Xem màu` (mặc định tắt, sắc nét Sáng/Tối), nút `🎉 Mẫu Khai giảng` (chỉ Buổi 1), `💬 Câu hỏi PH`, `📘 Trang StudentBook` (opt-in mặc định tắt) và thanh xác nhận không ghi đè im lặng khi giáo viên đã sửa tay nội dung Zalo.
+
+### 3. Hồ Sơ Tiến Độ 14 Buổi Chỉ-Đọc & Tóm Tắt AI Cô Lập Theo Giáo Viên
+- **Dịch vụ & API (`src/lib/comments/student-progress-service.ts`, `src/app/api/student-progress/route.ts`, `src/app/api/student-progress/ai-summary/route.ts`, `src/lib/db/sqlite.ts` bảng `student_progress_ai_summaries`, `src/components/student-progress-drawer.tsx`, `/session-comments`, `/classroom-manager`):**
+  - Mở bảng trượt `StudentProgressDrawer` từ nút `📊` bên cạnh tên học viên hoàn toàn chỉ-đọc (`0` AI, `0` ghi LMS, đọc Buổi 14 qua `session14EvalRepo.findOne` tạo `0` dòng), tôn trọng `teacherScopeKey` (tách tài khoản GV, `SUBSTITUTE`, `TRANSFERRED_OUT`, xoay vòng GV), cắt đúng mốc `upToSessionNumber` trên cả timeline và tổng quan, trung thực 5 trạng thái điểm danh / 4 trạng thái BTVN / khử trùng lặp lỗi 2 nguồn và kiểm tra `assertPathAllowed` trên toàn bộ tệp đọc.
+  - `POST /api/student-progress/ai-summary` chỉ gọi Gemini khi giáo viên chủ động bấm, tái ẩn danh PII trên bản trích chỉnh sửa trước khi gọi AI, cô lập cache theo `teacherScopeKey` và trả `409 STALE_PROGRESS_DATA` (`0` ghi cache) nếu DB đổi giữa chừng.
+
+### 4. AI Nhớ Buổi Trước Opt-In (`usePriorMemory` Mặc Định Tắt) & Lá Chắn Chống Lệch Sự Thật
+- **Generator & QC Guard (`src/lib/gemini/comment-generator.ts`, `src/lib/comments/comment-qc-guard.ts`, `src/app/api/session-comments/generate-ai/route.ts`):**
+  - Thêm công tắc `🧠 Nhớ buổi trước` mặc định TẮT (`false`) trên `/session-comments` và API: khi tắt giữ nguyên `100%` luồng cũ (thẻ kế thừa và nút 1 chạm `Có mặt cả lớp` chạy bình thường); khi bật chặn thẻ kế thừa/mặc định chưa xác nhận hôm nay (`INSUFFICIENT_INFO`, vẫn giữ `hasCpEvidence` ở Checkpoint) và chỉ truyền ngữ cảnh xác minh rút gọn đã ẩn danh.
+  - Áp dụng `validateMemoryCommentAgainstTodayEvidence` trước khi lưu SQLite trên đủ 3 luồng (lô, soạn lại 1 bạn, `quick_fix`): chặn lặp lỗi cũ ở cả 3 mục (bao gồm `- **Lời khuyên:**` và cách diễn đạt `sao nhãng`/`lơ đãng`), chặn rò số lần cũ hay khen quá đà `"đã khắc phục hoàn toàn"`; tinh chỉnh máy quét lỗi cũ chỉ đọc `- **Điểm cần cải thiện:**` và bỏ qua tần suất ôn tập tại nhà (`N lần/tuần`).
+
+### 5. Sửa Lỗi Hạ Tầng Kiểm Thử & Kiểm Định Độc Lập
+- **`src/instrumentation.ts`:** Bọc import scheduler phía Node trong `if (process.env.NEXT_RUNTIME === "nodejs")` để Webpack Edge dev (`next dev --webpack`) biên dịch sạch không lỗi 500.
+- **`scripts/lib/fixture-sanitizer.ts`:** Sao chép `data/mindx_bot.db` (+ `-wal`) sang thư mục tạm `os.tmpdir()` trước khi mở chỉ-đọc, triệt tiêu hoàn toàn trôi byte `data/mindx_bot.db-shm` trong `GATE-02A/B`.
+- **Kiểm định 2 vòng (`Gemini Carbon (High)` `#16 → #21`, `VERDICT: GO`):** Đóng đủ 6 phát hiện Vòng 1 (`[P1-1]` tương thích ngược `usePriorMemory=false`, `[P1-2]` bịt toàn bộ đường rò `PENDING_VERIFICATION` + fail-closed `ConfigFileCorruptError`, `[P1-3]` `extractZaloNewHomeworkOnly` fail-closed, `[P2-1]` lá chắn `actionPlan` + `sao nhãng`/`lơ đãng` + bỏ qua lời khuyên `N lần/tuần`, `[P2-2]` `assertPathAllowed` trong `student-progress-service.ts`, `[P2-3]` bản sao DB cô lập trong `fixture-sanitizer.ts` + xóa tệp `=` rỗng). Bổ sung `scripts/test-v3975-zalo-syllabus-progress.ts` (`24/24` PASS), vượt toàn bộ `23/23` bộ hồi quy, `tsc` `0` lỗi, `next build --webpack` `70/70` trang + `87` API routes và `release-gate-verify.ts --scope external --live` **`VERDICT: GO`** (`11/11` tệp dữ liệu thật nguyên vẹn SHA-256).
+
 ## [v3.9.74] - 2026-12-30
 
 ### Kết nối Teaching khi đường truyền chậm

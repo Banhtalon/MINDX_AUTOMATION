@@ -86,7 +86,10 @@ export async function POST(req: Request) {
       );
     }
 
-    const usePriorMemory = body?.usePriorMemory === true || session?.usePriorMemory === true;
+    const usePriorMemory =
+      body?.usePriorMemory !== undefined
+        ? body.usePriorMemory === true
+        : session?.usePriorMemory === true;
 
     const normalizedSession = {
       ...session,

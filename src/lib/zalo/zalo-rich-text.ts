@@ -245,7 +245,14 @@ const MAJOR_SECTION_BOUNDARY_REGEX =
   /^(?:📘\s*NỘI\s+DUNG\s+BUỔI\s+HỌC|📝\s*NỘI\s+DUNG\s+BUỔI\s+HỌC|📍\s*NHỮNG\s+ĐIỂM\s+CẦN\s+LƯU\s+Ý|📝\s*NHIỆM\s+VỤ\s+KHI\s+VỀ\s+NHÀ|📝\s*DẶN\s+DÒ\s+SAU\s+KHÓA\s+HỌC|🏡\s*BÀI\s+TẬP\s+VỀ\s+NHÀ|🏡\s*DẶN\s+DÒ\s+SAU\s+KHÓA\s+HỌC|📌\s*NỘI\s+DUNG\s+BUỔI\s+HỌC\s+KẾ\s+TIẾP|🗓\s*BUỔI\s+HỌC\s+TIẾP\s+THEO|🎓\s*TỔNG\s+KẾT\s+KHÓA\s+HỌC|💖\s*Giáo\s+viên\s+chân\s+thành\s+cảm\s+ơn|🎯\s*ĐÁNH\s+GIÁ\s+QUÁ\s+TRÌNH|🌟\s*CẬP\s+NHẬT\s+TÌNH\s+HÌNH\s+CHUNG|🌟\s*TÌNH\s+HÌNH\s+HỌC\s+TẬP|🚀\s*TIẾN\s+ĐỘ\s+SẢN\s+PHẨM|📊\s*TÌNH\s+TRẠNG\s+BÀI\s+TẬP\s+VỀ\s+NHÀ|📸\s*HÌNH\s+ẢNH\s*&\s*TÀI\s+LIỆU|💬\s*GỢI\s+Ý\s+BA\s+MẸ)/iu;
 
 const PART2_LEAK_GUARD_REGEX =
-  /(?:TÌNH\s+TRẠNG\s+BÀI\s+TẬP\s+VỀ\s+NHÀ|Những\s+bạn\s+chưa\s+nộp\s+bài|Những\s+bạn\s+cần\s+bổ\s+sung|Em\s+xin\s+phép\s+cập\s+nhật\s+tình\s+trạng\s+làm\s+bài)/iu;
+  /(?:📊|tình\s+trạng\s+(?:btvn|bài\s+tập|làm\s+bài|nộp\s+bài)|btvn\s+(?:buổi|tuần)\s+trước|(?:những\s+bạn|danh\s+sách|học\s+sinh|các\s+bạn|bạn)?\s*(?:chưa\s+nộp|cần\s+bổ\s+sung|cần\s+làm\s+lại|thiếu\s+bài)\s*:?|em\s+xin\s+phép\s+cập\s+nhật\s+tình\s+trạng\s+làm\s+bài)/iu;
+
+const HOMEWORK_DEADLINE_LINE_REGEX = /^⏰\s*Hạn\s+nộp\s*:/iu;
+const CLOSING_THANKS_BOUNDARY_REGEX =
+  /^(?:💖\s*)?(?:Giáo\s+viên\s+chân\s+thành\s+cảm\s+ơn|Em\s+xin\s+cảm\s+ơn|Cảm\s+ơn\s+(?:Quý\s+phụ\s+huynh|ba\s+mẹ|gia\s+đình)|Trân\s+trọng\s+cảm\s+ơn)/iu;
+const ALLOWED_HOMEWORK_EMOJI_PREFIX_REGEX = /^(?:⏰|📖|🔹)/u;
+const UNRECOGNIZED_SECTION_HEADER_REGEX =
+  /^(?:[\p{Extended_Pictographic}]|[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ0-9\s&/()-]{6,}:)/u;
 
 const HOMEWORK_HINT_REGEX =
   /(?:Hạn\s+nộp\s*:|bài\s+tập\s+về\s+nhà\s+trên\s+Denise|10\s+câu\s+hỏi\s+trắc\s+nghiệm|2\s+bài\s+thực\s+hành|NHIỆM\s+VỤ\s+KHI\s+VỀ\s+NHÀ|BÀI\s+TẬP\s+VỀ\s+NHÀ)/iu;
@@ -253,7 +260,8 @@ const HOMEWORK_HINT_REGEX =
 /**
  * Extracts ONLY the new homework + deadline block from a full Zalo broadcast message.
  * NEVER includes Part 2 old BTVN student names; returns `{ ok: false, ambiguous: true }`
- * fail-closed when headers were edited or boundaries are uncertain.
+ * fail-closed when headers were edited, unrecognized headings/Part 2 markers appear,
+ * or unexpected lines follow `⏰ Hạn nộp:`.
  */
 export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtractResult {
   const normalized = String(fullText ?? "")
@@ -308,13 +316,51 @@ export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtract
 
   const startIdx = startIndices[0];
   const collected: string[] = [lines[startIdx].trim()];
+  let seenDeadlineLine = false;
+
   for (let i = startIdx + 1; i < lines.length; i++) {
     const trimmed = lines[i].trim();
     if (!trimmed) continue;
     if (MAJOR_SECTION_BOUNDARY_REGEX.test(trimmed)) {
       break;
     }
+    if (PART2_LEAK_GUARD_REGEX.test(trimmed)) {
+      return {
+        ok: false,
+        text: "",
+        ambiguous: true,
+        reason:
+          "Phát hiện nội dung hoặc tiêu đề Phần 2 (tình trạng BTVN buổi trước) ngay sau mục Bài tập mới; đã chặn tách tự động để tuyệt đối không lộ tên học sinh.",
+      };
+    }
+    if (CLOSING_THANKS_BOUNDARY_REGEX.test(trimmed)) {
+      break;
+    }
+    if (seenDeadlineLine) {
+      return {
+        ok: false,
+        text: "",
+        ambiguous: true,
+        reason:
+          "Có nội dung không thuộc ranh giới chuẩn nằm ngay sau dòng '⏰ Hạn nộp:' (có thể là mục đã chỉnh sửa tiêu đề). Vui lòng kiểm tra và bôi đen copy thủ công.",
+      };
+    }
+    if (
+      !ALLOWED_HOMEWORK_EMOJI_PREFIX_REGEX.test(trimmed) &&
+      UNRECOGNIZED_SECTION_HEADER_REGEX.test(trimmed)
+    ) {
+      return {
+        ok: false,
+        text: "",
+        ambiguous: true,
+        reason:
+          "Phát hiện tiêu đề mục không chuẩn trong hoặc sau vùng Bài tập mới. Vui lòng kiểm tra lại để tránh sao chép nhầm Phần 2.",
+      };
+    }
     collected.push(trimmed);
+    if (HOMEWORK_DEADLINE_LINE_REGEX.test(trimmed)) {
+      seenDeadlineLine = true;
+    }
   }
 
   if (collected.length <= 1) {

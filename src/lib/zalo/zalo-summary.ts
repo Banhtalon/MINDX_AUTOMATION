@@ -8,6 +8,8 @@ import {
 } from "../checkpoint/checkpoint-competency";
 import {
   isSyllabusContentPendingVerification,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
   resolveCourseProgression,
   resolveCourseSyllabusForClass,
   type SyllabusContentStatus,
@@ -988,15 +990,48 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const nextSyllabusSess = isNextSyllabusPending ? undefined : rawNextSyllabusSess;
   const verifiedCourse = isCoursePending ? undefined : matchedCourse;
 
+  const sanitizeUnverifiedZaloTopic = (rawTopic: unknown, targetSessNum: number): string => {
+    const clean = String(rawTopic || "").trim();
+    if (!clean) return "";
+    if (
+      isUnverifiedSyllabusPlaceholderText(clean) ||
+      isTopicFromUnverifiedSyllabus({
+        topic: clean,
+        classCode: upperCode,
+        sessionNumber: targetSessNum,
+        syllabusList,
+        classOverrides: params.classSyllabusOverrides,
+      })
+    ) {
+      return "";
+    }
+    return clean;
+  };
+
+  const safeParamCurrentTopic = sanitizeUnverifiedZaloTopic(params.currentTopic, sessionNum);
+  const safeDbCurrentTopic = sanitizeUnverifiedZaloTopic(sess?.topic, sessionNum);
+  const safeDbNextTopic = sanitizeUnverifiedZaloTopic(nextSess?.topic, nextSessionNum);
+  const safeCurrentKeyKnowledge = currentKeyKnowledge.filter(
+    (k) =>
+      !isUnverifiedSyllabusPlaceholderText(k) &&
+      !isTopicFromUnverifiedSyllabus({
+        topic: k,
+        classCode: upperCode,
+        sessionNumber: sessionNum,
+        syllabusList,
+        classOverrides: params.classSyllabusOverrides,
+      })
+  );
+
   const effectiveTopic =
-    params.currentTopic ||
+    safeParamCurrentTopic ||
     (sess?.lmsTopic && sess.lmsTopic.trim()) ||
     currentSyllabusSess?.topic ||
-    sess?.topic ||
+    safeDbCurrentTopic ||
     `Buổi ${sessionNum}`;
   const effectiveKnowledge =
-    currentKeyKnowledge.length > 0
-      ? currentKeyKnowledge
+    safeCurrentKeyKnowledge.length > 0
+      ? safeCurrentKeyKnowledge
       : Array.isArray(currentSyllabusSess?.keyKnowledge) &&
         currentSyllabusSess!.keyKnowledge!.length > 0
       ? currentSyllabusSess!.keyKnowledge!
@@ -1137,9 +1172,10 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       ? String(verifiedCourse.courseName).trim()
       : "";
     const openingTopic =
-      params.currentTopic?.trim() ||
+      safeParamCurrentTopic ||
       (sess?.lmsTopic && sess.lmsTopic.trim()) ||
       currentSyllabusSess?.topic?.trim() ||
+      safeDbCurrentTopic ||
       "";
     const openingLines: string[] = [
       `🎉 CHÀO MỪNG KHAI GIẢNG KHÓA HỌC – ${upperCode}`,
@@ -1266,7 +1302,7 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
             params.nextSessionTopicOverride ||
               (nextSess?.lmsTopic && nextSess.lmsTopic.trim()) ||
               nextSyllabusSess?.topic ||
-              nextSess?.topic ||
+              safeDbNextTopic ||
               `Nội dung buổi ${nextSessionNum}`
           )
         ) || `Nội dung buổi ${nextSessionNum}`;
@@ -1469,7 +1505,7 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
           params.nextSessionTopicOverride ||
             (nextSess?.lmsTopic && nextSess.lmsTopic.trim()) ||
             nextSyllabusSess?.topic ||
-            nextSess?.topic ||
+            safeDbNextTopic ||
             `NỘI DUNG BUỔI ${nextSessionNum}`
         )
       ) || `NỘI DUNG BUỔI ${nextSessionNum}`;

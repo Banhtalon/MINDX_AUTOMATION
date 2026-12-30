@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 
@@ -346,12 +347,21 @@ export function collectLocalForbiddenLiterals(repoRoot: string): string[] {
       // ignore malformed local file
     }
   }
-  // Also load real student / teacher / TA full names from local read-only SQLite (never fails if DB absent)
+  // Also load real student / teacher / TA full names from an isolated TEMP copy of SQLite
+  // so opening better-sqlite3 NEVER mutates live WAL reader-slot bytes in `data/mindx_bot.db-shm` (GATE-05).
   const dbPath = path.join(repoRoot, "data", "mindx_bot.db");
   if (fs.existsSync(dbPath)) {
     let db: Database.Database | null = null;
+    let tmpCopyDir = "";
     try {
-      db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      tmpCopyDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-sanitizer-db-"));
+      const tmpDbCopy = path.join(tmpCopyDir, "mindx_bot.db");
+      fs.copyFileSync(dbPath, tmpDbCopy);
+      const walPath = `${dbPath}-wal`;
+      if (fs.existsSync(walPath)) {
+        fs.copyFileSync(walPath, `${tmpDbCopy}-wal`);
+      }
+      db = new Database(tmpDbCopy, { readonly: true, fileMustExist: true });
       const stRows = db
         .prepare("SELECT fullName FROM students WHERE fullName IS NOT NULL")
         .all() as Array<{ fullName?: string }>;
@@ -371,6 +381,11 @@ export function collectLocalForbiddenLiterals(repoRoot: string): string[] {
       try {
         db?.close();
       } catch {}
+      if (tmpCopyDir) {
+        try {
+          fs.rmSync(tmpCopyDir, { recursive: true, force: true });
+        } catch {}
+      }
     }
   }
   return Array.from(forbidden);

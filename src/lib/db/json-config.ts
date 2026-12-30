@@ -6,6 +6,8 @@ import {
   detectUnverifiedSyllabusPayloadLeak,
   doesClassCodeMatchCourseCodePure,
   isSyllabusContentPendingVerification,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
   resolveCourseSyllabusForClass,
   type CourseSyllabusResolution,
   type CourseSyllabusResolutionStatus,
@@ -24,6 +26,8 @@ export type {
 export {
   detectUnverifiedSyllabusPayloadLeak,
   isSyllabusContentPendingVerification,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
   resolveCourseSyllabusForClass,
 };
 

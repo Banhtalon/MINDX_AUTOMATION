@@ -19,8 +19,11 @@ import {
 } from "../db/sqlite";
 import {
   doesClassCodeMatchCourseCode as _doesClassCodeMatchCourseCode,
+  getClassSyllabusOverrides as _getClassSyllabusOverridesSync,
   getCoursesSyllabus,
   getRunningClasses,
+  isSyllabusContentPendingVerification as _isSyllabusPendingSync,
+  resolveCourseSyllabusForClass as _resolveCourseSyllabusSync,
   saveRunningClasses,
   saveLmsClassIdMapping as _saveLmsClassIdMapping,
   saveLmsClassIdMappingsBatch as _saveLmsClassIdMappingsBatch,
@@ -99,6 +102,26 @@ const safeIsLegoRoboticsSync = (code?: string | null): boolean => {
   );
 };
 
+function getSafeClassSyllabusOverridesSync(): Record<string, string> {
+  try {
+    return typeof _getClassSyllabusOverridesSync === "function"
+      ? _getClassSyllabusOverridesSync() || {}
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function isSyllabusSessionPendingSync(course?: any, sess?: any): boolean {
+  if (typeof _isSyllabusPendingSync === "function") {
+    return _isSyllabusPendingSync(course, sess);
+  }
+  return (
+    String(course?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION" ||
+    String(sess?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION"
+  );
+}
+
 function matchCourseSyllabusStrictSync<T extends { courseCode?: string }>(
   classCodeRaw: string,
   syllabusList: readonly T[]
@@ -106,6 +129,11 @@ function matchCourseSyllabusStrictSync<T extends { courseCode?: string }>(
   const cleanClass = String(classCodeRaw || "").trim().toUpperCase();
   if (!cleanClass || !Array.isArray(syllabusList) || syllabusList.length === 0) {
     return undefined;
+  }
+  if (typeof _resolveCourseSyllabusSync === "function") {
+    const overrides = getSafeClassSyllabusOverridesSync();
+    const res = _resolveCourseSyllabusSync(cleanClass, syllabusList as any[], overrides);
+    return (res.course as unknown as T) || undefined;
   }
   const isClassLego = safeIsLegoRoboticsSync(cleanClass);
   const sorted = [...syllabusList].sort(
@@ -1666,10 +1694,17 @@ export class ClassSyncer {
       const syllabusSession = matchedCourse?.sessions.find(
         (s) => s.sessionNumber === sessionNumber
       );
+      const isPendingSyllabus = Boolean(
+        matchedCourse && isSyllabusSessionPendingSync(matchedCourse, syllabusSession)
+      );
+      const verifiedSyllabusTopic = !isPendingSyllabus
+        ? String(syllabusSession?.topic || "").trim()
+        : "";
       const topic =
-        syllabusSession?.topic ||
+        lmsTopic ||
+        verifiedSyllabusTopic ||
         `Buổi ${sessionNumber}: Bài học theo giáo trình ${classCode}`;
-      const topicSource = lmsTopic ? "LMS" : syllabusSession?.topic ? "SYLLABUS" : "";
+      const topicSource = lmsTopic ? "LMS" : verifiedSyllabusTopic ? "SYLLABUS" : "";
 
       bySessionNum.set(sessionNumber, {
         classId,
@@ -4727,7 +4762,14 @@ export class ClassSyncer {
         }
 
         const syllabusSession = matchedCourse?.sessions.find((s) => s.sessionNumber === sessionNumber);
-        const topic = syllabusSession?.topic || `Buổi ${sessionNumber}: Bài học theo giáo trình ${classCode}`;
+        const isPendingSyllabus = Boolean(
+          matchedCourse && isSyllabusSessionPendingSync(matchedCourse, syllabusSession)
+        );
+        const verifiedSyllabusTopic = !isPendingSyllabus
+          ? String(syllabusSession?.topic || "").trim()
+          : "";
+        const topic =
+          verifiedSyllabusTopic || `Buổi ${sessionNumber}: Bài học theo giáo trình ${classCode}`;
 
         sessions.push({
           classId,
@@ -4736,6 +4778,7 @@ export class ClassSyncer {
           sessionNumber,
           topic,
           date: sessionDate,
+          topicSource: verifiedSyllabusTopic ? "SYLLABUS" : "",
         });
       }
 

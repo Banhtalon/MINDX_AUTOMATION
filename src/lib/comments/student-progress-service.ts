@@ -20,8 +20,10 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { config } from "../config";
+import { assertPathAllowed } from "../security/path-allowlist";
 import {
   classSessionRepo,
   classroomSessionLogRepo,
@@ -37,13 +39,19 @@ import {
   type SpckSession14EvaluationRecord,
 } from "../db/sqlite";
 import {
-  doesClassCodeMatchCourseCode,
+  getClassSyllabusOverrides,
   getCoursesSyllabus,
   getRunningClasses,
   resolveConfigDir,
   type CourseSession,
   type CourseSyllabus,
 } from "../db/json-config";
+import {
+  isSyllabusContentPendingVerification,
+  isTopicFromUnverifiedSyllabus,
+  isUnverifiedSyllabusPlaceholderText,
+  resolveCourseSyllabusForClass,
+} from "../curriculum/course-progression";
 import {
   getSubstituteClassMeta,
   normalizeTeacherUsername,
@@ -275,7 +283,7 @@ const ISSUE_CLASSIFY_RULES: ReadonlyArray<{ key: string; re: RegExp }> = [
   },
   {
     key: "chua_btvn",
-    re: /(?:btvn|bài\s*tập\s*về\s*nhà|chưa\s*(?:hoàn\s*thành|làm|nộp)\s*bài\s*tập)/i,
+    re: /(?:(?:chưa|không|quên|thiếu|bỏ\s*sót)\s*(?:hoàn\s*thành|làm|nộp|mang|gửi)?\s*(?:đủ\s*|hết\s*)?(?:btvn|bài\s*tập\s*về\s*nhà|bài\s*tập)|(?:btvn|bài\s*tập\s*về\s*nhà)\s*(?:chưa\s*(?:hoàn\s*thành|làm|nộp|xong|đủ)|còn\s*thiếu|bị\s*thiếu|chưa\s*đạt))/i,
   },
   {
     key: "noi_chuyen",
@@ -283,7 +291,7 @@ const ISSUE_CLASSIFY_RULES: ReadonlyArray<{ key: string; re: RegExp }> = [
   },
   {
     key: "khong_chu_y",
-    re: /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|xao\s*nhãng|phân\s*tâm)/i,
+    re: /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|phân\s*tâm)/i,
   },
   {
     key: "viec_rieng",
@@ -315,10 +323,26 @@ export function isSyllabusPendingVerification(
   course?: unknown,
   sess?: unknown
 ): boolean {
-  return (
-    (course as any)?.contentStatus === "PENDING_VERIFICATION" ||
-    (sess as any)?.contentStatus === "PENDING_VERIFICATION"
+  return isSyllabusContentPendingVerification(
+    course as Pick<CourseSyllabus, "contentStatus"> | null | undefined,
+    sess as Pick<CourseSession, "contentStatus"> | null | undefined
   );
+}
+
+function assertReadablePathWithinAllowlistOrTmp(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const realTarget = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  try {
+    const realTmp = fs.realpathSync(os.tmpdir());
+    const normReal = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+    const normTmp = process.platform === "win32" ? realTmp.toLowerCase() : realTmp;
+    if (normReal === normTmp || normReal.startsWith(normTmp + path.sep)) {
+      return realTarget;
+    }
+  } catch {
+    // Fall through to strict Path Allowlist verification
+  }
+  return assertPathAllowed(realTarget);
 }
 
 /**
@@ -327,7 +351,7 @@ export function isSyllabusPendingVerification(
 function readSyllabusListReadOnly(): CourseSyllabus[] {
   try {
     const cfgDir = resolveConfigDir();
-    const syllabusPath = path.join(cfgDir, "courses_syllabus.json");
+    const syllabusPath = assertPathAllowed(path.join(cfgDir, "courses_syllabus.json"));
     if (!fs.existsSync(syllabusPath)) {
       return [];
     }
@@ -337,14 +361,30 @@ function readSyllabusListReadOnly(): CourseSyllabus[] {
   }
 }
 
+/**
+ * Pure read-only override map loader that NEVER creates files on disk when absent
+ * and delegates parsing/allowlist enforcement to `getClassSyllabusOverrides`.
+ */
+function readClassSyllabusOverridesReadOnly(): Record<string, string> {
+  try {
+    const cfgDir = resolveConfigDir();
+    const overridesPath = assertPathAllowed(path.join(cfgDir, "class_syllabus_overrides.json"));
+    if (!fs.existsSync(overridesPath)) {
+      return {};
+    }
+    return getClassSyllabusOverrides() || {};
+  } catch {
+    return {};
+  }
+}
+
 function findMatchedCourseInSyllabus(
   classCode: string,
   syllabusList: readonly CourseSyllabus[]
 ): CourseSyllabus | undefined {
-  const sorted = [...syllabusList].sort(
-    (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
-  );
-  return sorted.find((c) => doesClassCodeMatchCourseCode(classCode, String(c?.courseCode || "")));
+  const overrides = readClassSyllabusOverridesReadOnly();
+  const res = resolveCourseSyllabusForClass(classCode, syllabusList, overrides);
+  return res.course || undefined;
 }
 
 interface SafeTeacherTokenIdentity {
@@ -360,8 +400,10 @@ interface SafeTeacherTokenIdentity {
 function readSafeTeacherTokenMetadata(): SafeTeacherTokenIdentity | null {
   try {
     const tokenPath = resolveLmsTokenFilePath("TEACHER");
-    if (!tokenPath || !fs.existsSync(tokenPath)) return null;
-    const raw = fs.readFileSync(tokenPath, "utf-8");
+    if (!tokenPath) return null;
+    const safeTokenPath = assertReadablePathWithinAllowlistOrTmp(tokenPath);
+    if (!fs.existsSync(safeTokenPath)) return null;
+    const raw = fs.readFileSync(safeTokenPath, "utf-8");
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     if (parsed.role && String(parsed.role).toUpperCase() !== "TEACHER") return null;
@@ -1445,7 +1487,12 @@ export function buildStudentProgressProfile(
 
   // Syllabus (read-only, checking PENDING_VERIFICATION safely)
   const syllabusList = readSyllabusListReadOnly();
-  const matchedCourse = findMatchedCourseInSyllabus(classId, syllabusList);
+  const classSyllabusOverrides = readClassSyllabusOverridesReadOnly();
+  const matchedCourse = resolveCourseSyllabusForClass(
+    classId,
+    syllabusList,
+    classSyllabusOverrides
+  ).course || undefined;
   const syllabusSessionByNum = new Map<number, CourseSession>();
   if (matchedCourse && Array.isArray(matchedCourse.sessions)) {
     for (const s of matchedCourse.sessions) {
@@ -1513,12 +1560,25 @@ export function buildStudentProgressProfile(
       const lmsT = String(dbSess?.lmsTopic || "").trim();
       const dbT = String(dbSess?.topic || "").trim();
       const sylT = String(syllabusSess?.topic || "").trim();
+      const isUnverifiedCandidate = (val: string): boolean => {
+        if (!val) return false;
+        if (isUnverifiedSyllabusPlaceholderText(val)) return true;
+        return isTopicFromUnverifiedSyllabus({
+          topic: val,
+          classCode: classId,
+          sessionNumber: sNum,
+          syllabusList,
+          classOverrides: classSyllabusOverrides,
+        });
+      };
+      const cleanLmsT = lmsT && !isUnverifiedCandidate(lmsT) ? lmsT : "";
+      const cleanDbT = dbT && !isUnverifiedCandidate(dbT) ? dbT : "";
       if (topicPendingVerification) {
-        if (lmsT) return lmsT;
-        if (dbT && dbT !== sylT) return dbT;
+        if (cleanLmsT) return cleanLmsT;
+        if (cleanDbT && cleanDbT !== sylT) return cleanDbT;
         return `Buổi ${sNum}`;
       }
-      return dbT || lmsT || sylT || `Buổi ${sNum}`;
+      return cleanDbT || cleanLmsT || (!isUnverifiedCandidate(sylT) ? sylT : "") || `Buổi ${sNum}`;
     })();
 
     const dateStr = String(dbSess?.date || dbSess?.scheduledDate || "").trim();
@@ -1862,9 +1922,15 @@ export function buildPriorMemoryForSessionAi(
     if (isVerifiedOrApprovedStatus(fb.status) && String(fb.finalText || "").trim()) {
       priorVerifiedFeedbacks.push({ sessionNumber: sNum, record: fb });
 
-      // Extract issue categories/counts present in prior verified/approved comment so pre-save guard blocks bleed
+      // Parse 3-bullet comment and scan ONLY `- **Điểm cần cải thiện:**` (NEVER `- **Lời khuyên:**` or `- **Điểm mạnh:**`)
+      // so routine advice like "Ba mẹ nhắc con ôn bài tập về nhà 2 lần/tuần" never creates phantom prior issues!
+      const parsedPrior = parseThreeBulletComment(fb.finalText || "");
+      const issueScanSource = parsedPrior.hasAllThreeBullets
+        ? parsedPrior.improvements
+        : String(fb.finalText || "");
+
       const extractedPrior = extractRecordedIssuesForPrompt(
-        fb.finalText || "",
+        issueScanSource,
         [],
         fb.attendanceStatus,
         { isRoboticsClass: isRobotics, quickTagCategories: [] }
@@ -1873,10 +1939,38 @@ export function buildPriorMemoryForSessionAi(
         const { key } = classifyCanonicalIssueKey(issueText);
         recordPriorIssueMeta(key, parseIssueCountFromText(issueText));
       }
-      // Also scan explicit count patterns directly in finalText for discipline categories
-      for (const rule of ISSUE_CLASSIFY_RULES) {
-        if (rule.re.test(fb.finalText || "")) {
-          const parsedCnt = parseIssueCountFromText(fb.finalText || "");
+
+      // Clause-local discipline scan on improvements text (skip negated/praise clauses and schedule frequencies like "2 lần/tuần")
+      const NEGATED_OR_PRAISE_CLAUSE_RE =
+        /(?:không\s+(?:còn\s+|bị\s+|hề\s+)?(?:mất\s*tập\s*trung|nói\s*chuyện|đi\s*muộn|làm\s*việc\s*riêng|rời\s*chỗ|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|vi\s*phạm|mắc\s*lỗi)|không\s+có\s+lỗi\s+nào|chưa\s+ghi\s+nhận\s+lỗi|duy\s+trì\s+nề\s+nếp\s+tốt|tập\s+trung\s+tốt|hoàn\s+thành\s+(?:đầy\s+đủ|tốt)\s*(?:btvn|bài\s*tập))/i;
+      const clauses = issueScanSource
+        .split(/\r?\n|[.;!?]+/)
+        .map((c) => c.replace(/\*\*/g, "").replace(/^[-•+*]+\s*/, "").trim())
+        .filter(Boolean);
+
+      for (const clause of clauses) {
+        if (NEGATED_OR_PRAISE_CLAUSE_RE.test(clause)) continue;
+        const clauseNoScheduleFreq = clause.replace(
+          /\b\d+\s*lần\s*(?:\/|mỗi\s+|trên\s+)(?:tuần|ngày|tháng|buổi)\b/gi,
+          ""
+        );
+        const matchedRules = ISSUE_CLASSIFY_RULES.filter((rule) =>
+          rule.re.test(clauseNoScheduleFreq)
+        );
+        for (const rule of matchedRules) {
+          let parsedCnt = 1;
+          if (matchedRules.length === 1) {
+            parsedCnt = parseIssueCountFromText(clauseNoScheduleFreq);
+          } else {
+            const matchObj = rule.re.exec(clauseNoScheduleFreq);
+            if (matchObj && typeof matchObj.index === "number") {
+              const localWindow = clauseNoScheduleFreq.slice(
+                Math.max(0, matchObj.index - 12),
+                Math.min(clauseNoScheduleFreq.length, matchObj.index + matchObj[0].length + 28)
+              );
+              parsedCnt = parseIssueCountFromText(localWindow);
+            }
+          }
           recordPriorIssueMeta(rule.key, parsedCnt);
         }
       }

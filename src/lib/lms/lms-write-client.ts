@@ -19,6 +19,7 @@ import path from "node:path";
 import AdmZip from "adm-zip";
 import { getDynamicLmsApiWriteEnvValue } from "../config";
 import {
+  ConfigFileCorruptError,
   detectUnverifiedSyllabusPayloadLeak,
   getClassSyllabusOverrides,
   getCoursesSyllabus,
@@ -286,6 +287,12 @@ export function isRecoverableLmsApiWriteError(err: unknown): boolean {
     return false;
   }
   if (err instanceof LmsWriteStrictError || (err as any)?.isStrictWriteError === true) {
+    return false;
+  }
+  if (
+    (typeof ConfigFileCorruptError === "function" && err instanceof ConfigFileCorruptError) ||
+    (err as any)?.name === "ConfigFileCorruptError"
+  ) {
     return false;
   }
   const msg = err instanceof Error ? err.message : String(err);
@@ -8049,12 +8056,44 @@ async function enrichCheckpointSlotDetailsIfNeeded(params: {
   return { slot: params.slot, latestClassDoc, observedClassDocs };
 }
 
+function isConfigFileCorruptErrorWrite(err: unknown): boolean {
+  return Boolean(
+    (typeof ConfigFileCorruptError === "function" && err instanceof ConfigFileCorruptError) ||
+      (err && typeof err === "object" && (err as { name?: unknown }).name === "ConfigFileCorruptError")
+  );
+}
+
 function getSafeSyllabusListWrite() {
   try {
     return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
   } catch {
     return [];
   }
+}
+
+function getStrictSyllabusConfigForOutgoingMetaWrite(): {
+  syllabusList: ReturnType<typeof getCoursesSyllabus>;
+  classOverrides: Record<string, string>;
+} {
+  let syllabusList: ReturnType<typeof getCoursesSyllabus> = [];
+  if (typeof getCoursesSyllabus === "function") {
+    try {
+      syllabusList = getCoursesSyllabus() || [];
+    } catch (err) {
+      if (isConfigFileCorruptErrorWrite(err)) throw err;
+      syllabusList = [];
+    }
+  }
+  let classOverrides: Record<string, string> = {};
+  if (typeof getClassSyllabusOverrides === "function") {
+    try {
+      classOverrides = getClassSyllabusOverrides() || {};
+    } catch (err) {
+      if (isConfigFileCorruptErrorWrite(err)) throw err;
+      classOverrides = {};
+    }
+  }
+  return { syllabusList, classOverrides };
 }
 
 function doesCpSnapshotHashMatchWrite(
@@ -8137,6 +8176,32 @@ export async function uploadSessionCommentsViaApi(
     throw new LmsWriteStrictError(
       `Số buổi học (${sessionNumber}) không hợp lệ cho luồng nhận xét Buổi 1..13.`
     );
+  }
+
+  // Fail-closed early guard: block pushing unverified PENDING_VERIFICATION syllabus content BEFORE any DB/LMS call
+  if (
+    Boolean(options.topic?.trim()) ||
+    (Array.isArray(options.keyKnowledge) && options.keyKnowledge.some((k) => String(k || "").trim().length > 0)) ||
+    Boolean(options.homeworkBrief?.trim())
+  ) {
+    const { syllabusList: syllabusListEarly, classOverrides: classOverridesEarly } =
+      getStrictSyllabusConfigForOutgoingMetaWrite();
+    const earlyLeakCheck = detectUnverifiedSyllabusPayloadLeak({
+      classCode,
+      sessionNumber,
+      topic: options.topic,
+      keyKnowledge: options.keyKnowledge,
+      homeworkBrief: options.homeworkBrief,
+      syllabusList: syllabusListEarly,
+      classOverrides: classOverridesEarly,
+    });
+    if (earlyLeakCheck.blocked) {
+      throw new LmsWriteStrictError(
+        earlyLeakCheck.reason ||
+          `[UNVERIFIED_SYLLABUS_CONTENT_BLOCKED] Không được đẩy nội dung giáo trình chưa xác minh lên LMS.`,
+        { errorCode: "UNVERIFIED_SYLLABUS_CONTENT_BLOCKED" }
+      );
+    }
   }
 
   if (!isLmsApiWriteEnabled(options)) {
@@ -8347,16 +8412,8 @@ export async function uploadSessionCommentsViaApi(
     options.syncSlotMeta === true;
 
   if (hasExplicitSlotMeta) {
-    const syllabusListForMeta = getSafeSyllabusListWrite();
-    const classOverridesForMeta = (() => {
-      try {
-        return typeof getClassSyllabusOverrides === "function"
-          ? getClassSyllabusOverrides()
-          : {};
-      } catch {
-        return {};
-      }
-    })();
+    const { syllabusList: syllabusListForMeta, classOverrides: classOverridesForMeta } =
+      getStrictSyllabusConfigForOutgoingMetaWrite();
 
     // Fail-closed defense-in-depth: block pushing unverified PENDING_VERIFICATION syllabus content to LMS
     const metaLeakCheck = detectUnverifiedSyllabusPayloadLeak({
