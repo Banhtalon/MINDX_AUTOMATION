@@ -27,7 +27,7 @@ import {
   type SpckSession14EvaluationRecord,
   studentRepo,
 } from "../db/sqlite";
-import { detectCoursePrefixFromClassId } from "../playwright/spck-drive-uploader";
+import { getCourseInfoForSession14 } from "../curriculum/course-progression";
 import { getGeminiModel } from "./client";
 import {
   anonymizeSession14Text,
@@ -74,97 +74,8 @@ export interface Session14EvalAiResultItem {
   record?: SpckSession14EvaluationRecord;
 }
 
-const COURSE_PROGRESSION_MAP: Record<
-  string,
-  { currentCourseLabel: string; nextCourseLabel: string; domainKeywords: string }
-> = {
-  JSB: {
-    currentCourseLabel: "Lập trình Web cơ bản (Web Developer - Basic / JSB)",
-    nextCourseLabel: "khóa học Lập trình Web nâng cao (JSA)",
-    domainKeywords: "HTML, CSS, Flexbox và JavaScript cơ bản",
-  },
-  JSA: {
-    currentCourseLabel: "Lập trình Web nâng cao (Web Developer - Advanced / JSA)",
-    nextCourseLabel: "khóa học Lập trình Web chuyên sâu (JSI)",
-    domainKeywords: "JavaScript nâng cao, xử lý dữ liệu API và xây dựng ứng dụng Web tương tác",
-  },
-  JSI: {
-    currentCourseLabel: "Lập trình Web chuyên sâu (Web Developer - Intensive / JSI)",
-    nextCourseLabel: "các khóa học phát triển phần mềm và dự án công nghệ chuyên sâu tiếp theo",
-    domainKeywords: "kiến trúc ứng dụng Web toàn diện, cơ sở dữ liệu và triển khai sản phẩm thực tế",
-  },
-  PTB: {
-    currentCourseLabel: "Lập trình Ứng dụng cơ bản (App Producer - Basic / PTB)",
-    nextCourseLabel: "khóa học Lập trình Ứng dụng nâng cao (PTA)",
-    domainKeywords: "ngôn ngữ Python và xây dựng giao diện ứng dụng",
-  },
-  PTA: {
-    currentCourseLabel: "Lập trình Ứng dụng nâng cao (App Producer - Advanced / PTA)",
-    nextCourseLabel: "khóa học Lập trình Ứng dụng chuyên sâu (PTI)",
-    domainKeywords: "lập trình hướng đối tượng Python, giao diện PyQt6 và xử lý sự kiện",
-  },
-  PTI: {
-    currentCourseLabel: "Lập trình Ứng dụng chuyên sâu (App Producer - Intensive / PTI)",
-    nextCourseLabel: "các khóa học Khoa học Máy tính hoặc Phát triển Web nâng cao tiếp theo",
-    domainKeywords: "kiến trúc ứng dụng Python hoàn chỉnh và quản lý dữ liệu",
-  },
-  SB: {
-    currentCourseLabel: "Lập trình Sáng tạo cơ bản (Scratch Creator - Basic / SB)",
-    nextCourseLabel: "khóa học Lập trình Sáng tạo nâng cao (SA)",
-    domainKeywords: "tư duy khối lệnh, kịch bản nhân vật và sự kiện tương tác",
-  },
-  SA: {
-    currentCourseLabel: "Lập trình Sáng tạo nâng cao (Scratch Creator - Advanced / SA)",
-    nextCourseLabel: "khóa học Lập trình Sáng tạo chuyên sâu (SI)",
-    domainKeywords: "biến số, điều kiện, vòng lặp và thiết kế trò chơi đa màn",
-  },
-  SI: {
-    currentCourseLabel: "Lập trình Sáng tạo chuyên sâu (Scratch Creator - Intensive / SI)",
-    nextCourseLabel: "lộ trình Lập trình Game (Game Maker) hoặc Khoa học Máy tính tiếp theo",
-    domainKeywords: "thuật toán điều khiển nhân vật và hoàn thiện sản phẩm sáng tạo",
-  },
-  GB: {
-    currentCourseLabel: "Lập trình Game cơ bản (Game Maker - Basic / GB)",
-    nextCourseLabel: "khóa học Lập trình Game nâng cao (GA)",
-    domainKeywords: "thiết kế nhân vật, cảnh chơi (room), va chạm và sự kiện trong Game",
-  },
-  GA: {
-    currentCourseLabel: "Lập trình Game nâng cao (Game Maker - Advanced / GA)",
-    nextCourseLabel: "khóa học Lập trình Game chuyên sâu (GI)",
-    domainKeywords: "logic điều khiển nâng cao, hệ thống điểm số và kịch bản màn chơi",
-  },
-  GI: {
-    currentCourseLabel: "Lập trình Game chuyên sâu (Game Maker - Intensive / GI)",
-    nextCourseLabel: "lộ trình Lập trình Ứng dụng Python (PTB) hoặc Web (JSB) tiếp theo",
-    domainKeywords: "xây dựng cơ chế gameplay hoàn chỉnh và tối ưu trải nghiệm người chơi",
-  },
-  CSB: {
-    currentCourseLabel: "Khoa học Máy tính cơ bản (Computer Scientist - Basic / CSB)",
-    nextCourseLabel: "khóa học Khoa học Máy tính nâng cao (CSA)",
-    domainKeywords: "tư duy thuật toán, cấu trúc điều khiển và lập trình Python",
-  },
-  CSA: {
-    currentCourseLabel: "Khoa học Máy tính nâng cao (Computer Scientist - Advanced / CSA)",
-    nextCourseLabel: "khóa học Khoa học Máy tính chuyên sâu (CSI)",
-    domainKeywords: "cấu trúc dữ liệu, phân tích dữ liệu, trực quan hóa và giải quyết bài toán",
-  },
-  CSI: {
-    currentCourseLabel: "Khoa học Máy tính chuyên sâu (Computer Scientist - Intensive / CSI)",
-    nextCourseLabel: "các khóa học Công nghệ và Dự án AI/Phần mềm nâng cao tiếp theo",
-    domainKeywords: "thuật toán nâng cao, mô hình học máy / xử lý dữ liệu và phát triển dự án hoàn chỉnh",
-  },
-};
-
 function getCourseProgressionInfo(classId: string) {
-  const prefix = detectCoursePrefixFromClassId(classId);
-  if (prefix && COURSE_PROGRESSION_MAP[prefix]) {
-    return COURSE_PROGRESSION_MAP[prefix];
-  }
-  return {
-    currentCourseLabel: `khóa học Lập trình & Công nghệ (${classId})`,
-    nextCourseLabel: "khóa học nâng cao tiếp theo tại MindX",
-    domainKeywords: "kiến thức lập trình, tư duy thuật toán và xây dựng sản phẩm thực tế",
-  };
+  return getCourseInfoForSession14(classId);
 }
 
 function formatScoreDisplay(score: number): string {

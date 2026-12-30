@@ -6,6 +6,12 @@ import {
   resolveCheckpointStageForSession,
   type CheckpointStudentData,
 } from "../checkpoint/checkpoint-competency";
+import {
+  isSyllabusContentPendingVerification,
+  resolveCourseProgression,
+  resolveCourseSyllabusForClass,
+  type SyllabusContentStatus,
+} from "../curriculum/course-progression";
 export { formatShortZaloName };
 
 const safeResolveCheckpointStageZalo =
@@ -53,16 +59,28 @@ export interface ZaloSyllabusSessionInput {
   homeworkBrief?: string;
   studyMaterialsUrl?: string;
   studyMaterialsLabel?: string;
+  slideUrl?: string;
+  reviewDocUrl?: string;
+  reviewDocLabel?: string;
+  parentDiscussionQuestions?: string[];
+  studentBookPages?: string;
+  contentStatus?: SyllabusContentStatus;
 }
 
 export interface ZaloSyllabusCourseInput {
   courseCode: string;
   courseName?: string;
+  platform?: string;
   checkpointSessions?: number[];
   studyMaterialsUrl?: string;
   studyMaterialsLabel?: string;
+  studentBookUrl?: string;
+  studentBookLabel?: string;
+  contentStatus?: SyllabusContentStatus;
   sessions: ZaloSyllabusSessionInput[];
 }
+
+export type ZaloBroadcastTemplateMode = "standard" | "opening_b1";
 
 export interface BuildBtvnPart2Input {
   unsubmittedNames?: string[];
@@ -122,6 +140,16 @@ export interface BuildAutoZaloBroadcastParams {
   studyMaterialsUrl?: string;
   /** Nhãn hiển thị tùy chọn cho link học liệu */
   studyMaterialsLabel?: string;
+  /** Chế độ mẫu thông báo Zalo: mặc định `'standard'`, hoặc `'opening_b1'` cho tin chào mừng khai giảng Buổi 1 */
+  templateMode?: ZaloBroadcastTemplateMode;
+  /** Opt-in: chỉ hiển thị `💬 GỢI Ý BA MẸ TRÒ CHUYỆN CÙNG CON:` khi buổi học đã xác minh có câu hỏi gợi ý */
+  includeParentQuestions?: boolean;
+  /** Opt-in: chỉ nối ghi chú trang sách học viên khi buổi học đã xác minh có `studentBookPages` */
+  includeStudentBookPages?: boolean;
+  /** Opt-in (Buổi 14): chèn gợi ý khóa học kế tiếp CHỈ khi `resolveCourseProgression` trả về lộ trình được duyệt */
+  includeNextCourseSuggestion?: boolean;
+  /** Tùy chọn ánh xạ giáo trình thủ công theo mã lớp (`{ [CLASS_CODE]: COURSE_CODE }`) */
+  classSyllabusOverrides?: Record<string, string>;
 }
 
 function normalizeExactViNameKey(name: string): string {
@@ -342,18 +370,6 @@ function uppercaseTopicPreservingTechnicalTokens(rawTopic: string): string {
     const idx = Number(idxStr);
     return protectedSpans[idx] ?? "";
   });
-}
-
-function doesClassCodeMatchCourseCodePure(classCode: string, courseCode: string): boolean {
-  const cleanClass = String(classCode || "").trim().toUpperCase();
-  const cleanCourse = String(courseCode || "").trim().toUpperCase();
-  if (!cleanClass || !cleanCourse) return false;
-  if (safeIsLegoZalo(cleanClass) && !safeIsLegoZalo(cleanCourse)) return false;
-  if (cleanClass === cleanCourse) return true;
-  const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
-  const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
-  return segments.some((seg) => tokenRe.test(seg));
 }
 
 /**
@@ -945,18 +961,32 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const nextSessionNum = sessionNum + 1;
   const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
   const upperCode = String(params.classCode || "").trim().toUpperCase();
-  const sortedSyllabus = [...syllabusList].sort(
-    (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
+  const courseResolution = resolveCourseSyllabusForClass(
+    upperCode,
+    syllabusList,
+    params.classSyllabusOverrides
   );
-  const matchedCourse = sortedSyllabus.find((c) =>
-    doesClassCodeMatchCourseCodePure(upperCode, c.courseCode)
-  );
-  const currentSyllabusSess = matchedCourse?.sessions.find(
+  const matchedCourse = courseResolution.course || undefined;
+  const rawCurrentSyllabusSess = matchedCourse?.sessions.find(
     (s) => Number(s.sessionNumber) === Number(sessionNum)
   );
-  const nextSyllabusSess = matchedCourse?.sessions.find(
+  const rawNextSyllabusSess = matchedCourse?.sessions.find(
     (s) => Number(s.sessionNumber) === Number(nextSessionNum)
   );
+
+  // CRITICAL: NEVER auto-fill parent Zalo content from PENDING_VERIFICATION courses/sessions!
+  const isCoursePending = Boolean(
+    matchedCourse && isSyllabusContentPendingVerification(matchedCourse, null)
+  );
+  const isCurrentSyllabusPending = Boolean(
+    matchedCourse && isSyllabusContentPendingVerification(matchedCourse, rawCurrentSyllabusSess)
+  );
+  const isNextSyllabusPending = Boolean(
+    matchedCourse && isSyllabusContentPendingVerification(matchedCourse, rawNextSyllabusSess)
+  );
+  const currentSyllabusSess = isCurrentSyllabusPending ? undefined : rawCurrentSyllabusSess;
+  const nextSyllabusSess = isNextSyllabusPending ? undefined : rawNextSyllabusSess;
+  const verifiedCourse = isCoursePending ? undefined : matchedCourse;
 
   const effectiveTopic =
     params.currentTopic ||
@@ -1055,12 +1085,36 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     params.studyMaterialsUrl !== undefined
       ? String(params.studyMaterialsUrl || "").trim()
       : String(currentSyllabusSess?.studyMaterialsUrl || "").trim() ||
-        String(matchedCourse?.studyMaterialsUrl || "").trim();
+        String(verifiedCourse?.studyMaterialsUrl || "").trim();
   const effectiveStudyMaterialsLabel =
     params.studyMaterialsLabel !== undefined
       ? String(params.studyMaterialsLabel || "").trim()
       : String(currentSyllabusSess?.studyMaterialsLabel || "").trim() ||
-        String(matchedCourse?.studyMaterialsLabel || "").trim();
+        String(verifiedCourse?.studyMaterialsLabel || "").trim();
+
+  const verifiedParentQuestions =
+    params.includeParentQuestions === true &&
+    !isCurrentSyllabusPending &&
+    Array.isArray(currentSyllabusSess?.parentDiscussionQuestions)
+      ? currentSyllabusSess!.parentDiscussionQuestions
+          .map((q) => stripLeadingBulletOnly(String(q || "")))
+          .filter(Boolean)
+      : [];
+  if (verifiedParentQuestions.length > 0) {
+    section2Blocks.push(
+      [
+        "💬 GỢI Ý BA MẸ TRÒ CHUYỆN CÙNG CON:",
+        ...verifiedParentQuestions.map((q) => `- ${q}`),
+      ].join("\n")
+    );
+  }
+
+  const verifiedStudentBookPages =
+    params.includeStudentBookPages === true &&
+    !isCurrentSyllabusPending &&
+    typeof currentSyllabusSess?.studentBookPages === "string"
+      ? currentSyllabusSess.studentBookPages.trim()
+      : "";
 
   const section3Block =
     params.includePart3MediaReminder === true
@@ -1069,6 +1123,64 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
           studyMaterialsLabel: effectiveStudyMaterialsLabel,
         })
       : "";
+
+  // =========================================================================
+  // Nhánh 0: Mẫu Chào mừng Khai giảng Buổi 1 (templateMode === 'opening_b1')
+  // Trung thực 100%: không bịa sĩ số/điểm danh/lời khen, không dùng giáo trình chờ xác minh.
+  // =========================================================================
+  if (params.templateMode === "opening_b1") {
+    const curSlotTime =
+      sess?.startTime && sess?.endTime
+        ? `${String(sess.startTime).trim()} - ${String(sess.endTime).trim()}`
+        : effectiveNextTimeSlot;
+    const verifiedCourseLabel = verifiedCourse?.courseName
+      ? String(verifiedCourse.courseName).trim()
+      : "";
+    const openingTopic =
+      params.currentTopic?.trim() ||
+      (sess?.lmsTopic && sess.lmsTopic.trim()) ||
+      currentSyllabusSess?.topic?.trim() ||
+      "";
+    const openingLines: string[] = [
+      `🎉 CHÀO MỪNG KHAI GIẢNG KHÓA HỌC – ${upperCode}`,
+      `@All Kính gửi Quý Phụ huynh, giáo viên xin gửi lời chào mừng các con đến với buổi học đầu tiên của lớp ${upperCode}.`,
+      "🗓 THÔNG TIN LỚP HỌC:",
+      `- Mã lớp: ${upperCode}`,
+      ...(verifiedCourseLabel ? [`- Chương trình: ${verifiedCourseLabel}`] : []),
+      ...(hasConfirmedDate ? [`- Ngày khai giảng (Buổi 1): ${sessionDate}`] : []),
+      ...(curSlotTime ? [`- Khung giờ học: ${curSlotTime}`] : []),
+      ...(openingTopic ? [`- Nội dung buổi 1: ${stripSessionPrefixFromTopic(openingTopic)}`] : []),
+      ...(verifiedStudentBookPages
+        ? [`- 📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`]
+        : []),
+      "🎒 CHUẨN BỊ BUỔI HỌC:",
+      isRobotics
+        ? "- Quý Phụ huynh nhắc các con đến lớp đúng giờ để ổn định chỗ ngồi và làm quen bộ dụng cụ thực hành."
+        : "- Quý Phụ huynh nhắc các con đến lớp đúng giờ, mang đầy đủ đồ dùng học tập theo hướng dẫn của trung tâm.",
+      "- Giáo viên sẽ cập nhật tình hình học tập của lớp sau mỗi buổi học tại nhóm Zalo này.",
+      "💖 Giáo viên rất mong nhận được sự đồng hành của Quý Phụ huynh để các con có một khóa học thật vui và hiệu quả!",
+    ];
+    const openingExtras: string[] = [];
+    if (verifiedParentQuestions.length > 0) {
+      openingExtras.push(
+        [
+          "💬 GỢI Ý BA MẸ TRÒ CHUYỆN CÙNG CON:",
+          ...verifiedParentQuestions.map((q) => `- ${q}`),
+        ].join("\n")
+      );
+    }
+    if (section3Block) {
+      openingExtras.push(section3Block);
+    }
+    return compactZaloBlankLines(
+      sanitizeZaloPlainText([openingLines.join("\n"), ...openingExtras].filter(Boolean).join("\n"))
+    );
+  }
+
+  const approvedNextCourseForS14 =
+    isFinalSession14 && params.includeNextCourseSuggestion === true
+      ? resolveCourseProgression(upperCode)
+      : null;
 
   // =========================================================================
   // Nhánh 1: Mẫu Thông báo Zalo chuyên biệt cho lớp Robotics / LEGO
@@ -1138,6 +1250,11 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       roboticsPart1Lines.push(
         "Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày dự án cuối khóa của các con."
       );
+      if (approvedNextCourseForS14) {
+        roboticsPart1Lines.push(
+          `📚 Định hướng lộ trình tiếp theo: Sau khóa học này, các con có thể tiếp tục phát triển lên ${approvedNextCourseForS14.nextCourseLabel}.`
+        );
+      }
       roboticsPart1Lines.push(
         "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành, tin tưởng và ủng hộ các con trong suốt khóa học!"
       );
@@ -1172,6 +1289,9 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
 
       roboticsPart1Lines.push("🏡 BÀI TẬP VỀ NHÀ");
       roboticsPart1Lines.push(roboticsHomeworkBlock);
+      if (verifiedStudentBookPages) {
+        roboticsPart1Lines.push(`📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`);
+      }
       roboticsPart1Lines.push(`🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}`);
       roboticsPart1Lines.push(`⏰ ${roboticsNextTimeLine}`);
       roboticsPart1Lines.push(
@@ -1266,6 +1386,11 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     codingPart1Lines.push(
       "- Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày Sản phẩm cuối khóa của các con."
     );
+    if (approvedNextCourseForS14) {
+      codingPart1Lines.push(
+        `- Định hướng lộ trình tiếp theo: Sau khóa học này, các con có thể tiếp tục phát triển lên ${approvedNextCourseForS14.nextCourseLabel}.`
+      );
+    }
     codingPart1Lines.push(
       "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành, tin tưởng và ủng hộ các con trong suốt khóa học!"
     );
@@ -1295,6 +1420,9 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
           ? [...defaultDeniseLines, ...customHwLines.map((l) => `+ ${l}`)]
           : defaultDeniseLines;
       codingPart1Lines.push(combinedHwLines.join("\n"));
+    }
+    if (verifiedStudentBookPages) {
+      codingPart1Lines.push(`📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`);
     }
 
     // Z2a/Z2c/Z2d (v3.9.45): Explicit 3-tier precedence for `⏰ Hạn nộp:`:

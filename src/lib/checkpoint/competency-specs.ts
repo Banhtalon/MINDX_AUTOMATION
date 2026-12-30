@@ -223,6 +223,17 @@ export function calculateCompetencyAveragePure(scores: CompetencyScores): number
   return Number((sum / COMPETENCY_KEYS.length).toFixed(2));
 }
 
+/**
+ * Verified canonical LEGO Robotics 4+ / 6+ Checkpoint sessions on live MindX LMS
+ * (verified 2026-12-30 on `[New] Robotics 4+ (Lego)`, `VT-KIND-ROB4B/A/I*`: slots index 4 & 8 = Buổi 5 & 9).
+ */
+export const LEGO_CHECKPOINT_SESSIONS: readonly number[] = [5, 9] as const;
+
+/**
+ * Strict detector for MindX LEGO Robotics 4+/6+ classes (`VT-KIND-ROB4B/A/I*`, `ROB4B/A/I`,
+ * `ROB6*`, `LEGO*`, `KIRO*`, `[New] Robotics 4+ (Lego)`).
+ * Intentionally excludes unverified short codes (e.g. `ROG`) and VEX Robotics classes.
+ */
 export function isLegoRoboticsClassCodePure(
   classId?: string | null,
   courseName?: string | null

@@ -30,11 +30,16 @@ export function detectTrackByClassCode(classCode: string): "coding" | "robotics"
 export function getDefaultCheckpointSessions(classCodeOrTrack: string): number[] {
   const raw = String(classCodeOrTrack || "").trim();
   const normalized = raw.toLowerCase();
-  if (isLegoRoboticsClassCodePure(raw)) {
+  if (
+    normalized === "lego" ||
+    normalized === "robotics_lego" ||
+    isLegoRoboticsClassCodePure(raw)
+  ) {
     return [5, 9];
   }
   if (
     normalized === "robotics" ||
+    normalized === "robotics_vex" ||
     isRoboticsClassCodePure(raw) ||
     ROBOTICS_CLASS_REGEX.test(normalized)
   ) {

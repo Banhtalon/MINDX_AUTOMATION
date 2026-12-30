@@ -15,7 +15,14 @@ import {
   syncVerifiedCheckpointToReportCardSnapshot,
   type SessionFeedbackRecord,
 } from "../db/sqlite";
-import { getCoursesSyllabus } from "../db/json-config";
+import {
+  detectUnverifiedSyllabusPayloadLeak,
+  getClassSyllabusOverrides,
+  getCoursesSyllabus,
+  isSyllabusContentPendingVerification,
+  resolveCourseSyllabusForClass,
+  type UnverifiedSyllabusLeakResult,
+} from "../db/json-config";
 import { config } from "../config";
 import { markSaveCommentsSessionRunning } from "../queue/task-queue";
 import {
@@ -166,6 +173,31 @@ const getSafeSyllabusListSc = () => {
     return [];
   }
 };
+const getSafeClassSyllabusOverridesSc = () => {
+  try {
+    return typeof getClassSyllabusOverrides === "function"
+      ? getClassSyllabusOverrides() || {}
+      : {};
+  } catch {
+    return {};
+  }
+};
+const safeDetectUnverifiedSyllabusLeakSc =
+  typeof detectUnverifiedSyllabusPayloadLeak === "function"
+    ? detectUnverifiedSyllabusPayloadLeak
+    : (): UnverifiedSyllabusLeakResult => ({
+        blocked: false,
+        isPendingVerification: false,
+        matchedFields: [],
+      });
+const safeResolveCourseSyllabusSc =
+  typeof resolveCourseSyllabusForClass === "function" ? resolveCourseSyllabusForClass : null;
+const safeIsSyllabusPendingSc =
+  typeof isSyllabusContentPendingVerification === "function"
+    ? isSyllabusContentPendingVerification
+    : (course?: { contentStatus?: string } | null, sess?: { contentStatus?: string } | null) =>
+        String(course?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION" ||
+        String(sess?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION";
 const safeResolveCheckpointStageSc =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
@@ -3284,7 +3316,8 @@ export class CommentSaver {
       throw new Error(mismatchMsg);
     }
 
-    if (parseInt(sessionMatch[1], 10) === 14) {
+    const parsedSessionNumEarly = parseInt(sessionMatch[1], 10);
+    if (parsedSessionNumEarly === 14) {
       const s14BlockMsg = `Buổi 14 (${sessionId}) là buổi Tổng kết cuối khóa (gồm Điểm Năng lực, Điểm Demo và Thư từ MindX 3 phần), không sử dụng luồng nhận xét buổi học thường kỳ. Vui lòng thực hiện tại Màn hình 3 — Sản phẩm cuối khóa (Tab SPCK — Buổi 14).`;
       jobLogRepo.add({
         jobId,
@@ -3295,6 +3328,39 @@ export class CommentSaver {
         message: s14BlockMsg,
       });
       throw new Error(s14BlockMsg);
+    }
+
+    // Fail-closed guard: block pushing unverified PENDING_VERIFICATION syllabus content to LMS Summary/Homework
+    if (
+      Boolean(options.topic?.trim()) ||
+      (Array.isArray(options.keyKnowledge) && options.keyKnowledge.length > 0) ||
+      Boolean(options.homeworkBrief?.trim())
+    ) {
+      const leakCheckSc = safeDetectUnverifiedSyllabusLeakSc({
+        classCode,
+        sessionNumber: parsedSessionNumEarly,
+        topic: options.topic,
+        keyKnowledge: options.keyKnowledge,
+        homeworkBrief: options.homeworkBrief,
+        syllabusList: getSafeSyllabusListSc(),
+        classOverrides: getSafeClassSyllabusOverridesSc(),
+      });
+      if (leakCheckSc.blocked) {
+        const blockMsg =
+          leakCheckSc.reason ||
+          "[UNVERIFIED_SYLLABUS_CONTENT_BLOCKED] Đã chặn ghi nội dung giáo trình chưa xác minh lên LMS.";
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_COMMENTS",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: blockMsg,
+        });
+        const err = new Error(blockMsg) as Error & { errorCode?: string };
+        err.errorCode = "UNVERIFIED_SYLLABUS_CONTENT_BLOCKED";
+        throw err;
+      }
     }
 
     jobLogRepo.add({
@@ -5445,22 +5511,33 @@ export class CommentSaver {
           typeof getCoursesSyllabus === "function"
         ) {
           const syllabusList = getCoursesSyllabus() || [];
-          const upperClassCode = classCode.trim().toUpperCase();
-          const isClassLego = safeIsLegoRoboticsClassCode(upperClassCode);
-          const segments = upperClassCode.split(/[^A-Z0-9]+/).filter(Boolean);
-          const matchedCourse = [...syllabusList]
-            .sort((a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length)
-            .find((c) => {
-              const code = String(c?.courseCode || "").trim().toUpperCase();
-              if (!code) return false;
-              if (isClassLego && !safeIsLegoRoboticsClassCode(code)) return false;
-              if (upperClassCode === code) return true;
-              const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
-              return segments.some((seg) => tokenRe.test(seg));
-            });
+          const classOverrides = getSafeClassSyllabusOverridesSc();
+          const matchedCourse = safeResolveCourseSyllabusSc
+            ? safeResolveCourseSyllabusSc(classCode, syllabusList, classOverrides).course
+            : (() => {
+                const upperClassCode = classCode.trim().toUpperCase();
+                const isClassLego = safeIsLegoRoboticsClassCode(upperClassCode);
+                const segments = upperClassCode.split(/[^A-Z0-9]+/).filter(Boolean);
+                return [...syllabusList]
+                  .sort(
+                    (a, b) =>
+                      String(b?.courseCode || "").length - String(a?.courseCode || "").length
+                  )
+                  .find((c) => {
+                    const code = String(c?.courseCode || "").trim().toUpperCase();
+                    if (!code) return false;
+                    if (isClassLego && !safeIsLegoRoboticsClassCode(code)) return false;
+                    if (upperClassCode === code) return true;
+                    const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                    const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
+                    return segments.some((seg) => tokenRe.test(seg));
+                  });
+              })();
           const matchedSess = matchedCourse?.sessions?.find((s) => s.sessionNumber === slotNumber);
-          if (matchedSess) {
+          const isUnverifiedSyllabus = Boolean(
+            matchedCourse && safeIsSyllabusPendingSc(matchedCourse, matchedSess)
+          );
+          if (matchedSess && !isUnverifiedSyllabus) {
             if (!resolvedTopic && matchedSess.topic) {
               resolvedTopic = String(matchedSess.topic).trim();
             }

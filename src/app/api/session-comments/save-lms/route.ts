@@ -2,6 +2,11 @@ import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { taskQueue } from "@/lib/queue/task-queue";
 import { CommentSaver } from "@/lib/playwright/save-comments";
+import {
+  detectUnverifiedSyllabusPayloadLeak,
+  getClassSyllabusOverrides,
+  getCoursesSyllabus,
+} from "@/lib/db/json-config";
 import type {
   CheckpointScoreConflictDetail,
   ConfirmOverwriteCheckpointSnapshot,
@@ -193,6 +198,44 @@ export async function POST(req: Request) {
         },
         { status: 400 }
       );
+    }
+
+    // Fail-closed guard: NEVER push unverified PENDING_VERIFICATION syllabus content to LMS slot Summary/Homework
+    const hasOutgoingSlotMeta =
+      (typeof topic === "string" && topic.trim().length > 0) ||
+      (Array.isArray(keyKnowledge) && keyKnowledge.some((k: unknown) => String(k || "").trim().length > 0)) ||
+      (typeof homeworkBrief === "string" && homeworkBrief.trim().length > 0);
+    if (hasOutgoingSlotMeta) {
+      const sessNumMatch = sessionId.match(/(?:_SESS_|_S|#|BUOI_|SESSION_)0*(\d+)$/i);
+      const parsedSessNum = sessNumMatch ? parseInt(sessNumMatch[1], 10) : 0;
+      if (parsedSessNum > 0) {
+        const syllabusList =
+          typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() : [];
+        const classOverrides =
+          typeof getClassSyllabusOverrides === "function" ? getClassSyllabusOverrides() : {};
+        const leakCheck = detectUnverifiedSyllabusPayloadLeak({
+          classCode,
+          sessionNumber: parsedSessNum,
+          topic: typeof topic === "string" ? topic : undefined,
+          keyKnowledge: Array.isArray(keyKnowledge)
+            ? keyKnowledge.map((k: unknown) => String(k || ""))
+            : undefined,
+          homeworkBrief: typeof homeworkBrief === "string" ? homeworkBrief : undefined,
+          syllabusList,
+          classOverrides,
+        });
+        if (leakCheck.blocked) {
+          return NextResponse.json(
+            {
+              success: false,
+              code: "UNVERIFIED_SYLLABUS_CONTENT_BLOCKED",
+              matchedFields: leakCheck.matchedFields,
+              error: leakCheck.reason,
+            },
+            { status: 400 }
+          );
+        }
+      }
     }
 
     const taskLabel = studentId
