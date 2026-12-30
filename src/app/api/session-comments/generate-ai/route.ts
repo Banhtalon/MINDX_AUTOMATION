@@ -86,11 +86,14 @@ export async function POST(req: Request) {
       );
     }
 
+    const usePriorMemory = body?.usePriorMemory === true || session?.usePriorMemory === true;
+
     const normalizedSession = {
       ...session,
       classId: normalizedClassId,
       classCode: normalizedClassCode,
       sessionId: normalizedSessionId,
+      usePriorMemory,
     };
 
     // Quick-Fix preview mode: pure preview proposal, ZERO SQLite writes!
@@ -497,6 +500,7 @@ export async function POST(req: Request) {
           typeof normalizedSession.isCheckpointSession === "boolean"
             ? normalizedSession.isCheckpointSession
             : undefined,
+        usePriorMemory,
         student: {
           studentId: targetStudent.studentId,
           fullName: String(targetStudent.fullName || dbStudent.fullName || ""),
