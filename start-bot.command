@@ -33,8 +33,8 @@ else
 fi
 
 # 3. Kiểm tra thư viện node_modules
-if [ ! -d "node_modules" ]; then
-  echo "[INFO] Đang cài đặt thư viện lần đầu (npm install)..."
+if [ ! -x "node_modules/.bin/next" ] || [ ! -f "node_modules/undici/package.json" ]; then
+  echo "[INFO] Đang cài đặt thư viện còn thiếu (npm install)..."
   npm install
 else
   echo "[OK] Thư viện node_modules đã sẵn sàng"

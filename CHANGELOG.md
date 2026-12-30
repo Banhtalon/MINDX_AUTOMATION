@@ -1,5 +1,21 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.74] - 2026-12-30
+
+### Kết nối Teaching khi đường truyền chậm
+
+- Kết nối cũ hết hạn sau khoảng 10,6 giây với lỗi `UND_ERR_CONNECT_TIMEOUT`. Bổ sung `undici` 7.30.5 và truyền bộ kết nối riêng trong từng lần gọi Teaching. Cho phép 25 giây thiết lập kết nối và 40 giây cho toàn bộ mỗi yêu cầu. Gỡ các giới hạn cục bộ 20–30 giây ở dự án, phiếu điểm, quản trị và kiểm tra phát hành. Giữ cơ chế dùng lại phiên và dừng khẩn cấp.
+- Trình khởi động Windows và macOS kiểm tra cả Next.js lẫn thư viện kết nối mới để tự cài phần còn thiếu khi nâng cấp từ bản cũ.
+- Nhận diện trang xác minh ngay cả khi máy chủ trả HTTP 200, trước khi nộp thông tin đăng nhập, cập nhật phiên, đọc lịch, phân tích JSON hoặc lấy mã CSRF. Nếu phản hồi ghi yêu cầu xác minh, bot báo cần kiểm tra và dừng gửi tiếp. Giữ yêu cầu đối chiếu sau khi ghi điểm hoặc tiến độ.
+- Bảng quản trị và đồng bộ phiếu điểm hàng loạt dừng các lớp còn lại khi gặp xác minh. Bảng phiếu điểm hiển thị trạng thái tạm dừng. Khi giáo viên bấm thử lại, bot chỉ xử lý lớp cần kiểm tra và các lớp chưa chạy. Buổi 14 giữ kết quả LMS và báo rõ nếu chưa gửi phiếu điểm vì bước tiến độ Teaching bị chặn.
+
+### Kiểm thử
+
+- Lúc 10:03 giờ Việt Nam, bản mới đăng nhập giáo viên thành công trong phiên tạm. `GET /login.php` trả 200 sau 20.077 ms, `POST /login.php` trả 302 sau 929 ms, `GET /index.php` trả 200 sau 20.143 ms. Đọc được lịch dạy và xác nhận dùng lại phiên. Không có CAPTCHA trong lần thử này. Không gửi điểm hay tiến độ thật.
+- Bổ sung ca kiểm thử xác minh trước và sau đăng nhập, khi đọc dữ liệu, trước và sau ghi, bảo toàn phiên và dừng lô. Cập nhật bộ S1 cho nút thử lại phiếu điểm, kiểm tra buổi học và mô phỏng điều hướng LMS. Đạt 15/15 kiểm thử kết nối, 16/16 kiểm thử Teaching Bootstrap, các bộ dự án, phiếu điểm, quản trị, S1, kiểm tra kiểu và đóng gói 68 trang.
+- Sửa ca kiểm thử tranh chấp lịch quét để cả hai lần xin khóa dùng cùng đồng hồ mô phỏng. Kiểm tra trên trình duyệt cục bộ xác nhận lớp đã đồng bộ được bỏ qua khi thử lại. Kiểm tra điều kiện khởi động với thư mục trống, bản cũ thiếu `undici` và bản đã cài đủ thư viện.
+- `release-gate-verify.ts --scope external --live` đạt `GO` sau khi chạy lại đủ 7 bộ kiểm thử cô lập. Đối chiếu trực tiếp LMS và Teaching đạt, 11 tệp được bảo vệ có cùng SHA-256 trước và sau mỗi lượt kiểm tra phát hành. Gemini 4 Neon (XHigh) kiểm định độc lập hai vòng, kiểm tra lại nhận diện chữ hoa trong tín hiệu xác minh và thông báo khi lớp cuối gặp lỗi. Kết luận `GO`, không còn phát hiện mở.
+
 ## 2026-12-29 — Thu gọn giao diện 4 màn hình (giữ nguyên `v3.9.73`)
 > **Dọn gọn UI theo phản hồi Owner trên `/`, `/classroom-manager`, `/session-comments` và `/demo-day` — Đạt Kiểm Định Độc Lập `VERDICT: GO` (`0` Lỗi P0/P1/P2); `tsc --noEmit --incremental false` `0` Lỗi, `next build --webpack` PASS (`68/68` Trang Tĩnh + `85` API Routes), `test-neo-brutalism-ui-v390.ts` PASS `28/28` Sáng/Tối/Responsive, `test-classroom-and-candid-comments-v368.ts` PASS, `test-classroom-manager-v367.ts` PASS, `test-qc-v3942-ui-integration.ts` PASS `6/6`, `test-v3964-session-study-materials.ts` PASS, `GATE-00`/`02A`/`02B`/`03`/`04`/`05` PASS & Bảo Toàn `100%` SHA-256 Dữ Liệu.**
 - **Trang chủ `/` (`src/app/page.tsx`, `src/components/dashboard-today-tasks-panel.tsx`):** Gỡ 2 nút lọc `Cần làm (N)` / `Đã xong (N)` (và `Hiện tất cả`, state `filterMode`/`handleSelectFilter`) cạnh ô `Tìm lớp...`; gỡ thanh lối tắt ngang `⭐ Trong giờ học / Mở Quản lý Giờ học` và bỏ `justify-between` để loại bỏ khoảng trống lớn giữa danh sách lớp và 4 thẻ công cụ (giữ nguyên 3 KPI đầu trang, ô tìm kiếm và 2 nhóm thu gọn).

@@ -814,9 +814,10 @@ async function main() {
   });
   assert.equal(externalLock.acquired, true);
 
+  const competingScanMs = vnMs("2026-12-29", "11:00", 5);
   const skipDbLock = await evaluateAutoSyncTickOnce({
     centerCode: "205ALHP",
-    nowMs: vnMs("2026-12-29", "11:00", 5),
+    nowMs: competingScanMs,
     lastSeenTickMs: null,
     scanRunner: guardRunner,
     queueStatusProvider: () => ({ isRunning: false, isStopped: false, pendingCount: 0 }),
@@ -841,9 +842,10 @@ async function main() {
     ownerPid: 88888,
     mode: "MANUAL",
     leaseMs: 120_000,
+    nowIso: new Date(competingScanMs).toISOString(),
   });
-  assert.equal(liveLockNow.acquired, false, "Already held if future");
-  // Release externalLock from future timestamp and re-acquire with current wall-clock time
+  assert.equal(liveLockNow.acquired, false, "The competing scan starts inside the simulated lease");
+  // Release the simulated lock before testing the real clock.
   if (externalLock.acquired) {
     adminCenterRepo.releaseAdminScanLock({
       lockKey: externalLock.lockKey,

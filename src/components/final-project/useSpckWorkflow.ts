@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTeachingVerificationRequired } from "@/lib/teaching/teaching-verification";
 import {
   ClassOption,
   DEMO_SCORE_ITEMS_ROBOTICS_UI,
@@ -8453,18 +8454,30 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         tpResult = await pushTeachingProgressInternal(reqClassId, 5, 14);
         if (isStaleClass()) return;
 
-        setMainStep3PhaseLabel(
-          "[4/4] Đang quét lại điểm LMS & đồng bộ Phiếu điểm cuối khóa sang Teaching..."
-        );
-        setSession14ComboStatus((prev) => ({
-          ...prev,
-          classId: reqClassId,
-          running: true,
-          currentPhase: "report_card",
-          teachingProgressResult: tpResult,
-        }));
-        rcResult = await runReportCardSyncChainInternal(reqClassId);
-        if (isStaleClass()) return;
+        if (isTeachingVerificationRequired(tpResult.message)) {
+          rcResult = {
+            classId: reqClassId,
+            status: "WARNING",
+            syncedScoreCount: null,
+            matchedStudentCount: null,
+            skippedStudentCount: null,
+            warningMessage: "Chưa gửi phiếu điểm vì Teaching yêu cầu xác minh.",
+          };
+          setReportCardChainState(rcResult);
+        } else {
+          setMainStep3PhaseLabel(
+            "[4/4] Đang quét lại điểm LMS & đồng bộ Phiếu điểm cuối khóa sang Teaching..."
+          );
+          setSession14ComboStatus((prev) => ({
+            ...prev,
+            classId: reqClassId,
+            running: true,
+            currentPhase: "report_card",
+            teachingProgressResult: tpResult,
+          }));
+          rcResult = await runReportCardSyncChainInternal(reqClassId);
+          if (isStaleClass()) return;
+        }
       }
 
       setSession14ComboStatus({

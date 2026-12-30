@@ -27,6 +27,7 @@ import {
 } from "@/lib/report-card/report-card-calculator";
 import { enqueueScrapeClassScores } from "@/lib/report-card/report-card-staleness";
 import { ensureQueueNotStopped } from "@/lib/teaching/teaching-http-client";
+import { isTeachingVerificationRequired } from "@/lib/teaching/teaching-verification";
 import {
   isLmsApiReadEnabled,
   isQueueStoppedError,
@@ -965,6 +966,7 @@ export async function runBatchReportCardSync(
 
     const results: SingleClassBatchSyncResult[] = [];
     let haltedByStop = false;
+    let verificationError: string | undefined;
     const shouldPaceApiRead =
       typeof isLmsApiReadEnabled === "function" &&
       isLmsApiReadEnabled() &&
@@ -992,7 +994,7 @@ export async function runBatchReportCardSync(
           stage: "INIT",
           syncedScoreCount: 0,
           declaredExerciseCount: 0,
-          error: "Đã dừng trước khi xử lý lớp này theo yêu cầu dừng khẩn cấp.",
+          error: verificationError || "Đã dừng trước khi xử lý lớp này theo yêu cầu dừng khẩn cấp.",
         });
         continue;
       }
@@ -1005,7 +1007,10 @@ export async function runBatchReportCardSync(
         isQueueStoppedFn,
       });
       results.push(itemRes);
-      if (itemRes.outcome === "CANCELLED") {
+      if (isTeachingVerificationRequired(itemRes.error)) {
+        verificationError = itemRes.error;
+        haltedByStop = true;
+      } else if (itemRes.outcome === "CANCELLED") {
         haltedByStop = true;
       }
     }
@@ -1027,6 +1032,7 @@ export async function runBatchReportCardSync(
       success: !haltedByStop,
       statusCode: haltedByStop ? 409 : 200,
       cancelled: haltedByStop,
+      error: verificationError,
       totalClasses: targetCodes.length,
       syncedCount,
       skippedUnchangedCount,

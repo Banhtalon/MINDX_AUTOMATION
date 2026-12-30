@@ -39,8 +39,11 @@ if not exist ".env.local" (
 )
 
 :: 3. Kiem tra thu vien node_modules
-if not exist "node_modules\.bin\next.cmd" (
-    echo [INFO] Dang cai dat thu vien lan dau ^(npm install^)...
+set "NEEDS_INSTALL="
+if not exist "node_modules\.bin\next.cmd" set "NEEDS_INSTALL=1"
+if not exist "node_modules\undici\package.json" set "NEEDS_INSTALL=1"
+if defined NEEDS_INSTALL (
+    echo [INFO] Dang cai dat thu vien con thieu ^(npm install^)...
     call npm install --ignore-scripts
     if !errorlevel! neq 0 (
         echo [LOI] Cai dat thu vien that bai!

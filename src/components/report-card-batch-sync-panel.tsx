@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { isTeachingVerificationRequired } from "@/lib/teaching/teaching-verification";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -197,6 +198,20 @@ export function ReportCardBatchSyncPanel({
         if (!mountedRef.current || myRunSeq !== runSeqRef.current) return;
 
         const outcome = String(data?.outcome || "") as BatchClassRowStatus;
+        if (isTeachingVerificationRequired(data?.error)) {
+          setBannerError(data.error);
+          setItems((prev) =>
+            prev.map((row) => {
+              if (row.classCode === target.classCode) {
+                return { ...row, status: "NEEDS_ATTENTION", detail: data.error };
+              }
+              return row.status === "PENDING"
+                ? { ...row, status: "NEEDS_ATTENTION", detail: "Chưa chạy vì Teaching yêu cầu xác minh." }
+                : row;
+            })
+          );
+          return "Đã tạm dừng đồng bộ để xác minh truy cập Teaching.";
+        }
         if (outcome === "CANCELLED" || res.status === 409 && data?.cancelled) {
           setQueueStoppedDetected(true);
           setItems((prev) =>
@@ -371,9 +386,9 @@ export function ReportCardBatchSyncPanel({
         }))
       );
 
-      await executeClassList(discovered, myRunSeq);
+      const pauseMessage = await executeClassList(discovered, myRunSeq);
       if (mountedRef.current && myRunSeq === runSeqRef.current) {
-        updateRunningProgress(false, "Đã hoàn tất lượt quét & đồng bộ.");
+        updateRunningProgress(false, pauseMessage || "Đã hoàn tất lượt quét & đồng bộ.");
       }
     } catch (err: any) {
       if (!mountedRef.current || myRunSeq !== runSeqRef.current) return;
@@ -411,9 +426,9 @@ export function ReportCardBatchSyncPanel({
       )
     );
 
-    await executeClassList(failedTargets, myRunSeq);
+    const pauseMessage = await executeClassList(failedTargets, myRunSeq);
     if (mountedRef.current && myRunSeq === runSeqRef.current) {
-      updateRunningProgress(false, "Đã hoàn tất thử lại các lớp cần kiểm tra.");
+      updateRunningProgress(false, pauseMessage || "Đã hoàn tất thử lại các lớp cần kiểm tra.");
     }
   };
 

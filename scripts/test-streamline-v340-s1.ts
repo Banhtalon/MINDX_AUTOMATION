@@ -445,7 +445,7 @@ async function runStageS1Tests() {
       "utf8"
     );
     assert.ok(
-      rcViewSource.includes('!(record.status === "FAILED" && Boolean(record.contentHash))'),
+      /matchedRecord\?\.status === "FAILED" && Boolean\(matchedRecord\.contentHash\)\s*\?\s*\{\s*onClick: handleSyncToTeaching,/.test(rcViewSource),
       "S1.4: teaching-report-card-view.tsx phải cho phép bấm Đồng bộ lại khi status === FAILED và có contentHash"
     );
 
@@ -531,11 +531,18 @@ async function runStageS1Tests() {
       path.resolve(process.cwd(), "src/app/final-project/page.tsx"),
       "utf8"
     );
-    const occurrences = fpPageSource.split("data.selectedSessionNumber ?? data.activeSessionNumber").length - 1;
-    assert.ok(
-      occurrences >= 2,
-      `S1.5: final-project/page.tsx phải đọc data.selectedSessionNumber ?? data.activeSessionNumber ở cả loadClassData và handleScanTeacherClasses (found=${occurrences})`
-    );
+    const { validateSpckListResponseScope } = await import("../src/lib/spck/spck-ui-helpers");
+    for (const session of [{ selectedSessionNumber: 14 }, { activeSessionNumber: 14 }]) {
+      const scope = validateSpckListResponseScope({
+        data: { selectedClassId: "TEST_S1", ...session },
+        fallbackSessionNumber: 12,
+      });
+      assert.equal(scope.resolvedSessionNumber, 14);
+    }
+    assert.equal(validateSpckListResponseScope({
+      data: { selectedClassId: "TEST_S1", selectedSessionNumber: 14, activeSessionNumber: 12 },
+    }).valid, false);
+    assert.equal(fpPageSource.split("scopeCheck.resolvedSessionNumber ?? fallbackSession").length - 1, 2);
     console.log("  -> PASS S1.5.");
 
     // =========================================================================
@@ -666,6 +673,7 @@ async function runStageS1Tests() {
     bm.getPage = async () =>
       ({
         url: () => "https://lms.mindx.edu.vn/admin/classes",
+        goto: async () => null,
         locator: () => dummyLoc(),
         keyboard: { press: async () => {} },
         waitForTimeout: async () => {},
@@ -693,7 +701,7 @@ async function runStageS1Tests() {
       const p10Res = await spckListPost(
         makeLocalPostRequest("http://127.0.0.1:3000/api/spck/list", {})
       );
-      assert.equal(p10Res.status, 200);
+      assert.equal(p10Res.status, 200, (await p10Res.json()).error);
       const afterRealScanRaw = fs.readFileSync(tempRunningPath, "utf8");
       assert.equal(
         afterRealScanRaw,

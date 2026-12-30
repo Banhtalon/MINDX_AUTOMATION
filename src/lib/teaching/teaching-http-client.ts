@@ -2,9 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Agent } from "undici";
 import { config } from "../config";
 import { isQueueStoppedError, taskQueue } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
+import { TEACHING_VERIFICATION_MESSAGE } from "./teaching-verification";
 
 export interface SharedRemoteTeachingStudent {
   id: number;
@@ -66,6 +68,28 @@ interface CachedStudentsEntry {
 
 const COOKIE_EXPIRY_SAFETY_MARGIN_MS = 30_000;
 const SESSION_ONLY_DISK_MAX_AGE_MS = 20 * 60 * 1000;
+
+// A request's AbortController cannot extend the connection deadline in Node fetch.
+// Keep the longer connection window local to Teaching and reuse its connections.
+const teachingAgent = new Agent({ connectTimeout: 25_000 });
+const TEACHING_REQUEST_TIMEOUT_MS = 40_000;
+
+async function readTeachingText(res: Response): Promise<string> {
+  const text = typeof res.text === "function" ? await res.text() : "";
+  const html = text.trimStart();
+  // Student notes in JSON can mention verification or contain fragments of HTML.
+  if (
+    res.headers.get("cf-mitigated")?.trim().toLowerCase() === "challenge" ||
+    (html.startsWith("<") && (
+      /<title\b[^>]*>\s*(?:One moment,? please|Just a moment)\s*[.!…]*\s*<\/title>/i.test(html) ||
+      /Please wait while your request is being verified/i.test(html) ||
+      /\b(?:cf-browser-verification|cf-turnstile|g-recaptcha|h-captcha)\b|challenges\.cloudflare\.com|(?:www\.)?hcaptcha\.com\/1\/api\.js/i.test(html)
+    ))
+  ) {
+    throw new Error(TEACHING_VERIFICATION_MESSAGE);
+  }
+  return text;
+}
 
 const NATIVE_GLOBAL_FETCH: typeof globalThis.fetch | undefined =
   typeof globalThis.fetch === "function" ? globalThis.fetch : undefined;
@@ -825,7 +849,7 @@ export class TeachingHttpClient {
 
   constructor(
     baseOrigin?: string,
-    requestTimeoutMs: number = 30000,
+    requestTimeoutMs: number = TEACHING_REQUEST_TIMEOUT_MS,
     credentials?: { username?: string; password?: string }
   ) {
     this.baseOrigin = (baseOrigin || resolveTeachingBaseOrigin()).replace(/\/+$/, "");
@@ -1175,10 +1199,12 @@ export class TeachingHttpClient {
       }, this.requestTimeoutMs);
 
       const operationPromise = (async (): Promise<T> => {
-        const res = await fetch(url, {
+        const options = {
           ...init,
+          dispatcher: teachingAgent,
           signal: controller.signal,
-        });
+        };
+        const res = await fetch(url, options);
         ensureQueueNotStopped();
         if (consumeResponse) {
           const consumed = await consumeResponse(res);
@@ -1234,6 +1260,8 @@ export class TeachingHttpClient {
           loginUrl,
           { redirect: "manual" },
           async (res) => {
+            // A verification page can return HTTP 200. Stop before submitting credentials.
+            await readTeachingText(res);
             if (res.status < 200 || res.status >= 400) {
               throw new Error(
                 `HTTP ${res.status} khi truy cập trang đăng nhập Teaching (${loginUrl}).`
@@ -1275,6 +1303,7 @@ export class TeachingHttpClient {
           redirect: "manual",
         },
         async (res) => {
+          const bodyText = await readTeachingText(res);
           if (res.status < 200 || res.status >= 400) {
             throw new Error(
               `HTTP ${res.status} khi xác thực đăng nhập trên hệ thống Teaching (${loginUrl}).`
@@ -1282,10 +1311,6 @@ export class TeachingHttpClient {
           }
           const location = res.headers.get("location");
           const setCookies = extractRawSetCookieHeaders(res);
-          const bodyText =
-            res.status >= 200 && res.status < 300 && typeof res.text === "function"
-              ? await res.text()
-              : "";
           return {
             status: res.status,
             location,
@@ -1568,6 +1593,7 @@ export class TeachingHttpClient {
             redirect: "manual",
           },
           async (res) => {
+            const rawText = await readTeachingText(res);
             if (
               TeachingHttpClient.isSessionExpiredResponse(
                 res,
@@ -1584,7 +1610,6 @@ export class TeachingHttpClient {
               throw new Error(`HTTP ${res.status} khi ${errorContext} (${query}).`);
             }
             if (typeof res.text === "function") {
-              const rawText = await res.text();
               if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
                 return { expired: true, sessionVerBefore, cookieVerBefore };
               }
@@ -1671,6 +1696,7 @@ export class TeachingHttpClient {
             redirect: "manual",
           },
           async (res) => {
+            const html = await readTeachingText(res);
             if (
               TeachingHttpClient.isSessionExpiredResponse(
                 res,
@@ -1685,7 +1711,6 @@ export class TeachingHttpClient {
                 `HTTP ${res.status} khi ${errorContext} (${normalizedPath}).`
               );
             }
-            const html = await res.text();
             if (TeachingHttpClient.looksLikeLoginHtml(html)) {
               return { redirected: true, sessionVerBefore, cookieVerBefore };
             }
@@ -1753,6 +1778,7 @@ export class TeachingHttpClient {
             redirect: "manual",
           },
           async (res) => {
+            const html = await readTeachingText(res);
             if (
               TeachingHttpClient.isSessionExpiredResponse(
                 res,
@@ -1767,7 +1793,6 @@ export class TeachingHttpClient {
                 `HTTP ${res.status} khi lấy mã xác thực bảo mật (CSRF) từ Teaching (/hocsinh.php).`
               );
             }
-            const html = await res.text();
             if (TeachingHttpClient.looksLikeLoginHtml(html)) {
               return { redirected: true, sessionVerBefore, cookieVerBefore };
             }
@@ -1897,6 +1922,7 @@ export class TeachingHttpClient {
           redirect: "manual",
         },
         async (res) => {
+          const rawText = await readTeachingText(res);
           if (
             TeachingHttpClient.isSessionExpiredResponse(
               res,
@@ -1920,9 +1946,7 @@ export class TeachingHttpClient {
             );
           }
           if (res.status === 403) {
-            const raw403 =
-              typeof res.text === "function" ? await res.text() : "";
-            if (TeachingHttpClient.looksLikeLoginHtml(raw403)) {
+            if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
               return {
                 retryReason: "auth",
                 sessionVerBefore,
@@ -1930,7 +1954,7 @@ export class TeachingHttpClient {
                 csrfVerBefore,
               };
             }
-            const trimmed403 = raw403.replace(/^\uFEFF/, "").trim();
+            const trimmed403 = rawText.replace(/^\uFEFF/, "").trim();
             if (trimmed403.startsWith("{")) {
               let parsed403: unknown = null;
               try {
@@ -1980,7 +2004,6 @@ export class TeachingHttpClient {
           if (!res.ok) {
             throw new Error(`HTTP ${res.status} khi ${errorContext}.`);
           }
-          const rawText = await res.text();
           if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
             return {
               retryReason: "auth",

@@ -141,7 +141,7 @@ export class LiveTeachingHttpTransport implements TeachingHttpTransport {
 
   constructor(
     baseOrigin?: string,
-    requestTimeoutMs: number = 30000,
+    requestTimeoutMs?: number,
     credentials?: { username?: string; password?: string }
   ) {
     this.client = new TeachingHttpClient(

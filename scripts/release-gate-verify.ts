@@ -1057,14 +1057,6 @@ export async function runCoreIsolatedTestSuites(
   };
 }
 
-function isAntiBotChallengeHtml(html: string): boolean {
-  const text = String(html || "");
-  return (
-    /<title>\s*One moment, please/i.test(text) ||
-    /cf-browser-verification|challenges\.cloudflare\.com|g-recaptcha|hcaptcha|turnstile/i.test(text)
-  );
-}
-
 async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult> {
   dotenv.config({ path: path.join(repoRoot, ".env.local") });
   dotenv.config({ path: path.join(repoRoot, ".env") });
@@ -1116,6 +1108,7 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
       clearSharedTeachingSession,
       isTransientTeachingNetworkError,
     } = await import("../src/lib/teaching/teaching-http-client");
+    const { isTeachingVerificationRequired } = await import("../src/lib/teaching/teaching-verification");
     const {
       parseTeachingWeeklyScheduleHtml,
       verifyTeachingCheckNhanXetPage,
@@ -1287,7 +1280,7 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
       }
 
       // 5. Teaching read-only /index.php + 2-week /check_nhanxet.php verification
-      const teachingClient = new TeachingHttpClient(undefined, 30000, {
+      const teachingClient = new TeachingHttpClient(undefined, undefined, {
         username: adminCfg.adminTeachingUsername || process.env.TEACHING_USERNAME,
         password: adminCfg.adminTeachingPassword || process.env.TEACHING_PASSWORD,
       });
@@ -1299,15 +1292,6 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
           "/index.php",
           "release-gate live read-only canary"
         );
-        if (isAntiBotChallengeHtml(scheduleHtml)) {
-          return {
-            id: "GATE-06",
-            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
-            status: "HOLD",
-            detail:
-              "Teaching /index.php returned an anti-bot challenge page; stopping immediately without retry/bypass (HOLD).",
-          };
-        }
         const parsedCards = parseTeachingWeeklyScheduleHtml(scheduleHtml);
         parsedCardsLen = parsedCards.length;
 
@@ -1327,15 +1311,6 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
           "/check_nhanxet.php",
           "release-gate live read-only canary (BCNB current week)"
         );
-        if (isAntiBotChallengeHtml(checkHtml)) {
-          return {
-            id: "GATE-06",
-            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
-            status: "HOLD",
-            detail:
-              "Teaching /check_nhanxet.php returned an anti-bot challenge page; stopping immediately without retry/bypass (HOLD).",
-          };
-        }
         const currentWeekProof = verifyTeachingCheckNhanXetPage(checkHtml, {
           mode: "current",
           requestPath: "/check_nhanxet.php",
@@ -1385,14 +1360,6 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
           prevWeekPath,
           "release-gate live read-only canary (BCNB previous week)"
         );
-        if (isAntiBotChallengeHtml(prevCheckHtml)) {
-          return {
-            id: "GATE-06",
-            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
-            status: "HOLD",
-            detail: `Teaching ${prevWeekPath} returned an anti-bot challenge page; stopping immediately without retry/bypass (HOLD).`,
-          };
-        }
         const prevWeekProof = verifyTeachingCheckNhanXetPage(prevCheckHtml, {
           mode: "explicit",
           expectedWeek: prevIso.week,
@@ -1443,6 +1410,7 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
         isLmsTransientAuthError(err) ||
         isTransientLmsNetworkError(err) ||
         isTransientTeachingNetworkError(err) ||
+        isTeachingVerificationRequired(err) ||
         /ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|429|503|One moment, please|cf-challenge|captcha/i.test(
           msg
         );

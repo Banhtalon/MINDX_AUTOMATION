@@ -468,7 +468,7 @@ export class LiveTeachingReportCardHttpTransport
 
   constructor(
     baseOrigin?: string,
-    requestTimeoutMs: number = 30000,
+    requestTimeoutMs?: number,
     credentials?: { username?: string; password?: string }
   ) {
     this.client = new TeachingHttpClient(

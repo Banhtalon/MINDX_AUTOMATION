@@ -36,6 +36,7 @@ process.env.MINDX_DATA_DIR = tempRoot;
 process.env.MINDX_CONFIG_DIR = configDir;
 process.env.MINDX_DB_PATH = path.join(tempRoot, "isolated.db");
 process.env.MINDX_TEACHING_SESSION_DIR = sessionDir;
+process.env.ALLOWED_LOCAL_DIRS = tempRoot;
 
 const TEST_ORIGIN = "https://teachingmindx.top";
 const LOGIN_HTML_200 = `<!doctype html><html><body>
@@ -2371,6 +2372,78 @@ async function main() {
     }
     console.log("  -> PASS [P1-T14]");
 
+    console.log("[P1-T15] Teaching verification screens, session reuse and request deadlines...");
+    const { isTeachingVerificationRequired } = await import("../src/lib/teaching/teaching-verification");
+    const { fetchAdminTeachingOverviewPages } = await import("../src/lib/admin-center/admin-teaching-scraper");
+    const { Agent, getGlobalDispatcher } = await import("undici");
+    const globalDispatcher = getGlobalDispatcher();
+    const verification = "<html><title>One moment, please...</title></html>";
+    const origin = "https://teaching-test.invalid";
+    const credentials = { username: "check-verification", password: "test-only" };
+    const client = new TeachingHttpClient(origin, undefined, credentials);
+    assert.equal(client.requestTimeoutMs, 40_000);
+    assert.equal(new TeachingHttpClient(origin, 75).requestTimeoutMs, 75);
+    const calls: string[] = [];
+    const replies: Response[] = [];
+    let dispatcher: unknown;
+    globalThis.fetch = async (input, init) => {
+      const requestDispatcher = (init as RequestInit & { dispatcher?: unknown }).dispatcher;
+      assert.ok(requestDispatcher instanceof Agent);
+      assert.notEqual(requestDispatcher, globalDispatcher);
+      dispatcher ??= requestDispatcher;
+      assert.equal(requestDispatcher, dispatcher);
+      calls.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname}`);
+      const response = replies.shift();
+      assert.ok(response, "Unexpected Teaching request");
+      return response;
+    };
+    const challenge = (status = 200) => new Response(verification, {
+      status,
+      headers: { "set-cookie": "PHPSESSID=challenge; Path=/" },
+    });
+    const sessionPath = resolveTeachingSessionFilePath(origin, credentials.username);
+    replies.push(challenge());
+    await assert.rejects(client.ensureLoggedIn(), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /login.php"]);
+    assert.equal(fs.existsSync(sessionPath), false);
+
+    replies.push(new Response("", { headers: { "CF-Mitigated": "Challenge" } }));
+    await assert.rejects(client.ensureLoggedIn(), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /login.php"]);
+
+    replies.push(new Response(LOGIN_HTML_200), challenge());
+    await assert.rejects(client.ensureLoggedIn(), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /login.php", "POST /login.php"]);
+    assert.equal(fs.existsSync(sessionPath), false);
+
+    replies.push(new Response(LOGIN_HTML_200), new Response(null, {
+      status: 302, headers: { location: "/index.php", "set-cookie": "PHPSESSID=valid; Path=/" },
+    }));
+    await client.ensureLoggedIn();
+    assert.deepEqual(calls.splice(0), ["GET /login.php", "POST /login.php"]);
+    const beforeChallenge = fs.readFileSync(sessionPath, "utf8");
+    replies.push(new Response("<p>Please wait while your request is being verified...</p>"));
+    await assert.rejects(fetchAdminTeachingOverviewPages({ httpClient: client }), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /index.php"]);
+    replies.push(new Response('<div class="cf-turnstile"></div>', { status: 403 }));
+    await assert.rejects(client.getJson("?test=1"), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /hocsinh.php"]);
+    replies.push(challenge(503));
+    await assert.rejects(client.postForm(new URLSearchParams()), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /hocsinh.php"]);
+    assert.equal(client.getCookieHeader(), "PHPSESSID=valid");
+    assert.equal(fs.readFileSync(sessionPath, "utf8"), beforeChallenge);
+
+    replies.push(new Response('<meta name="csrf-token" content="token_1234567890abcdef">'), challenge(403));
+    await assert.rejects(client.postForm(new URLSearchParams()), isTeachingVerificationRequired);
+    assert.deepEqual(calls.splice(0), ["GET /hocsinh.php", "POST /hocsinh.php"]);
+    assert.equal(client.getCookieHeader(), "PHPSESSID=valid");
+    replies.push(Response.json({ note: verification }));
+    assert.deepEqual(await client.getJson("?test=2"), { note: verification });
+    assert.deepEqual(calls, ["GET /hocsinh.php"]);
+    assert.equal(getGlobalDispatcher(), globalDispatcher);
+    console.log("  -> PASS [P1-T15]");
+
     // Final real playwright-auth/ integrity assertion
     assert.deepEqual(
       listPlaywrightAuthFiles(),
@@ -2378,7 +2451,7 @@ async function main() {
       "Real playwright-auth/ directory must remain 100% untouched"
     );
 
-    console.log("\n✅ ALL PACK 1 TEACHING HTTP CLIENT TESTS PASSED (14/14)");
+    console.log("\n✅ ALL PACK 1 TEACHING HTTP CLIENT TESTS PASSED (15/15)");
   } finally {
     globalThis.fetch = origFetch;
     clearSharedTeachingSession();

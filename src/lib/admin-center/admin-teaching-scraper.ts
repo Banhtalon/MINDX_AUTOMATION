@@ -2,6 +2,8 @@ import { getDynamicAdminConfig } from "../config";
 import { isRoboticsClassCode } from "../db/sqlite";
 import { decodeHtmlEntitiesSinglePass } from "../lms/html-text-normalizer";
 import { sanitizeErrorMessage } from "../security/secret-redactor";
+import { isQueueStoppedError } from "../queue/task-queue";
+import { isTeachingVerificationRequired } from "../teaching/teaching-verification";
 import {
   LiveTeachingHttpTransport,
   type RemoteTeachingProject,
@@ -3445,6 +3447,10 @@ export interface AdminTeachingHttpFetcherDeps {
   nowMs?: number;
 }
 
+function rethrowTeachingStop(error: unknown): void {
+  if (isQueueStoppedError(error) || isTeachingVerificationRequired(error)) throw error;
+}
+
 export async function fetchAdminTeachingOverviewPages(
   deps?: AdminTeachingHttpFetcherDeps
 ): Promise<{
@@ -3465,7 +3471,7 @@ export async function fetchAdminTeachingOverviewPages(
     password: adminCfg.adminTeachingPassword,
   };
   const client =
-    deps?.httpClient || new TeachingHttpClient(baseOrigin, 25000, credentials);
+    deps?.httpClient || new TeachingHttpClient(baseOrigin, undefined, credentials);
 
   const scheduleByClass = new Map<string, TeachingScheduleClassEntry>();
   const checkRowsByClass = new Map<string, TeachingCheckNhanXetEntry[]>();
@@ -3492,7 +3498,7 @@ export async function fetchAdminTeachingOverviewPages(
       scheduleByClass.set(item.classCode, item);
     }
   } catch (err: any) {
-    if (String(err?.message || "").includes("QUEUE_STOPPED")) throw err;
+    rethrowTeachingStop(err);
     fetchWarnings.push(`Không đọc được /index.php Teaching: ${sanitizeErrorMessage(err)}`);
   }
 
@@ -3619,7 +3625,7 @@ export async function fetchAdminTeachingOverviewPages(
               }
             }
           } catch (prevErr: any) {
-            if (String(prevErr?.message || "").includes("QUEUE_STOPPED")) throw prevErr;
+            rethrowTeachingStop(prevErr);
             const safePrevErr = sanitizeErrorMessage(prevErr);
             bcnbWeekVerification.unverifiedReasons.push(
               `Tuần trước (${prevIso.week}/${prevIso.year}): ${safePrevErr}`
@@ -3632,7 +3638,7 @@ export async function fetchAdminTeachingOverviewPages(
       }
     }
   } catch (err: any) {
-    if (String(err?.message || "").includes("QUEUE_STOPPED")) throw err;
+    rethrowTeachingStop(err);
     const safeErr = sanitizeErrorMessage(err);
     bcnbWeekVerification.unverifiedReasons.push(`Tuần hiện tại: ${safeErr}`);
     fetchWarnings.push(`Không đọc được /check_nhanxet.php Teaching: ${safeErr}`);
@@ -3709,7 +3715,7 @@ export async function fetchAdminTeachingOverviewPages(
       }
     }
   } catch (err: any) {
-    if (String(err?.message || "").includes("QUEUE_STOPPED")) throw err;
+    rethrowTeachingStop(err);
     fetchWarnings.push(`Không đọc được /hocbu.php Teaching: ${sanitizeErrorMessage(err)}`);
   }
 
@@ -3745,10 +3751,10 @@ export async function fetchTeachingClassDetailsBatch(
   };
 
   const projectTransport =
-    deps?.projectTransport || new LiveTeachingHttpTransport(baseOrigin, 20000, credentials);
+    deps?.projectTransport || new LiveTeachingHttpTransport(baseOrigin, undefined, credentials);
   const rcTransport =
     deps?.reportCardTransport ||
-    new LiveTeachingReportCardHttpTransport(baseOrigin, 20000, credentials);
+    new LiveTeachingReportCardHttpTransport(baseOrigin, undefined, credentials);
 
   const detailsByClass = new Map<string, TeachingPerClassDetail>();
   const warnings: string[] = [];
@@ -3767,7 +3773,7 @@ export async function fetchTeachingClassDetailsBatch(
       try {
         return await runWithStopGuard(fn);
       } catch (err: any) {
-        if (String(err?.message || "").includes("QUEUE_STOPPED")) throw err;
+        rethrowTeachingStop(err);
         const safeErr = sanitizeErrorMessage(err);
         if (!failedEndpoints.includes(endpoint)) {
           failedEndpoints.push(endpoint);
@@ -3839,7 +3845,7 @@ export async function fetchTeachingClassDetailsBatch(
         failedEndpoints,
       });
     } catch (err: any) {
-      if (String(err?.message || "").includes("QUEUE_STOPPED")) throw err;
+      rethrowTeachingStop(err);
       const safeErr = sanitizeErrorMessage(err);
       warnings.push(`Lỗi đọc Teaching lớp ${classCode}: ${safeErr}`);
       detailsByClass.set(classCode, {

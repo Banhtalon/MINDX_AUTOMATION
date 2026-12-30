@@ -49,6 +49,7 @@ import { taskQueue } from "../queue/task-queue";
 import { computeClassReportCard } from "../report-card/report-card-calculator";
 import { redactSecrets, sanitizeErrorMessage } from "../security/secret-redactor";
 import { mapSessionToTeachingProgressMilestone } from "../teaching/session-progress-mapper";
+import { isTeachingVerificationRequired } from "../teaching/teaching-verification";
 import {
   ensureQueueNotStopped,
   runWithStopGuard,
@@ -811,6 +812,7 @@ export async function syncAdminBatchBtvnToTeaching(
         }
         const r = await syncSingleBtvnInsideQueue(code, options);
         results.push(r);
+        if (isTeachingVerificationRequired(r.error)) break;
       }
       return results;
     },
@@ -826,6 +828,7 @@ export async function syncAdminBatchBtvnToTeaching(
     success: failedCount === 0,
     statusCode: 200,
     totalTargets: targetCodes.length,
+    ...(isTeachingVerificationRequired(results.at(-1)?.error) && { error: results.at(-1)?.error }),
     verifiedCount,
     needsAttentionCount,
     failedCount,
@@ -1522,6 +1525,7 @@ export async function provisionAdminBatchSpckTasksOnTeaching(
         ensureQueueNotStopped();
         const r = await provisionSingleSpckTasksInsideQueue(code, options);
         results.push(r);
+        if (isTeachingVerificationRequired(r.error)) break;
       }
       return results;
     },
@@ -1539,6 +1543,7 @@ export async function provisionAdminBatchSpckTasksOnTeaching(
     success: failedCount === 0 && needsAttentionCount === 0,
     statusCode: 200,
     totalTargets: targetCodes.length,
+    ...(isTeachingVerificationRequired(results.at(-1)?.error) && { error: results.at(-1)?.error }),
     verifiedCount,
     needsAttentionCount,
     failedCount,

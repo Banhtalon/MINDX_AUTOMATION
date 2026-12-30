@@ -398,6 +398,25 @@ async function main() {
     );
     assert.equal(countSyncableReportCardScores(robCpComputed), 3);
 
+    const { TEACHING_VERIFICATION_MESSAGE } = await import("../src/lib/teaching/teaching-verification");
+    const attempted: string[] = [];
+    const challenged = await runBatchReportCardSync({
+      classCodes: ["VT-C4K-CHK1", "VT-C4K-CHK2"],
+      scrapeFn: async (code) => {
+        attempted.push(code);
+        reportCardRepo.saveLmsSnapshot(code, makeCodingSnapshot(code) as any);
+        return { success: true };
+      },
+      syncTeachingFn: async () => {
+        throw new Error(TEACHING_VERIFICATION_MESSAGE);
+      },
+    });
+    assert.equal(challenged.success, false);
+    assert.equal(challenged.error, TEACHING_VERIFICATION_MESSAGE);
+    assert.deepEqual(attempted, ["VT-C4K-CHK1"]);
+    assert.deepEqual(challenged.results.map((r) => r.outcome), ["NEEDS_ATTENTION", "CANCELLED"]);
+    assert.equal(challenged.results[1].error, TEACHING_VERIFICATION_MESSAGE);
+
     console.log("=== BS-03: Manual Overrides Preserved + Edit-After-Batch + Concurrent Mid-Scrape Guard ===");
     const savedPayloads: Record<string, any[]> = {};
     const transport3 = makeMockTransport({
@@ -743,7 +762,7 @@ createRoot(document.getElementById("root")!).render(<HarnessApp />);
     });
     const bundledJs = fs.readFileSync(bundleOut, "utf8");
 
-    let scenarioMode: "stop_graceful" | "retry_recover" = "stop_graceful";
+    let scenarioMode: "stop_graceful" | "retry_recover" | "verification" = "stop_graceful";
     let failAttemptCount = 0;
     const syncCalls: string[] = [];
 
@@ -780,6 +799,10 @@ createRoot(document.getElementById("root")!).render(<HarnessApp />);
             const delayMs = scenarioMode === "stop_graceful" ? 280 : 30;
             setTimeout(() => {
               res.writeHead(200, { "Content-Type": "application/json" });
+              if (code === "VT-C4K-GA38" && scenarioMode === "verification") {
+                res.end(JSON.stringify({ outcome: "NEEDS_ATTENTION", error: TEACHING_VERIFICATION_MESSAGE }));
+                return;
+              }
               if (code === "VT-C4K-GA38" && scenarioMode === "retry_recover" && failAttemptCount === 0) {
                 failAttemptCount++;
                 res.end(
@@ -918,6 +941,18 @@ createRoot(document.getElementById("root")!).render(<HarnessApp />);
         await page.textContent('[data-testid="selected-class"]'),
         "VT-C4K-GA38"
       );
+
+      // The challenge stops the list. A manual retry must include the unstarted class only once.
+      syncCalls.length = 0;
+      scenarioMode = "verification";
+      await page.click('[data-testid="batch-sync-running-classes-btn"]');
+      await page.getByText("Đã tạm dừng đồng bộ để xác minh truy cập Teaching.").waitFor({ timeout: 8000 });
+      assert.deepEqual(syncCalls, ["VT-C4K-PTI12", "VT-C4K-GA38"]);
+      assert.match(await page.getByTestId("batch-row-VT-JSB16").innerText(), /Chưa chạy/);
+      scenarioMode = "retry_recover";
+      await page.click('[data-testid="batch-retry-attention-btn"]');
+      await page.waitForSelector('[data-testid="batch-sync-running-classes-btn"]:not([disabled])', { timeout: 8000 });
+      assert.deepEqual(syncCalls, ["VT-C4K-PTI12", "VT-C4K-GA38", "VT-C4K-GA38", "VT-JSB16"]);
     } finally {
       if (browser) await browser.close().catch(() => {});
       await new Promise<void>((resolve) => e2eServer.close(() => resolve()));
