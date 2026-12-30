@@ -2,9 +2,30 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
-import { isLegoRoboticsClassCodePure } from "../checkpoint/competency-specs";
+import {
+  detectUnverifiedSyllabusPayloadLeak,
+  doesClassCodeMatchCourseCodePure,
+  isSyllabusContentPendingVerification,
+  resolveCourseSyllabusForClass,
+  type CourseSyllabusResolution,
+  type CourseSyllabusResolutionStatus,
+  type SyllabusContentStatus,
+  type UnverifiedSyllabusLeakResult,
+} from "../curriculum/course-progression";
 import type { GradingCriterion, GradingRubric } from "../types";
-export type { GradingCriterion, GradingRubric };
+export type {
+  CourseSyllabusResolution,
+  CourseSyllabusResolutionStatus,
+  GradingCriterion,
+  GradingRubric,
+  SyllabusContentStatus,
+  UnverifiedSyllabusLeakResult,
+};
+export {
+  detectUnverifiedSyllabusPayloadLeak,
+  isSyllabusContentPendingVerification,
+  resolveCourseSyllabusForClass,
+};
 
 const DEFAULT_CONFIG_DIR = path.resolve(process.cwd(), "data", "config");
 
@@ -146,6 +167,11 @@ function writeJsonFile<T>(fileName: string, data: T): void {
 // 1. COURSES & SYLLABUS
 // ==========================================
 
+export interface CourseSessionBuildGuide {
+  title: string;
+  url: string;
+}
+
 export interface CourseSession {
   sessionNumber: number;
   topic: string;
@@ -153,6 +179,15 @@ export interface CourseSession {
   homeworkBrief: string;
   studyMaterialsUrl?: string;
   studyMaterialsLabel?: string;
+  slideUrl?: string;
+  reviewDocUrl?: string;
+  reviewDocLabel?: string;
+  hardwareAndCommands?: string[];
+  objectives?: string[];
+  buildGuides?: CourseSessionBuildGuide[];
+  parentDiscussionQuestions?: string[];
+  studentBookPages?: string;
+  contentStatus?: SyllabusContentStatus;
 }
 
 export interface CourseSyllabus {
@@ -162,6 +197,10 @@ export interface CourseSyllabus {
   checkpointSessions?: number[];
   studyMaterialsUrl?: string;
   studyMaterialsLabel?: string;
+  platform?: string;
+  studentBookUrl?: string;
+  studentBookLabel?: string;
+  contentStatus?: SyllabusContentStatus;
   sessions: CourseSession[];
 }
 
@@ -173,22 +212,104 @@ export function saveCoursesSyllabus(courses: CourseSyllabus[]): void {
   writeJsonFile("courses_syllabus.json", courses);
 }
 
+const CLASS_SYLLABUS_OVERRIDES_FILENAME = "class_syllabus_overrides.json";
+
+/**
+ * Loads manual per-class syllabus override map (`{ [CLASS_CODE]: COURSE_CODE }`) from
+ * `class_syllabus_overrides.json` inside `resolveConfigDir()`.
+ * - Returns `{}` with 0 disk writes when file genuinely does not exist (`ENOENT`, not broken symlink).
+ * - Preserves `ConfigFileCorruptError` fail-closed behavior on broken symlink / IO / JSON / root-type errors.
+ */
+export function getClassSyllabusOverrides(): Record<string, string> {
+  const filePath = resolveSafeConfigFilePath(CLASS_SYLLABUS_OVERRIDES_FILENAME);
+  const safeReadPath = assertPathAllowed(filePath);
+  let raw: string;
+  try {
+    raw = fs.readFileSync(safeReadPath, "utf-8");
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.includes("[Security Exception]")) {
+      throw err;
+    }
+    const errCode =
+      err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : "";
+    if (errCode === "ENOENT") {
+      let entryExistsAsBrokenLink = false;
+      try {
+        fs.lstatSync(safeReadPath);
+        entryExistsAsBrokenLink = true;
+      } catch {
+        entryExistsAsBrokenLink = false;
+      }
+      if (entryExistsAsBrokenLink) {
+        throw new ConfigFileCorruptError(
+          CLASS_SYLLABUS_OVERRIDES_FILENAME,
+          "IO_ERROR",
+          "Liên kết tượng trưng (symlink) tới tệp ánh xạ giáo trình theo lớp bị đứt"
+        );
+      }
+      return {};
+    }
+    const detail = errCode || (err instanceof Error ? err.message : String(err));
+    throw new ConfigFileCorruptError(CLASS_SYLLABUS_OVERRIDES_FILENAME, "IO_ERROR", detail);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigFileCorruptError(CLASS_SYLLABUS_OVERRIDES_FILENAME, "INVALID_JSON", detail);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const gotType = Array.isArray(parsed) ? "array" : parsed === null ? "null" : typeof parsed;
+    throw new ConfigFileCorruptError(
+      CLASS_SYLLABUS_OVERRIDES_FILENAME,
+      "INVALID_ROOT_TYPE",
+      `Cần đối tượng JSON ({...}) nhưng đọc được kiểu '${gotType}'`
+    );
+  }
+
+  const out: Record<string, string> = {};
+  for (const [rawClass, rawCourse] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof rawCourse !== "string") {
+      throw new ConfigFileCorruptError(
+        CLASS_SYLLABUS_OVERRIDES_FILENAME,
+        "INVALID_ROOT_TYPE",
+        `Giá trị ánh xạ cho lớp '${rawClass}' phải là chuỗi mã khóa học.`
+      );
+    }
+    const cls = String(rawClass || "").trim().toUpperCase();
+    const crs = rawCourse.trim().toUpperCase();
+    if (cls && crs) {
+      out[cls] = crs;
+    }
+  }
+  return out;
+}
+
+/**
+ * Atomically persists per-class manual syllabus overrides to `class_syllabus_overrides.json`.
+ */
+export function saveClassSyllabusOverrides(overrides: Record<string, string>): void {
+  const normalized: Record<string, string> = {};
+  for (const [rawClass, rawCourse] of Object.entries(overrides || {})) {
+    const cls = String(rawClass || "").trim().toUpperCase();
+    const crs = String(rawCourse || "").trim().toUpperCase();
+    if (cls && crs) {
+      normalized[cls] = crs;
+    }
+  }
+  writeJsonFile(CLASS_SYLLABUS_OVERRIDES_FILENAME, normalized);
+}
+
 export function doesClassCodeMatchCourseCode(
   classCode: string,
   courseCode: string
 ): boolean {
-  const cleanClass = String(classCode || "").trim().toUpperCase();
-  const cleanCourse = String(courseCode || "").trim().toUpperCase();
-  if (!cleanClass || !cleanCourse) return false;
-  if (isLegoRoboticsClassCodePure(cleanClass) && !isLegoRoboticsClassCodePure(cleanCourse)) {
-    return false;
-  }
-  if (cleanClass === cleanCourse) return true;
-
-  const escapedCourse = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const exactTokenOrNumberedRegex = new RegExp(`^${escapedCourse}(?:$|\\d+$)`);
-  const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
-  return segments.some((seg) => exactTokenOrNumberedRegex.test(seg));
+  return doesClassCodeMatchCourseCodePure(classCode, courseCode);
 }
 
 export interface ResolvedStudyMaterials {
@@ -237,10 +358,16 @@ export function findLessonInSyllabus(
   sessionNumber: number
 ): CourseSession | undefined {
   const allCourses = getCoursesSyllabus();
-  const sorted = [...allCourses].sort((a, b) => b.courseCode.length - a.courseCode.length);
-  const matched = sorted.find((c) => doesClassCodeMatchCourseCode(classCode, c.courseCode));
+  const overrides = getClassSyllabusOverrides();
+  const resolution = resolveCourseSyllabusForClass(classCode, allCourses, overrides);
+  const matched = resolution.course;
   if (!matched) return undefined;
-  return matched.sessions.find((s) => s.sessionNumber === sessionNumber);
+  const sess = matched.sessions.find((s) => s.sessionNumber === sessionNumber);
+  if (!sess) return undefined;
+  if (isSyllabusContentPendingVerification(matched, sess)) {
+    return undefined;
+  }
+  return sess;
 }
 
 // ==========================================

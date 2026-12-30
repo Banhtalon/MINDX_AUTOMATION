@@ -3901,5 +3901,422 @@
         "homeworkBrief": "Tổng kết khóa học Thách Thức Sáng Tạo (SEMII) và lưu giữ hình ảnh/video sản phẩm Robot VEX IQ cuối khóa."
       }
     ]
+  },
+  {
+    "courseCode": "ROB4B",
+    "courseName": "ROB4B - [New] Robotics 4+ (Lego) - Cấp độ Cơ bản (Basic)",
+    "description": "Khung giáo trình Robotics 4+ (LEGO) cấp độ Cơ bản (14 buổi; Checkpoint 7 tiêu chí năng lực tại Buổi 5 & Buổi 9; Demo cuối khóa 5x1.0 tại Buổi 14). Trạng thái hiện tại: Chờ xác minh nội dung chi tiết từng buổi học.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
+    "platform": "LEGO Robotics 4+",
+    "contentStatus": "PENDING_VERIFICATION",
+    "sessions": [
+      {
+        "sessionNumber": 1,
+        "topic": "Khung buổi 1 — Làm quen bộ LEGO Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 1 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 1.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 2,
+        "topic": "Khung buổi 2 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 2 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 2.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 3,
+        "topic": "Khung buổi 3 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 3 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 3.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 4,
+        "topic": "Khung buổi 4 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 4 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 4.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 5,
+        "topic": "Khung buổi 5 — Đánh giá định kỳ lần 1 / Checkpoint 1 (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá 7 tiêu chí năng lực LEGO Robotics 4+ chặng 1 (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 5.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 6,
+        "topic": "Khung buổi 6 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 6 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 6.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 7,
+        "topic": "Khung buổi 7 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 7 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 7.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 8,
+        "topic": "Khung buổi 8 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 8 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 8.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 9,
+        "topic": "Khung buổi 9 — Đánh giá định kỳ lần 2 / Checkpoint 2 (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá 7 tiêu chí năng lực LEGO Robotics 4+ chặng 2 (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 9.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 10,
+        "topic": "Khung buổi 10 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 10 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 10.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 11,
+        "topic": "Khung buổi 11 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 11 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 11.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 12,
+        "topic": "Khung buổi 12 — Robotics 4+ Cơ bản (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 12 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 12.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 13,
+        "topic": "Khung buổi 13 — Chuẩn bị dự án cuối khóa (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 13 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 13.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 14,
+        "topic": "Khung buổi 14 — Tổng kết & Demo Sản phẩm cuối khóa (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá Demo 5 tiêu chí x 1.0 và 7 tiêu chí năng lực LEGO (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung tổng kết buổi 14.",
+        "contentStatus": "PENDING_VERIFICATION"
+      }
+    ]
+  },
+  {
+    "courseCode": "ROB4A",
+    "courseName": "ROB4A - [New] Robotics 4+ (Lego) - Cấp độ Nâng cao (Advanced)",
+    "description": "Khung giáo trình Robotics 4+ (LEGO) cấp độ Nâng cao (14 buổi; Checkpoint 7 tiêu chí năng lực tại Buổi 5 & Buổi 9; Demo cuối khóa 5x1.0 tại Buổi 14). Trạng thái hiện tại: Chờ xác minh nội dung chi tiết từng buổi học.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
+    "platform": "LEGO Robotics 4+",
+    "contentStatus": "PENDING_VERIFICATION",
+    "sessions": [
+      {
+        "sessionNumber": 1,
+        "topic": "Khung buổi 1 — Khởi động Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 1 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 1.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 2,
+        "topic": "Khung buổi 2 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 2 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 2.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 3,
+        "topic": "Khung buổi 3 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 3 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 3.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 4,
+        "topic": "Khung buổi 4 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 4 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 4.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 5,
+        "topic": "Khung buổi 5 — Đánh giá định kỳ lần 1 / Checkpoint 1 (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá 7 tiêu chí năng lực LEGO Robotics 4+ chặng 1 (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 5.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 6,
+        "topic": "Khung buổi 6 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 6 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 6.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 7,
+        "topic": "Khung buổi 7 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 7 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 7.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 8,
+        "topic": "Khung buổi 8 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 8 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 8.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 9,
+        "topic": "Khung buổi 9 — Đánh giá định kỳ lần 2 / Checkpoint 2 (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá 7 tiêu chí năng lực LEGO Robotics 4+ chặng 2 (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 9.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 10,
+        "topic": "Khung buổi 10 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 10 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 10.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 11,
+        "topic": "Khung buổi 11 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 11 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 11.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 12,
+        "topic": "Khung buổi 12 — Robotics 4+ Nâng cao (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 12 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 12.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 13,
+        "topic": "Khung buổi 13 — Chuẩn bị dự án cuối khóa (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 13 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 13.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 14,
+        "topic": "Khung buổi 14 — Tổng kết & Demo Sản phẩm cuối khóa (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá Demo 5 tiêu chí x 1.0 và 7 tiêu chí năng lực LEGO (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung tổng kết buổi 14.",
+        "contentStatus": "PENDING_VERIFICATION"
+      }
+    ]
+  },
+  {
+    "courseCode": "ROB4I",
+    "courseName": "ROB4I - [New] Robotics 4+ (Lego) - Cấp độ Chuyên sâu (Intensive)",
+    "description": "Khung giáo trình Robotics 4+ (LEGO) cấp độ Chuyên sâu (14 buổi; Checkpoint 7 tiêu chí năng lực tại Buổi 5 & Buổi 9; Demo cuối khóa 5x1.0 tại Buổi 14). Trạng thái hiện tại: Chờ xác minh nội dung chi tiết từng buổi học.",
+    "checkpointSessions": [
+      5,
+      9
+    ],
+    "platform": "LEGO Robotics 4+",
+    "contentStatus": "PENDING_VERIFICATION",
+    "sessions": [
+      {
+        "sessionNumber": 1,
+        "topic": "Khung buổi 1 — Khởi động Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 1 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 1.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 2,
+        "topic": "Khung buổi 2 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 2 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 2.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 3,
+        "topic": "Khung buổi 3 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 3 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 3.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 4,
+        "topic": "Khung buổi 4 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 4 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 4.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 5,
+        "topic": "Khung buổi 5 — Đánh giá định kỳ lần 1 / Checkpoint 1 (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá 7 tiêu chí năng lực LEGO Robotics 4+ chặng 1 (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 5.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 6,
+        "topic": "Khung buổi 6 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 6 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 6.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 7,
+        "topic": "Khung buổi 7 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 7 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 7.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 8,
+        "topic": "Khung buổi 8 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 8 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 8.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 9,
+        "topic": "Khung buổi 9 — Đánh giá định kỳ lần 2 / Checkpoint 2 (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá 7 tiêu chí năng lực LEGO Robotics 4+ chặng 2 (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 9.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 10,
+        "topic": "Khung buổi 10 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 10 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 10.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 11,
+        "topic": "Khung buổi 11 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 11 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 11.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 12,
+        "topic": "Khung buổi 12 — Robotics 4+ Chuyên sâu (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 12 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 12.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 13,
+        "topic": "Khung buổi 13 — Chuẩn bị dự án cuối khóa (Chờ xác minh)",
+        "keyKnowledge": [
+          "Nội dung buổi 13 đang chờ xác minh giáo trình chính thức."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung dặn dò buổi 13.",
+        "contentStatus": "PENDING_VERIFICATION"
+      },
+      {
+        "sessionNumber": 14,
+        "topic": "Khung buổi 14 — Tổng kết & Demo Sản phẩm cuối khóa (Chờ xác minh)",
+        "keyKnowledge": [
+          "Đánh giá Demo 5 tiêu chí x 1.0 và 7 tiêu chí năng lực LEGO (nội dung chi tiết đang chờ xác minh)."
+        ],
+        "homeworkBrief": "Chờ xác minh nội dung tổng kết buổi 14.",
+        "contentStatus": "PENDING_VERIFICATION"
+      }
+    ]
   }
 ]

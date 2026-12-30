@@ -9,9 +9,11 @@ import {
   isLegacyL15DriftErrorMessage,
 } from "@/lib/db/sqlite";
 import {
+  getClassSyllabusOverrides,
   getQuickTags,
   getCoursesSyllabus,
-  doesClassCodeMatchCourseCode,
+  isSyllabusContentPendingVerification,
+  resolveCourseSyllabusForClass,
   resolveSessionStudyMaterials,
   type CourseSyllabus,
   type RunningClassItem,
@@ -110,45 +112,41 @@ function isLegacyL15DriftSafe(msg?: string | null): boolean {
   );
 }
 
-function matchCourseForClassCodeStrict(
+function resolveCourseForClassCodeList(
   classCode: string | null | undefined,
-  syllabusList: CourseSyllabus[]
-): CourseSyllabus | undefined {
-  const cleanClass = String(classCode || "").trim().toUpperCase();
-  if (!cleanClass || !Array.isArray(syllabusList) || syllabusList.length === 0) {
-    return undefined;
+  syllabusList: CourseSyllabus[],
+  classOverrides?: Record<string, string>
+) {
+  if (typeof resolveCourseSyllabusForClass === "function") {
+    return resolveCourseSyllabusForClass(classCode, syllabusList, classOverrides);
   }
-  const isLegoSafe = (code: string): boolean =>
+  const cleanClass = String(classCode || "").trim().toUpperCase();
+  const isLego =
     typeof isLegoRoboticsClassCodePure === "function"
-      ? isLegoRoboticsClassCodePure(code)
-      : /(?:^|[-_\s])(?:KIND[-_\s]*ROB[A-Z0-9]*|ROB[46](?:[BAI][A-Z0-9]*|\+)?|LEGO[A-Z0-9]*|KIRO[A-Z0-9]*)(?=$|[-_\s])/i.test(
-          code
-        ) || /(?:RBT|ROBOTICS)\s*[46]\+/i.test(code);
-  const isClassLego = isLegoSafe(cleanClass);
-  const sorted = [...syllabusList].sort(
-    (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
+      ? isLegoRoboticsClassCodePure(cleanClass)
+      : false;
+  return {
+    status: "UNMATCHED" as const,
+    classCode: cleanClass,
+    isLego,
+    isRobotics: isLego,
+    course: null as CourseSyllabus | null,
+    matchedBy: "none" as const,
+    candidateCourseCodes: [] as string[],
+  };
+}
+
+function isSyllabusPendingSafe(
+  course?: Pick<CourseSyllabus, "contentStatus"> | null,
+  session?: { contentStatus?: string } | null
+): boolean {
+  if (typeof isSyllabusContentPendingVerification === "function") {
+    return isSyllabusContentPendingVerification(course, session);
+  }
+  return (
+    String(course?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION" ||
+    String(session?.contentStatus || "").toUpperCase() === "PENDING_VERIFICATION"
   );
-  const matcher =
-    typeof doesClassCodeMatchCourseCode === "function"
-      ? doesClassCodeMatchCourseCode
-      : (cls: string, crs: string) => {
-          const cCls = String(cls || "").trim().toUpperCase();
-          const cCrs = String(crs || "").trim().toUpperCase();
-          if (!cCls || !cCrs) return false;
-          if (cCls === cCrs) return true;
-          const escaped = cCrs.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          const re = new RegExp(`^${escaped}(?:$|\\d+$)`);
-          return cCls
-            .split(/[^A-Z0-9]+/)
-            .filter(Boolean)
-            .some((seg) => re.test(seg));
-        };
-  return sorted.find((c) => {
-    const courseCode = String(c?.courseCode || "").trim().toUpperCase();
-    if (!courseCode) return false;
-    if (isClassLego && !isLegoSafe(courseCode)) return false;
-    return matcher(cleanClass, courseCode);
-  });
 }
 
 function formatStartEndTimeSlot(startTime?: string | null, endTime?: string | null): string {
@@ -442,10 +440,97 @@ export async function GET(req: Request) {
         }))
     );
     const syllabusList = getCoursesSyllabus();
-    const matchedCourse = matchCourseForClassCodeStrict(classId, syllabusList);
-    const resolvedMaterials = safeResolveSessionStudyMaterialsList(matchedCourse, curSessNum);
+    const classSyllabusOverrides =
+      typeof getClassSyllabusOverrides === "function" ? getClassSyllabusOverrides() : {};
+    const courseResolution = resolveCourseForClassCodeList(
+      classId,
+      syllabusList,
+      classSyllabusOverrides
+    );
+    const matchedCourse = courseResolution.course || undefined;
+    const matchedSyllabusSession =
+      matchedCourse && curSessNum > 0 && Array.isArray(matchedCourse.sessions)
+        ? matchedCourse.sessions.find((s) => Number(s?.sessionNumber) === curSessNum)
+        : undefined;
+    const syllabusPendingVerification = Boolean(
+      matchedCourse && isSyllabusPendingSafe(matchedCourse, matchedSyllabusSession)
+    );
+
+    const resolvedMaterials = syllabusPendingVerification
+      ? { url: "", label: "", source: "none" as const }
+      : safeResolveSessionStudyMaterialsList(matchedCourse, curSessNum);
     const studyMaterialsUrl = resolvedMaterials.url;
     const studyMaterialsLabel = resolvedMaterials.label;
+
+    const liveLmsTopic = String(curSessRow?.lmsTopic || "").trim();
+    const resolvedSessionMeta = (() => {
+      if (liveLmsTopic) {
+        return {
+          topic: liveLmsTopic,
+          keyKnowledge:
+            !syllabusPendingVerification && Array.isArray(matchedSyllabusSession?.keyKnowledge)
+              ? matchedSyllabusSession.keyKnowledge
+              : [],
+          homeworkBrief:
+            !syllabusPendingVerification && typeof matchedSyllabusSession?.homeworkBrief === "string"
+              ? matchedSyllabusSession.homeworkBrief
+              : "",
+          source: "lms" as const,
+          blockedUnverifiedSyllabus: syllabusPendingVerification,
+        };
+      }
+      if (!syllabusPendingVerification && matchedSyllabusSession) {
+        return {
+          topic: String(matchedSyllabusSession.topic || "").trim(),
+          keyKnowledge: Array.isArray(matchedSyllabusSession.keyKnowledge)
+            ? matchedSyllabusSession.keyKnowledge
+            : [],
+          homeworkBrief:
+            typeof matchedSyllabusSession.homeworkBrief === "string"
+              ? matchedSyllabusSession.homeworkBrief
+              : "",
+          source: "syllabus" as const,
+          blockedUnverifiedSyllabus: false,
+        };
+      }
+      return {
+        topic: "",
+        keyKnowledge: [] as string[],
+        homeworkBrief: "",
+        source: "none" as const,
+        blockedUnverifiedSyllabus: syllabusPendingVerification,
+      };
+    })();
+
+    const sanitizedSessions = syllabusPendingVerification
+      ? allSessions.map((s) => {
+          const hasLmsTopic = Boolean(String(s.lmsTopic || "").trim());
+          if (hasLmsTopic) return s;
+          const isSyllabusSourced =
+            String(s.topicSource || "").trim().toUpperCase() === "SYLLABUS";
+          if (!isSyllabusSourced) return s;
+          return {
+            ...s,
+            topic: "",
+          };
+        })
+      : allSessions;
+
+    const matchedCourseResolution = {
+      status: courseResolution.status,
+      classCode: courseResolution.classCode,
+      isLego: courseResolution.isLego,
+      isRobotics: courseResolution.isRobotics,
+      courseCode: matchedCourse?.courseCode || null,
+      courseName: matchedCourse?.courseName || null,
+      matchedBy: courseResolution.matchedBy,
+      candidateCourseCodes: courseResolution.candidateCourseCodes,
+      contentStatus:
+        matchedSyllabusSession?.contentStatus ||
+        matchedCourse?.contentStatus ||
+        (matchedCourse ? "VERIFIED" : null),
+      ...(courseResolution.reason ? { reason: courseResolution.reason } : {}),
+    };
     const nextSessRow =
       curSessNum > 0
         ? allSessions.find((s) => Number(s.sessionNumber) === curSessNum + 1)
@@ -499,13 +584,17 @@ export async function GET(req: Request) {
         lmsBaseUrl,
         lmsClassIds,
         lmsClassId: classId ? lmsClassIds[classId] || undefined : undefined,
-        sessions: allSessions,
+        sessions: sanitizedSessions,
         students: allStudents,
         feedbacks,
         previousQuickTagsByStudent,
         pendingClassroomLogsCount,
         quickTags,
         syllabusList,
+        classSyllabusOverrides,
+        syllabusPendingVerification,
+        matchedCourseResolution,
+        resolvedSessionMeta,
         zaloTemplates,
         runningClasses,
         checkpointStageInfo,

@@ -18,7 +18,13 @@ import os from "node:os";
 import path from "node:path";
 import AdmZip from "adm-zip";
 import { getDynamicLmsApiWriteEnvValue } from "../config";
-import { getCoursesSyllabus } from "../db/json-config";
+import {
+  detectUnverifiedSyllabusPayloadLeak,
+  getClassSyllabusOverrides,
+  getCoursesSyllabus,
+  isSyllabusContentPendingVerification,
+  resolveCourseSyllabusForClass,
+} from "../db/json-config";
 import { resolveSession14ClassSummaryUploadScope } from "../spck/session14-summary-scope";
 import { escapeHtmlText, parseJsonArraySafe } from "../spck/spck-ui-helpers";
 import {
@@ -7410,7 +7416,13 @@ function resolveCheckpointRateAreaMeta(params: {
       m && m.source === tier && m.type === "RATE" && !usedAreaIds.has(m.id.toLowerCase())
     );
 
-  const tiers: Array<CourseAreaMeta["source"]> = ["checkpoint-exact", "checkpoint", "final"];
+  const tiers: Array<CourseAreaMeta["source"]> = [
+    "checkpoint-exact",
+    "checkpoint",
+    "specific-exact",
+    "final",
+    "default",
+  ];
   for (const tier of tiers) {
     for (const cid of candidateIds) {
       const hit = courseAreaMetaMap.get(cid.toLowerCase());
@@ -8335,6 +8347,35 @@ export async function uploadSessionCommentsViaApi(
     options.syncSlotMeta === true;
 
   if (hasExplicitSlotMeta) {
+    const syllabusListForMeta = getSafeSyllabusListWrite();
+    const classOverridesForMeta = (() => {
+      try {
+        return typeof getClassSyllabusOverrides === "function"
+          ? getClassSyllabusOverrides()
+          : {};
+      } catch {
+        return {};
+      }
+    })();
+
+    // Fail-closed defense-in-depth: block pushing unverified PENDING_VERIFICATION syllabus content to LMS
+    const metaLeakCheck = detectUnverifiedSyllabusPayloadLeak({
+      classCode,
+      sessionNumber,
+      topic: options.topic,
+      keyKnowledge: options.keyKnowledge,
+      homeworkBrief: options.homeworkBrief,
+      syllabusList: syllabusListForMeta,
+      classOverrides: classOverridesForMeta,
+    });
+    if (metaLeakCheck.blocked) {
+      throw new LmsWriteStrictError(
+        metaLeakCheck.reason ||
+          `[UNVERIFIED_SYLLABUS_CONTENT_BLOCKED] Không được đẩy nội dung giáo trình chưa xác minh lên LMS.`,
+        { errorCode: "UNVERIFIED_SYLLABUS_CONTENT_BLOCKED" }
+      );
+    }
+
     try {
       let resolvedTopic = (options.topic || "").trim();
       let resolvedKeyKnowledge = Array.isArray(options.keyKnowledge)
@@ -8344,23 +8385,21 @@ export async function uploadSessionCommentsViaApi(
 
       if (
         (!resolvedTopic || resolvedKeyKnowledge.length === 0 || !resolvedHomeworkBrief) &&
-        typeof getCoursesSyllabus === "function"
+        syllabusListForMeta.length > 0
       ) {
-        const syllabusList = [...(getCoursesSyllabus() || [])].sort(
-          (a, b) =>
-            String(b?.courseCode || "").trim().length - String(a?.courseCode || "").trim().length
+        const courseRes = resolveCourseSyllabusForClass(
+          classCode,
+          syllabusListForMeta,
+          classOverridesForMeta
         );
-        const matchedCourse = syllabusList.find((c) => {
-          const code = String(c?.courseCode || "").trim().toUpperCase();
-          if (!code || !classCode.includes(code)) return false;
-          // Generic ROB belongs to VEX/IoT; never match it onto LEGO classes
-          if (isLegoClass && !isLegoRoboticsClassCodePure(code)) return false;
-          return true;
-        });
+        const matchedCourse = courseRes.course;
         const matchedSess = matchedCourse?.sessions?.find(
           (s) => s.sessionNumber === sessionNumber
         );
-        if (matchedSess) {
+        const isUnverifiedSyllabus = Boolean(
+          matchedCourse && isSyllabusContentPendingVerification(matchedCourse, matchedSess)
+        );
+        if (matchedSess && !isUnverifiedSyllabus) {
           if (!resolvedTopic && matchedSess.topic) {
             resolvedTopic = String(matchedSess.topic).trim();
           }
@@ -9733,6 +9772,23 @@ export async function uploadSessionCommentsViaApi(
         );
       }
 
+      const hasCourseProcessCheckpointSession =
+        Array.isArray(courseProcess?.checkpointSessions) &&
+        courseProcess.checkpointSessions.some(
+          (cs: any) => Number(cs?.session) === sessionNumber
+        );
+      const hasExistingCheckpointAreaOnStudent = existingAreas.some(
+        (a: any) =>
+          a &&
+          typeof a === "object" &&
+          (String(a?.type || "").trim().toUpperCase() === "CHECKPOINT" || Boolean(a?.checkpoint))
+      );
+      const shouldIncludeCheckpointSlotType =
+        !isLegoClass ||
+        hasCourseProcessCheckpointSession ||
+        hasExistingCheckpointAreaOnStudent ||
+        Boolean(checkpointWritePlan);
+
       const checkpointTopLevelFields = isCheckpointStudent
         ? (() => {
             const effectiveLt = checkpointWritePlan
@@ -9749,7 +9805,7 @@ export async function uploadSessionCommentsViaApi(
               courseProcess,
             });
             return {
-              slotType: "CheckPoint",
+              ...(shouldIncludeCheckpointSlotType ? { slotType: "CheckPoint" } : {}),
               ...(computedRankInfo.totalScore !== undefined
                 ? { totalScore: computedRankInfo.totalScore }
                 : {}),

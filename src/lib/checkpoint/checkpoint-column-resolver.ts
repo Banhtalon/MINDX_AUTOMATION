@@ -5,7 +5,10 @@
  * dataset-only upload mistakes (e.g. student only uploaded `car-sales-data.csv` without `.ipynb`/`.py`).
  */
 
-import { isRoboticsClassCodePure } from "./competency-specs";
+import {
+  isLegoRoboticsClassCodePure,
+  isRoboticsClassCodePure,
+} from "./competency-specs";
 
 function getPureBasename(raw: string): string {
   const cleaned = String(raw || "").replace(/[\\/]+$/, "");
@@ -119,24 +122,34 @@ export function resolveCheckpointColumnStage(col?: MatrixColumnLike | null): 1 |
 
 /**
  * Maps Checkpoint stage (`1` or `2`) to the canonical session number of the class
- * (Coding: `5` & `9`; Robotics: `4` & `8`).
+ * (LEGO Robotics 4+/6+: `5` & `9`; VEX Robotics: `4` & `8`; Coding: `5` & `9`).
+ * Checks `isLegoRoboticsClassCodePure` BEFORE `isRoboticsClassCodePure` because LEGO is a subset of Robotics.
  */
 export function getCanonicalCheckpointSessionNumber(
   stage: 1 | 2,
   classCode?: string | null
 ): number {
+  if (isLegoRoboticsClassCodePure(classCode || "")) {
+    return stage === 1 ? 5 : 9;
+  }
   const isRob = isRoboticsClassCodePure(classCode || "");
   if (isRob) return stage === 1 ? 4 : 8;
   return stage === 1 ? 5 : 9;
 }
 
 /**
- * Returns the Checkpoint stage (`1` or `2`) if `sessionNumber` is a Checkpoint session for `classCode`.
+ * Returns the Checkpoint stage (`1` or `2`) if `sessionNumber` is a Checkpoint session for `classCode`
+ * (LEGO Robotics 4+/6+: `5` & `9`; VEX Robotics: `4` & `8`; Coding: `5` & `9`).
  */
 export function getCheckpointStageFromSessionNumber(
   classCode: string | null | undefined,
   sessionNumber: number
 ): 1 | 2 | null {
+  if (isLegoRoboticsClassCodePure(classCode || "")) {
+    if (sessionNumber === 5) return 1;
+    if (sessionNumber === 9) return 2;
+    return null;
+  }
   const isRob = isRoboticsClassCodePure(classCode || "");
   if (isRob) {
     if (sessionNumber === 4) return 1;
@@ -250,9 +263,15 @@ function matchesCourseTokenPure(classCode: string, courseCode: string): boolean 
 export function extractCourseCodeFromClassCode(classCode: string): string {
   const upper = String(classCode || "").trim().toUpperCase();
   const known = [
+    "ROB4B",
+    "ROB4A",
+    "ROB4I",
     "SEMIA",
     "SEMIB",
     "SEMII",
+    "PREB",
+    "PREA",
+    "PREI",
     "ARMI",
     "ARMA",
     "ARMB",
@@ -282,7 +301,7 @@ export function extractCourseCodeFromClassCode(classCode: string): string {
   }
   const segs = upper.split(/[^A-Z0-9]+/).filter(Boolean);
   const candidate =
-    segs.find((s) => !/^VT$|^HN$|^HCM$|^C4K$|^ROB$|^HB$/i.test(s)) || segs[0] || "CODING";
+    segs.find((s) => !/^VT$|^HN$|^HCM$|^C4K$|^ROB$|^HB$|^KIND$/i.test(s)) || segs[0] || "CODING";
   const cleaned = (candidate.replace(/\d+$/, "") || candidate).replace(/[^A-Z0-9]/g, "");
   return cleaned || "CODING";
 }
