@@ -20,9 +20,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { config } from "../config";
 import { assertPathAllowed } from "../security/path-allowlist";
 import {
   classSessionRepo,
@@ -53,12 +51,13 @@ import {
   resolveCourseSyllabusForClass,
 } from "../curriculum/course-progression";
 import {
-  getSubstituteClassMeta,
-  normalizeTeacherUsername,
+  inspectSubstituteStoreForClass,
+  inspectTeacherVerifiedClassesForClass,
+  isClassOwnershipUnverifiedForActiveAccount,
+  resolveActiveTeacherAccountIdentity,
   type SubstituteClassEntry,
   type TeacherClassRole,
 } from "../classes/substitute-classes";
-import { resolveLmsTokenFilePath } from "../lms/lms-http-client";
 import {
   calculateCompetencyAverageForClassPure,
   isDedicatedCheckpointLessonPure,
@@ -102,12 +101,22 @@ export type ProgressBtvnStatus =
   | "GRADED"
   | "SUBMITTED_UNGRADED"
   | "NOT_SUBMITTED"
-  | "REDO";
+  | "REDO"
+  | "UNKNOWN";
 
 export type IssueEvidenceSource = "classroom_log" | "session_note";
 
+export type TeacherScopeRestrictionReason =
+  | "NONE"
+  | "SUBSTITUTE"
+  | "TRANSFERRED_OUT"
+  | "ROTATED_SESSIONS"
+  | "UNVERIFIED_ACCOUNT_SCOPE"
+  | "LEGACY_UNVERIFIED_OWNER";
+
 export interface TeacherProgressScope {
   teacherScopeKey: string;
+  ownerAccountKey?: string;
   role: TeacherClassRole;
   isRestricted: boolean;
   allowedSessionNumbers: number[] | null;
@@ -115,6 +124,8 @@ export interface TeacherProgressScope {
   mainTeacherName?: string;
   transferredAfterSession?: number;
   otherTeacherBySession: Record<string, string>;
+  scopeReason?: TeacherScopeRestrictionReason;
+  syncGuidance?: string;
 }
 
 export interface StudentProgressDeduplicatedIssue {
@@ -169,10 +180,12 @@ export interface StudentProgressTimelineItem {
 
 export interface StudentProgressBtvnOverview {
   assignedCount: number;
+  knownAssignedCount: number;
   gradedCount: number;
   submittedUngradedCount: number;
   notSubmittedCount: number;
   redoCount: number;
+  missingDataCount: number;
   avgScore100: number | null;
   submissionRatePct: number | null;
 }
@@ -216,6 +229,12 @@ export interface StudentProgressOverview {
   verifiedOrApprovedCommentsCount: number;
 }
 
+export type ProgressAiUnavailableCode =
+  | "NO_SCOPED_SESSIONS"
+  | "NO_LEARNING_DATA"
+  | "UNVERIFIED_ACCOUNT_SCOPE"
+  | "LEGACY_UNVERIFIED_OWNER";
+
 export interface StudentProgressProfile {
   classId: string;
   studentId: string;
@@ -228,6 +247,9 @@ export interface StudentProgressProfile {
   historyFingerprint: string;
   previewExcerpt: string;
   previewExcerptHash: string;
+  canAnalyzeAi: boolean;
+  aiUnavailableCode?: ProgressAiUnavailableCode;
+  aiUnavailableReason?: string;
 }
 
 export interface BuildStudentProgressParams {
@@ -307,10 +329,6 @@ const ISSUE_CLASSIFY_RULES: ReadonlyArray<{ key: string; re: RegExp }> = [
   },
 ];
 
-const STARTUP_TEACHER_USERNAME = normalizeTeacherUsername(
-  config.lmsUsername || config.teachingUsername || ""
-);
-
 function sha256Hex(raw: string): string {
   return crypto.createHash("sha256").update(raw).digest("hex");
 }
@@ -327,22 +345,6 @@ export function isSyllabusPendingVerification(
     course as Pick<CourseSyllabus, "contentStatus"> | null | undefined,
     sess as Pick<CourseSession, "contentStatus"> | null | undefined
   );
-}
-
-function assertReadablePathWithinAllowlistOrTmp(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  const realTarget = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
-  try {
-    const realTmp = fs.realpathSync(os.tmpdir());
-    const normReal = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
-    const normTmp = process.platform === "win32" ? realTmp.toLowerCase() : realTmp;
-    if (normReal === normTmp || normReal.startsWith(normTmp + path.sep)) {
-      return realTarget;
-    }
-  } catch {
-    // Fall through to strict Path Allowlist verification
-  }
-  return assertPathAllowed(realTarget);
 }
 
 /**
@@ -378,99 +380,6 @@ function readClassSyllabusOverridesReadOnly(): Record<string, string> {
   }
 }
 
-function findMatchedCourseInSyllabus(
-  classCode: string,
-  syllabusList: readonly CourseSyllabus[]
-): CourseSyllabus | undefined {
-  const overrides = readClassSyllabusOverridesReadOnly();
-  const res = resolveCourseSyllabusForClass(classCode, syllabusList, overrides);
-  return res.course || undefined;
-}
-
-interface SafeTeacherTokenIdentity {
-  username: string;
-  email: string;
-  userId: string;
-}
-
-/**
- * Reads non-secret identity metadata (`username`, `email`, `userId`) from cached LMS teacher token file
- * without ever reading or exposing `idToken`, `refreshToken`, `firebaseApiKey`, or launching Playwright.
- */
-function readSafeTeacherTokenMetadata(): SafeTeacherTokenIdentity | null {
-  try {
-    const tokenPath = resolveLmsTokenFilePath("TEACHER");
-    if (!tokenPath) return null;
-    const safeTokenPath = assertReadablePathWithinAllowlistOrTmp(tokenPath);
-    if (!fs.existsSync(safeTokenPath)) return null;
-    const raw = fs.readFileSync(safeTokenPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    if (parsed.role && String(parsed.role).toUpperCase() !== "TEACHER") return null;
-
-    const username = normalizeTeacherUsername(parsed.username || "");
-    const email = String(parsed.email || "").trim().toLowerCase();
-    const userId = String(parsed.userId || "").trim();
-    if (!username && !email && !userId) return null;
-    return { username, email, userId };
-  } catch {
-    return null;
-  }
-}
-
-function resolveActiveTeacherAccountSignature(override?: string): string {
-  const cleanOverride = normalizeTeacherUsername(override || "");
-  if (cleanOverride) {
-    return `override:${cleanOverride}`;
-  }
-
-  const liveEnvRaw = (
-    process.env.LMS_USERNAME ||
-    process.env.TEACHING_USERNAME ||
-    process.env.MINDX_USERNAME ||
-    ""
-  ).trim();
-  const liveEnvNorm = normalizeTeacherUsername(liveEnvRaw);
-  const envMutatedSinceStartup =
-    Boolean(liveEnvNorm) && liveEnvNorm !== STARTUP_TEACHER_USERNAME;
-
-  const tokenMeta = readSafeTeacherTokenMetadata();
-  const hasExplicitTokenDir = Boolean(
-    process.env.MINDX_LMS_TOKEN_DIR?.trim() || process.env.MINDX_ROLE_STATE_DIR?.trim()
-  );
-
-  if (tokenMeta) {
-    const tokenUserNorm =
-      tokenMeta.username || normalizeTeacherUsername(tokenMeta.email);
-    const tokenMatchesEnv =
-      !liveEnvNorm ||
-      (tokenUserNorm !== "" && tokenUserNorm === liveEnvNorm) ||
-      (tokenMeta.email !== "" && tokenMeta.email === liveEnvRaw.toLowerCase());
-
-    if ((hasExplicitTokenDir && !envMutatedSinceStartup) || tokenMatchesEnv) {
-      const parts = [
-        tokenMeta.userId ? `uid:${tokenMeta.userId}` : "",
-        tokenUserNorm ? `u:${tokenUserNorm}` : "",
-        tokenMeta.email ? `e:${tokenMeta.email}` : "",
-      ].filter(Boolean);
-      if (parts.length > 0) {
-        return parts.join("|");
-      }
-    }
-  }
-
-  if (liveEnvNorm) {
-    const envEmail = liveEnvRaw.includes("@") ? liveEnvRaw.toLowerCase() : "";
-    return envEmail ? `u:${liveEnvNorm}|e:${envEmail}` : `u:${liveEnvNorm}`;
-  }
-
-  if (STARTUP_TEACHER_USERNAME) {
-    return `u:${STARTUP_TEACHER_USERNAME}`;
-  }
-
-  return "local:default_teacher";
-}
-
 function normalizeValidSessionNumbers(nums?: readonly number[] | null): number[] {
   if (!Array.isArray(nums)) return [];
   const out = new Set<number>();
@@ -486,8 +395,10 @@ function normalizeValidSessionNumbers(nums?: readonly number[] | null): number[]
 /**
  * Resolves the active teacher's deterministic progress scope & allowed sessions for `classId`.
  * - `allowedSessionNumbers === null`: full access (MAIN owner of an unchanged class with 0 other-teacher sessions).
- * - `allowedSessionNumbers === number[]`: strictly restricted subset for SUBSTITUTE, TRANSFERRED_OUT, or rotated/covered sessions.
- * - Deterministic `teacherScopeKey`: SHA-256 over normalized account + role + allowedSessions signature (0 raw PII/secrets).
+ * - `allowedSessionNumbers === number[]`: strictly restricted subset for SUBSTITUTE, TRANSFERRED_OUT, rotated sessions,
+ *   or fail-closed (`[]`) when account ownership is unverified/ambiguous (`UNVERIFIED_ACCOUNT_SCOPE` / `LEGACY_UNVERIFIED_OWNER`).
+ * - `ownerAccountKey`: stable owner identity (NEVER derived from session list!).
+ * - Deterministic `teacherScopeKey`: SHA-256 over normalized account + role + allowedSessions + scopeReason (0 raw PII/secrets).
  */
 export function resolveTeacherProgressScope(
   classId: string,
@@ -497,15 +408,74 @@ export function resolveTeacherProgressScope(
   }
 ): TeacherProgressScope {
   const normalizedClassId = String(classId || "").trim().toUpperCase();
-  const accountSignature = resolveActiveTeacherAccountSignature(
+  const accountOpts = options?.teacherAccountOverride
+    ? { teacherAccountOverride: options.teacherAccountOverride }
+    : undefined;
+  const activeIdentity = resolveActiveTeacherAccountIdentity(
     options?.teacherAccountOverride
   );
-  const subMeta =
-    options?.substituteMetaOverride !== undefined
-      ? options.substituteMetaOverride
-      : normalizedClassId
-        ? getSubstituteClassMeta(normalizedClassId)
-        : null;
+
+  // When substituteMetaOverride is NOT passed, inspect per-account store + LMS-verified ownership
+  let subMeta: SubstituteClassEntry | null = null;
+  let canonicalOwnerKey = activeIdentity.ownerKey;
+  let failClosedReason: "UNVERIFIED_ACCOUNT_SCOPE" | "LEGACY_UNVERIFIED_OWNER" | null = null;
+  let failClosedGuidance: string | undefined = undefined;
+
+  if (options?.substituteMetaOverride !== undefined) {
+    subMeta = options.substituteMetaOverride;
+  } else if (normalizedClassId) {
+    const subInspection = inspectSubstituteStoreForClass(normalizedClassId, accountOpts);
+    const verifiedInspection = inspectTeacherVerifiedClassesForClass(
+      normalizedClassId,
+      accountOpts
+    );
+    // Keep canonical `uid:` owner key across temporary token expiry if matched bucket has one
+    if (
+      !canonicalOwnerKey.startsWith("uid:") &&
+      subInspection.matchedBucketOwnerKey?.startsWith("uid:")
+    ) {
+      canonicalOwnerKey = subInspection.matchedBucketOwnerKey;
+    } else if (
+      !canonicalOwnerKey.startsWith("uid:") &&
+      verifiedInspection.matchedBucketOwnerKey?.startsWith("uid:")
+    ) {
+      canonicalOwnerKey = verifiedInspection.matchedBucketOwnerKey;
+    }
+
+    const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(
+      normalizedClassId,
+      accountOpts
+    );
+    if (ownershipCheck.unverified) {
+      failClosedReason = ownershipCheck.reason || "UNVERIFIED_ACCOUNT_SCOPE";
+      failClosedGuidance = ownershipCheck.guidance;
+    } else {
+      subMeta = subInspection.activeEntry;
+    }
+  }
+
+  if (failClosedReason) {
+    const excludedAll = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    const scopeCanonical = JSON.stringify({
+      v: 1,
+      account: canonicalOwnerKey,
+      role: "MAIN",
+      allowed: [],
+      reason: failClosedReason,
+    });
+    const teacherScopeKey = `scope_${sha256Hex(scopeCanonical).slice(0, 32)}`;
+    return {
+      teacherScopeKey,
+      ownerAccountKey: canonicalOwnerKey,
+      role: "MAIN",
+      isRestricted: true,
+      allowedSessionNumbers: [],
+      excludedSessionNumbers: excludedAll,
+      otherTeacherBySession: {},
+      scopeReason: failClosedReason,
+      ...(failClosedGuidance ? { syncGuidance: failClosedGuidance } : {}),
+    };
+  }
 
   const otherTeacherBySession: Record<string, string> = {};
   const otherSessionSet = new Set<number>();
@@ -536,6 +506,7 @@ export function resolveTeacherProgressScope(
       : undefined;
 
   let allowedSessionNumbers: number[] | null = null;
+  let scopeReason: TeacherScopeRestrictionReason = "NONE";
 
   if (role === "SUBSTITUTE") {
     const allowedSet = new Set<number>(substituteSessions);
@@ -545,6 +516,7 @@ export function resolveTeacherProgressScope(
       }
     }
     allowedSessionNumbers = Array.from(allowedSet).sort((a, b) => a - b);
+    scopeReason = "SUBSTITUTE";
   } else if (role === "TRANSFERRED_OUT") {
     if (myScheduledSessions.length > 0) {
       allowedSessionNumbers = myScheduledSessions.filter((s) => {
@@ -566,6 +538,7 @@ export function resolveTeacherProgressScope(
       // Fail-closed when transferred out with unknown handover point
       allowedSessionNumbers = [];
     }
+    scopeReason = "TRANSFERRED_OUT";
   } else {
     // MAIN role: if another teacher taught some sessions (mid-course takeover or substitute coverage),
     // restrict to sessions NOT taught solely by another teacher.
@@ -578,8 +551,10 @@ export function resolveTeacherProgressScope(
         }
       }
       allowedSessionNumbers = allowed;
+      scopeReason = "ROTATED_SESSIONS";
     } else {
       allowedSessionNumbers = null;
+      scopeReason = "NONE";
     }
   }
 
@@ -595,7 +570,7 @@ export function resolveTeacherProgressScope(
 
   const scopeCanonical = JSON.stringify({
     v: 1,
-    account: accountSignature,
+    account: canonicalOwnerKey,
     role,
     allowed: allowedSessionNumbers === null ? "ALL" : allowedSessionNumbers,
   });
@@ -603,6 +578,7 @@ export function resolveTeacherProgressScope(
 
   return {
     teacherScopeKey,
+    ownerAccountKey: canonicalOwnerKey,
     role,
     isRestricted: allowedSessionNumbers !== null,
     allowedSessionNumbers,
@@ -612,6 +588,7 @@ export function resolveTeacherProgressScope(
       ? { transferredAfterSession: transferredAfter }
       : {}),
     otherTeacherBySession,
+    scopeReason,
   };
 }
 
@@ -839,6 +816,30 @@ interface ScopedBtvnExtractionResult {
   overview: StudentProgressBtvnOverview;
 }
 
+const VALID_MATRIX_BTVN_STATUSES = new Set([
+  "GRADED",
+  "SUBMITTED_UNGRADED",
+  "NOT_SUBMITTED",
+  "REDO_REQUESTED",
+  "REDO",
+]);
+
+function btvnStatusPriority(status: ProgressBtvnStatus): number {
+  switch (status) {
+    case "GRADED":
+      return 5;
+    case "REDO":
+      return 4;
+    case "SUBMITTED_UNGRADED":
+      return 3;
+    case "NOT_SUBMITTED":
+      return 2;
+    case "UNKNOWN":
+    default:
+      return 1;
+  }
+}
+
 function extractScopedCodingBtvn(params: {
   classId: string;
   studentId: string;
@@ -853,7 +854,14 @@ function extractScopedCodingBtvn(params: {
     maxScore: number | null;
     title?: string;
   }> = [];
-  const coveredSessions = new Set<number>();
+
+  const excludedSubmissionIds = new Set<string>();
+  const matrixBtvnColCountBySession = new Map<number, number>();
+  const matrixCheckpointSessions = new Set<number>();
+  const unresolvedMatrixColsBySession = new Map<
+    number,
+    Array<{ columnId: string; title?: string; lessonId?: string }>
+  >();
 
   // 1. Primary source: score_matrix_cache
   try {
@@ -873,7 +881,9 @@ function extractScopedCodingBtvn(params: {
         );
       });
 
+      const cpColIds = new Set<string>();
       for (const col of matrix.columns) {
+        const colId = String(col?.columnId || "").trim();
         const isCpCol =
           isDedicatedCheckpointLessonPure({
             title: col?.title,
@@ -884,18 +894,66 @@ function extractScopedCodingBtvn(params: {
             title: col?.title,
             lessonType: col?.lessonType,
           }) !== null;
-        if (isCpCol) continue;
+        if (isCpCol) {
+          if (colId) cpColIds.add(colId);
+          const cpSess = Math.trunc(Number(col?.sessionNumber || 0));
+          if (cpSess >= 1 && cpSess <= 14) matrixCheckpointSessions.add(cpSess);
+        }
+      }
+
+      // Exclude all submissionIds belonging to Checkpoint columns across matrix rows
+      for (const row of matrix.rows) {
+        const cells = row?.cells;
+        if (!cells || typeof cells !== "object") continue;
+        for (const cpColId of cpColIds) {
+          const cpSubId = String(cells[cpColId]?.submissionId || "").trim();
+          if (cpSubId) excludedSubmissionIds.add(cpSubId);
+        }
+      }
+
+      for (const col of matrix.columns) {
+        const colId = String(col?.columnId || "").trim();
+        if (!colId || cpColIds.has(colId)) continue;
 
         const sNum = Math.trunc(Number(col?.sessionNumber || 0));
         if (!scopedSessionSet.has(sNum)) continue;
 
-        const colId = String(col?.columnId || "").trim();
-        if (!colId) continue;
+        matrixBtvnColCountBySession.set(
+          sNum,
+          (matrixBtvnColCountBySession.get(sNum) || 0) + 1
+        );
 
+        const colTitle =
+          typeof col?.title === "string" && col.title.trim()
+            ? col.title.trim()
+            : undefined;
         const cell = studentRow?.cells?.[colId];
-        const rawStatus = String(cell?.status || "NOT_SUBMITTED").trim().toUpperCase();
+        const rawStatus =
+          cell && typeof cell.status === "string"
+            ? cell.status.trim().toUpperCase()
+            : "";
+
+        // Missing studentRow OR missing/invalid cell in legacy cache:
+        // NEVER synthesize NOT_SUBMITTED and NEVER mark session as covered!
+        if (!studentRow || !cell || !VALID_MATRIX_BTVN_STATUSES.has(rawStatus)) {
+          const list = unresolvedMatrixColsBySession.get(sNum) || [];
+          list.push({
+            columnId: colId,
+            title: colTitle,
+            lessonId:
+              typeof col?.lessonId === "string" ? col.lessonId.trim() : undefined,
+          });
+          unresolvedMatrixColsBySession.set(sNum, list);
+          continue;
+        }
+
+        const cellSubId = String(cell?.submissionId || "").trim();
+        if (cellSubId) excludedSubmissionIds.add(cellSubId);
+
         const maxScore =
-          typeof cell?.maxScore === "number" && Number.isFinite(cell.maxScore) && cell.maxScore > 0
+          typeof cell?.maxScore === "number" &&
+          Number.isFinite(cell.maxScore) &&
+          cell.maxScore > 0
             ? cell.maxScore
             : 100;
 
@@ -924,28 +982,38 @@ function extractScopedCodingBtvn(params: {
           status,
           score,
           maxScore,
-          title: typeof col?.title === "string" ? col.title.trim() : undefined,
+          title: colTitle,
         });
-        coveredSessions.add(sNum);
       }
     }
   } catch {
     // ignore stripped env
   }
 
-  // 2. Fallback source A: homework_submissions table for sessions not covered by score_matrix_cache
+  // 2. Load Fallback source A: homework_submissions (filtered against excluded/checkpoint submissionIds)
+  interface HwFallbackRow {
+    submissionId: string;
+    sessionNumber: number;
+    status: ProgressBtvnStatus;
+    score: number | null;
+    maxScore: number;
+  }
+  const hwCandidatesBySession = new Map<number, HwFallbackRow[]>();
   try {
     const db = typeof getDb === "function" ? getDb() : null;
     if (typeof (db as any)?.prepare === "function") {
+      const altId = lmsStudentId && lmsStudentId !== studentId ? lmsStudentId : "";
       const hwRows = (db as any)
         .prepare(
-          `SELECT sessionId, decision, calculatedScore, teacherOverrideScore, status, lmsSubmissionStatus
+          `SELECT submissionId, sessionId, originalFileName, decision, calculatedScore, teacherOverrideScore, status, lmsSubmissionStatus
            FROM homework_submissions
-           WHERE classId = ? AND studentId = ?
+           WHERE classId = ? AND (studentId = ? OR (? <> '' AND studentId = ?))
            ORDER BY id DESC`
         )
-        .all(classId, studentId) as Array<{
+        .all(classId, studentId, altId, altId) as Array<{
+        submissionId?: string;
         sessionId: string;
+        originalFileName?: string | null;
         decision?: string;
         calculatedScore?: number | null;
         teacherOverrideScore?: number | null;
@@ -955,7 +1023,26 @@ function extractScopedCodingBtvn(params: {
 
       for (const row of hwRows) {
         const sNum = parseSessionNumberSafe(row.sessionId);
-        if (!scopedSessionSet.has(sNum) || coveredSessions.has(sNum)) continue;
+        if (!scopedSessionSet.has(sNum)) continue;
+
+        const subId = String(row.submissionId || "").trim();
+        if (subId && excludedSubmissionIds.has(subId)) continue;
+
+        // Exclude submissions clearly tied to Checkpoint lessons
+        const fileName = String(row.originalFileName || "").trim();
+        if (
+          isDedicatedCheckpointLessonPure({ title: fileName || subId }) ||
+          resolveCheckpointColumnStagePure({ id: subId, title: fileName }) !== null
+        ) {
+          continue;
+        }
+        // If matrix has ONLY a Checkpoint column on this session (0 BTVN columns), skip BTVN fallback
+        if (
+          matrixCheckpointSessions.has(sNum) &&
+          !matrixBtvnColCountBySession.has(sNum)
+        ) {
+          continue;
+        }
 
         const decisionUpper = String(row.decision || "").trim().toUpperCase();
         const statusUpper = String(row.status || "").trim().toUpperCase();
@@ -985,20 +1072,31 @@ function extractScopedCodingBtvn(params: {
           status = "SUBMITTED_UNGRADED";
         }
 
-        items.push({
+        const list = hwCandidatesBySession.get(sNum) || [];
+        list.push({
+          submissionId: subId,
           sessionNumber: sNum,
           status,
           score,
           maxScore: 100,
         });
-        coveredSessions.add(sNum);
+        hwCandidatesBySession.set(sNum, list);
       }
     }
   } catch {
     // ignore stripped env
   }
 
-  // 3. Fallback source B: class_report_cards LMS snapshot for uncovered sessions
+  // 3. Load Fallback source B: class_report_cards LMS snapshot
+  interface RcFallbackRow {
+    sessionNumber: number;
+    columnId?: string;
+    status: ProgressBtvnStatus;
+    score: number | null;
+    maxScore: number;
+    title?: string;
+  }
+  const rcCandidatesBySession = new Map<number, RcFallbackRow[]>();
   try {
     const rc =
       typeof reportCardRepo?.findOne === "function"
@@ -1007,15 +1105,130 @@ function extractScopedCodingBtvn(params: {
     if (rc?.lmsSnapshotJson) {
       const snap = JSON.parse(rc.lmsSnapshotJson);
       const studentsArr = Array.isArray(snap?.students) ? snap.students : [];
-      const stu = studentsArr.find(
-        (s: any) =>
-          String(s?.studentId || "").trim() === studentId ||
-          (Boolean(lmsStudentId) && String(s?.studentId || "").trim() === lmsStudentId)
-      );
+      const stu = studentsArr.find((s: any) => {
+        const sid = String(s?.studentId || "").trim();
+        const suid = String(s?.studentUid || "").trim();
+        return (
+          sid === studentId ||
+          suid === studentId ||
+          (Boolean(lmsStudentId) && (sid === lmsStudentId || suid === lmsStudentId))
+        );
+      });
+
+      const snapSessionMetaByNum = new Map<
+        number,
+        {
+          title?: string;
+          lessonId?: string;
+          maxTheoryScore?: number;
+          maxPracticeScore?: number;
+        }
+      >();
+      if (Array.isArray(snap?.btvnSessions)) {
+        for (const meta of snap.btvnSessions) {
+          const mNum = Math.trunc(Number(meta?.sessionNumber || 0));
+          if (mNum >= 1 && mNum <= 14) {
+            snapSessionMetaByNum.set(mNum, {
+              title:
+                typeof meta?.title === "string" && meta.title.trim()
+                  ? meta.title.trim()
+                  : undefined,
+              lessonId:
+                typeof meta?.lessonId === "string" && meta.lessonId.trim()
+                  ? meta.lessonId.trim()
+                  : undefined,
+              maxTheoryScore:
+                typeof meta?.maxTheoryScore === "number" &&
+                Number.isFinite(meta.maxTheoryScore) &&
+                meta.maxTheoryScore > 0
+                  ? meta.maxTheoryScore
+                  : undefined,
+              maxPracticeScore:
+                typeof meta?.maxPracticeScore === "number" &&
+                Number.isFinite(meta.maxPracticeScore) &&
+                meta.maxPracticeScore > 0
+                  ? meta.maxPracticeScore
+                  : undefined,
+            });
+          }
+        }
+      }
+
+      const sessionsAddedFromBtvnScores = new Set<number>();
+
+      // Primary real ClassReportCardLmsSnapshot shape: `stu.btvnScores` keyed by sessionNumber
+      if (stu?.btvnScores && typeof stu.btvnScores === "object" && !Array.isArray(stu.btvnScores)) {
+        for (const [rawKey, rawScoreObj] of Object.entries(
+          stu.btvnScores as Record<string, any>
+        )) {
+          if (!rawScoreObj || typeof rawScoreObj !== "object") continue;
+          const sNum = Math.trunc(
+            Number(rawScoreObj.sessionNumber ?? rawKey)
+          );
+          if (!scopedSessionSet.has(sNum)) continue;
+
+          const meta = snapSessionMetaByNum.get(sNum);
+          const hasTheory =
+            typeof rawScoreObj.theoryRaw === "number" &&
+            Number.isFinite(rawScoreObj.theoryRaw);
+          const hasPractice =
+            typeof rawScoreObj.practiceRaw === "number" &&
+            Number.isFinite(rawScoreObj.practiceRaw);
+          if (!hasTheory && !hasPractice) {
+            // Do NOT fabricate NOT_SUBMITTED when report card snapshot has null scores
+            continue;
+          }
+
+          const theoryMax =
+            typeof rawScoreObj.theoryMax === "number" &&
+            Number.isFinite(rawScoreObj.theoryMax) &&
+            rawScoreObj.theoryMax > 0
+              ? rawScoreObj.theoryMax
+              : meta?.maxTheoryScore ?? 100;
+          const practiceMax =
+            typeof rawScoreObj.practiceMax === "number" &&
+            Number.isFinite(rawScoreObj.practiceMax) &&
+            rawScoreObj.practiceMax > 0
+              ? rawScoreObj.practiceMax
+              : meta?.maxPracticeScore ?? 100;
+
+          let score: number;
+          let maxScore: number;
+          if (hasTheory && hasPractice) {
+            const pctAvg =
+              ((rawScoreObj.theoryRaw / theoryMax +
+                rawScoreObj.practiceRaw / practiceMax) /
+                2) *
+              100;
+            score = Math.round(pctAvg * 10) / 10;
+            maxScore = 100;
+          } else if (hasTheory) {
+            score = rawScoreObj.theoryRaw;
+            maxScore = theoryMax;
+          } else {
+            score = rawScoreObj.practiceRaw;
+            maxScore = practiceMax;
+          }
+
+          const list = rcCandidatesBySession.get(sNum) || [];
+          list.push({
+            sessionNumber: sNum,
+            columnId: meta?.lessonId,
+            status: "GRADED",
+            score,
+            maxScore,
+            title: meta?.title,
+          });
+          rcCandidatesBySession.set(sNum, list);
+          sessionsAddedFromBtvnScores.add(sNum);
+        }
+      }
+
+      // Backward-compatible legacy snapshot shape: `stu.btvnSessions` array
       const btvnList = Array.isArray(stu?.btvnSessions) ? stu.btvnSessions : [];
       for (const b of btvnList) {
         const sNum = Math.trunc(Number(b?.sessionNumber || 0));
-        if (!scopedSessionSet.has(sNum) || coveredSessions.has(sNum)) continue;
+        if (!scopedSessionSet.has(sNum) || sessionsAddedFromBtvnScores.has(sNum)) continue;
         const maxScore =
           typeof b?.maxScore === "number" && Number.isFinite(b.maxScore) && b.maxScore > 0
             ? b.maxScore
@@ -1030,21 +1243,138 @@ function extractScopedCodingBtvn(params: {
           score = b.score;
         } else if (b?.submitted || rawStatus === "SUBMITTED_UNGRADED") {
           status = "SUBMITTED_UNGRADED";
+        } else if (rawStatus === "UNKNOWN") {
+          status = "UNKNOWN";
         } else {
           status = "NOT_SUBMITTED";
         }
-        items.push({ sessionNumber: sNum, status, score, maxScore });
-        coveredSessions.add(sNum);
+        const list = rcCandidatesBySession.get(sNum) || [];
+        list.push({
+          sessionNumber: sNum,
+          columnId:
+            typeof b?.columnId === "string" && b.columnId.trim()
+              ? b.columnId.trim()
+              : undefined,
+          status,
+          score,
+          maxScore,
+          title:
+            typeof b?.title === "string" && b.title.trim() ? b.title.trim() : undefined,
+        });
+        rcCandidatesBySession.set(sNum, list);
       }
     }
   } catch {
     // ignore malformed snapshot
   }
 
+  // 4. Resolve missing-row / missing-cell matrix columns safely via fallback or UNKNOWN
+  const usedRcIndicesBySession = new Map<number, Set<number>>();
+  for (const [sNum, unresolvedCols] of unresolvedMatrixColsBySession.entries()) {
+    const totalMatrixCols = matrixBtvnColCountBySession.get(sNum) || unresolvedCols.length;
+    const hwList = hwCandidatesBySession.get(sNum) || [];
+    const rcList = rcCandidatesBySession.get(sNum) || [];
+    const usedRc = usedRcIndicesBySession.get(sNum) || new Set<number>();
+    usedRcIndicesBySession.set(sNum, usedRc);
+
+    if (totalMatrixCols === 1 && unresolvedCols.length === 1) {
+      const col = unresolvedCols[0];
+      if (hwList.length > 0) {
+        const picked = hwList[0];
+        items.push({
+          sessionNumber: sNum,
+          status: picked.status,
+          score: picked.score,
+          maxScore: picked.maxScore,
+          title: col.title,
+        });
+        continue;
+      }
+      if (rcList.length === 1) {
+        const picked = rcList[0];
+        usedRc.add(0);
+        items.push({
+          sessionNumber: sNum,
+          status: picked.status,
+          score: picked.score,
+          maxScore: picked.maxScore,
+          title: col.title || picked.title,
+        });
+        continue;
+      }
+      // No fallback available -> explicitly mark UNKNOWN (NEVER NOT_SUBMITTED!)
+      items.push({
+        sessionNumber: sNum,
+        status: "UNKNOWN",
+        score: null,
+        maxScore: 100,
+        title: col.title,
+      });
+      continue;
+    }
+
+    // Multiple BTVN columns (>= 2) in the same session:
+    // NEVER duplicate a score across columns! Only match by exact columnId in report card snapshot;
+    // any column that cannot be unambiguously mapped MUST be marked UNKNOWN.
+    for (const col of unresolvedCols) {
+      const rcIdx = rcList.findIndex(
+        (r, idx) => !usedRc.has(idx) && r.columnId && r.columnId === col.columnId
+      );
+      if (rcIdx >= 0) {
+        usedRc.add(rcIdx);
+        const picked = rcList[rcIdx];
+        items.push({
+          sessionNumber: sNum,
+          status: picked.status,
+          score: picked.score,
+          maxScore: picked.maxScore,
+          title: col.title || picked.title,
+        });
+      } else {
+        items.push({
+          sessionNumber: sNum,
+          status: "UNKNOWN",
+          score: null,
+          maxScore: 100,
+          title: col.title,
+        });
+      }
+    }
+  }
+
+  // 5. Sessions with NO BTVN columns in score_matrix_cache: fallback to homework_submissions / class_report_cards
+  for (const sNum of scopedSessionSet) {
+    if (matrixBtvnColCountBySession.has(sNum)) continue;
+    const hwList = hwCandidatesBySession.get(sNum);
+    if (hwList && hwList.length > 0) {
+      const picked = hwList[0];
+      items.push({
+        sessionNumber: sNum,
+        status: picked.status,
+        score: picked.score,
+        maxScore: picked.maxScore,
+      });
+      continue;
+    }
+    const rcList = rcCandidatesBySession.get(sNum);
+    if (rcList && rcList.length > 0) {
+      for (const picked of rcList) {
+        items.push({
+          sessionNumber: sNum,
+          status: picked.status,
+          score: picked.score,
+          maxScore: picked.maxScore,
+          title: picked.title,
+        });
+      }
+    }
+  }
+
   let gradedCount = 0;
   let submittedUngradedCount = 0;
   let notSubmittedCount = 0;
   let redoCount = 0;
+  let missingDataCount = 0;
   let score100Sum = 0;
   let score100Samples = 0;
 
@@ -1061,13 +1391,15 @@ function extractScopedCodingBtvn(params: {
       submittedUngradedCount++;
     } else if (item.status === "REDO") {
       redoCount++;
+    } else if (item.status === "UNKNOWN") {
+      missingDataCount++;
     } else {
       notSubmittedCount++;
     }
 
-    // Store representative per-session BTVN status (preferring GRADED / REDO / SUBMITTED_UNGRADED over NOT_SUBMITTED if multiple columns exist in same session)
+    // Representative per-session BTVN status (higher-certainty status wins over UNKNOWN/NOT_SUBMITTED)
     const prev = bySession.get(item.sessionNumber);
-    if (!prev || prev.status === "NOT_SUBMITTED") {
+    if (!prev || btvnStatusPriority(item.status) > btvnStatusPriority(prev.status)) {
       bySession.set(item.sessionNumber, {
         status: item.status,
         score: item.score,
@@ -1078,20 +1410,26 @@ function extractScopedCodingBtvn(params: {
   }
 
   const assignedCount = items.length;
+  const knownAssignedCount =
+    gradedCount + submittedUngradedCount + redoCount + notSubmittedCount;
   const submittedTotal = gradedCount + submittedUngradedCount + redoCount;
 
   return {
     bySession,
     overview: {
       assignedCount,
+      knownAssignedCount,
       gradedCount,
       submittedUngradedCount,
       notSubmittedCount,
       redoCount,
+      missingDataCount,
       avgScore100:
         score100Samples > 0 ? Math.round((score100Sum / score100Samples) * 10) / 10 : null,
       submissionRatePct:
-        assignedCount > 0 ? Math.round((submittedTotal / assignedCount) * 100) : null,
+        knownAssignedCount > 0
+          ? Math.round((submittedTotal / knownAssignedCount) * 100)
+          : null,
     },
   };
 }
@@ -1268,8 +1606,12 @@ export function buildProgressSummaryExcerpt(params: {
   if (!overview.isRobotics && overview.btvn && overview.btvn.assignedCount > 0) {
     const avgPart =
       overview.btvn.avgScore100 !== null ? `, TB bài đã chấm ${overview.btvn.avgScore100}/100` : "";
+    const missingPart =
+      overview.btvn.missingDataCount > 0
+        ? `, Chưa đủ dữ liệu ${overview.btvn.missingDataCount}`
+        : "";
     lines.push(
-      `BTVN (${overview.btvn.assignedCount} buổi có giao): Đã chấm ${overview.btvn.gradedCount}${avgPart}, Đã nộp chưa chấm ${overview.btvn.submittedUngradedCount}, Yêu cầu làm lại ${overview.btvn.redoCount}, Chưa nộp ${overview.btvn.notSubmittedCount}.`
+      `BTVN (${overview.btvn.assignedCount} bài trong phạm vi): Đã chấm ${overview.btvn.gradedCount}${avgPart}, Đã nộp chưa chấm ${overview.btvn.submittedUngradedCount}, Yêu cầu làm lại ${overview.btvn.redoCount}, Chưa nộp ${overview.btvn.notSubmittedCount}${missingPart}.`
     );
   }
 
@@ -1795,16 +2137,78 @@ export function buildStudentProgressProfile(
     verifiedOrApprovedCommentsCount,
   };
 
-  const { excerptText: previewExcerpt, excerptHash: previewExcerptHash } =
-    buildProgressSummaryExcerpt({
-      classId,
-      targetFullName: dbStudent.fullName,
-      allClassStudentNames,
-      overview,
-      timeline,
-      verifiedCommentBySession,
-      session14Eval,
-    });
+  // Determine whether real learning evidence exists inside the scoped timeline
+  // (keeps real recorded 0 scores, 0 stars on attended sessions, ABSENT, explicit BTVN, etc. valid!)
+  const hasRealLearningEvidence = timeline.some((item) => {
+    if (
+      item.attendanceStatus === "PRESENT" ||
+      item.attendanceStatus === "LATE" ||
+      item.attendanceStatus === "ABSENT"
+    ) {
+      return true;
+    }
+    if (item.stars > 0 || item.medals > 0) return true;
+    if (item.issues.length > 0) return true;
+    if (item.btvn && item.btvn.status !== "UNKNOWN") return true;
+    if (
+      item.checkpoint &&
+      (item.checkpoint.theoryScore !== null ||
+        item.checkpoint.practiceScore !== null ||
+        item.checkpoint.competencyAverage !== null)
+    ) {
+      return true;
+    }
+    if (
+      item.session14 &&
+      (item.session14.demoTotalScore !== null ||
+        item.session14.competencyTotalScore !== null ||
+        Boolean(item.session14.awardRanking) ||
+        isVerifiedOrApprovedStatus(item.session14.status))
+    ) {
+      return true;
+    }
+    if (item.hasVerifiedOrApprovedComment) return true;
+    return false;
+  });
+
+  let canAnalyzeAi = true;
+  let aiUnavailableCode: ProgressAiUnavailableCode | undefined = undefined;
+  let aiUnavailableReason: string | undefined = undefined;
+
+  if (timeline.length === 0) {
+    canAnalyzeAi = false;
+    if (scope.scopeReason === "LEGACY_UNVERIFIED_OWNER") {
+      aiUnavailableCode = "LEGACY_UNVERIFIED_OWNER";
+      aiUnavailableReason =
+        scope.syncGuidance ||
+        "Dữ liệu phân công dạy thay cũ của lớp này chưa gắn chủ tài khoản. Vui lòng đồng bộ lại lớp từ MindX LMS.";
+    } else if (scope.scopeReason === "UNVERIFIED_ACCOUNT_SCOPE") {
+      aiUnavailableCode = "UNVERIFIED_ACCOUNT_SCOPE";
+      aiUnavailableReason =
+        scope.syncGuidance ||
+        "Tài khoản giáo viên hiện tại chưa được xác minh quyền phụ trách lớp này từ MindX LMS. Vui lòng đồng bộ danh sách lớp từ LMS trước khi phân tích.";
+    } else {
+      aiUnavailableCode = "NO_SCOPED_SESSIONS";
+      aiUnavailableReason =
+        "Không có buổi học nào thuộc phạm vi phụ trách của bạn tính đến mốc buổi đang xem để AI phân tích.";
+    }
+  } else if (!hasRealLearningEvidence) {
+    canAnalyzeAi = false;
+    aiUnavailableCode = "NO_LEARNING_DATA";
+    aiUnavailableReason = "Chưa có dữ liệu học tập thực tế để phân tích.";
+  }
+
+  const { excerptText: previewExcerpt, excerptHash: previewExcerptHash } = canAnalyzeAi
+    ? buildProgressSummaryExcerpt({
+        classId,
+        targetFullName: dbStudent.fullName,
+        allClassStudentNames,
+        overview,
+        timeline,
+        verifiedCommentBySession,
+        session14Eval,
+      })
+    : { excerptText: "", excerptHash: sha256Hex("") };
 
   // Deterministic SHA-256 historyFingerprint over scoped cutoff data
   const verifiedCommentHashes = scopedSessions
@@ -1817,6 +2221,7 @@ export function buildStudentProgressProfile(
     classId,
     studentId,
     upToSessionNumber,
+    canAnalyzeAi,
     overview,
     timeline,
     verifiedCommentHashes,
@@ -1837,6 +2242,9 @@ export function buildStudentProgressProfile(
     historyFingerprint,
     previewExcerpt,
     previewExcerptHash,
+    canAnalyzeAi,
+    ...(aiUnavailableCode ? { aiUnavailableCode } : {}),
+    ...(aiUnavailableReason ? { aiUnavailableReason } : {}),
   };
 }
 

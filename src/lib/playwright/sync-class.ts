@@ -66,6 +66,11 @@ import {
 } from "../checkpoint/checkpoint-competency";
 import {
   detectSubstituteFromLmsSlots as _detectSubstituteFromLmsSlots,
+  inspectTeacherVerifiedClassesForClass as _inspectTeacherVerifiedClassesForClass,
+  isClassOwnershipUnverifiedForActiveAccount as _isClassOwnershipUnverifiedForActiveAccount,
+  matchesTeacherIdentifierStrict as _matchesTeacherIdentifierStrict,
+  normalizeTeacherUsername as _normalizeTeacherUsername,
+  recordLmsVerifiedClassesForActiveAccount as _recordLmsVerifiedClassesForActiveAccount,
   upsertAutoDetectedSubstituteClass as _upsertAutoDetectedSubstituteClass,
 } from "../classes/substitute-classes";
 
@@ -2050,7 +2055,55 @@ export class ClassSyncer {
             : {}),
           classStatus: classByIdGqlData?.status,
         });
-        _upsertAutoDetectedSubstituteClass(classCode, detection);
+
+        // Confirm whether LMS actually lists the active teacher in slots, scheduled slots,
+        // or active class teachers (comparing full lowercase email whenever both sides carry `@`).
+        const matchesActiveTeacher = (candidateRaw: unknown): boolean => {
+          if (typeof _matchesTeacherIdentifierStrict === "function") {
+            return _matchesTeacherIdentifierStrict(candidateRaw, currentTeacherUsername);
+          }
+          const curRaw = String(currentTeacherUsername || "").trim().toLowerCase();
+          const candRaw = String(candidateRaw || "").trim().toLowerCase();
+          if (!curRaw || !candRaw) return false;
+          if (curRaw.includes("@") && candRaw.includes("@")) return curRaw === candRaw;
+          const curNorm =
+            typeof _normalizeTeacherUsername === "function"
+              ? _normalizeTeacherUsername(curRaw)
+              : "";
+          const candNorm =
+            typeof _normalizeTeacherUsername === "function"
+              ? _normalizeTeacherUsername(candRaw)
+              : "";
+          return Boolean(curNorm && candNorm && curNorm === candNorm);
+        };
+        const isListedInActiveClassTeachers = Boolean(
+          Array.isArray(classByIdGqlData?.teachers) &&
+            classByIdGqlData.teachers.some((t: any) => {
+              if (!t || typeof t !== "object" || t.isActive === false) return false;
+              const tObj = t.teacher && typeof t.teacher === "object" ? t.teacher : t;
+              return (
+                matchesActiveTeacher(tObj?.email ?? t?.email) ||
+                matchesActiveTeacher(tObj?.username ?? t?.username)
+              );
+            })
+        );
+        const isLmsConfirmedForActiveTeacher =
+          detection.mySessionCount > 0 ||
+          detection.myScheduledSessions.length > 0 ||
+          isListedInActiveClassTeachers;
+
+        // NEVER persist `MAIN` via auto-detect when LMS did NOT confirm the active teacher
+        // on this class (blocks unowned-class ownership escalation via empty-schedule sync).
+        if (detection.role !== "MAIN" || isLmsConfirmedForActiveTeacher) {
+          _upsertAutoDetectedSubstituteClass(classCode, detection);
+        }
+
+        if (
+          isLmsConfirmedForActiveTeacher &&
+          typeof _recordLmsVerifiedClassesForActiveAccount === "function"
+        ) {
+          _recordLmsVerifiedClassesForActiveAccount([classCode], { mode: "merge" });
+        }
       }
     } catch {
       // Never fail class sync due to substitute detection persistence
@@ -5034,6 +5087,7 @@ export class ClassSyncer {
     persistToConfig?: boolean;
     jobId: string;
     sourceLabel?: string;
+    rawLmsConfirmedClassCodes?: string[];
   }): {
     success: boolean;
     classes: RunningClassItem[];
@@ -5046,7 +5100,18 @@ export class ClassSyncer {
       persistToConfig,
       jobId,
       sourceLabel,
+      rawLmsConfirmedClassCodes,
     } = params;
+
+    // Capture LMS-verified class codes STRICTLY BEFORE merging previously-synced SQLite classes,
+    // so SQLite fallback classes from another account are NEVER recorded as LMS-verified ownership!
+    const lmsVerifiedClassCodesBeforeSqliteMerge = Array.from(
+      new Set([
+        ...Array.from(collectedMap.keys()),
+        ...(Array.isArray(rawLmsConfirmedClassCodes) ? rawLmsConfirmedClassCodes : []),
+      ])
+    );
+    const lmsVerifiedSet = new Set(lmsVerifiedClassCodesBeforeSqliteMerge);
 
     // Also include any previously synced SQLite classes that reached Buổi 12–14 and whose Buổi 14
     // is within FINISHED_CLASS_GRACE_DAYS (15 days), even if they were on a later page of /admin/classes
@@ -5074,6 +5139,24 @@ export class ClassSyncer {
           const code = String(row.classId || "").trim().toUpperCase();
           if (!code || /^(TEST|AUDIT|R\d+|CLASS_|SYNTH)/i.test(code)) continue;
           if (collectedMap.has(code)) continue;
+          if (!lmsVerifiedSet.has(code)) {
+            const ownershipCheck =
+              typeof _isClassOwnershipUnverifiedForActiveAccount === "function"
+                ? _isClassOwnershipUnverifiedForActiveAccount(code)
+                : { unverified: false };
+            if (ownershipCheck.unverified) {
+              continue;
+            }
+            if (lmsVerifiedClassCodesBeforeSqliteMerge.length === 0) {
+              const verifiedBefore =
+                typeof _inspectTeacherVerifiedClassesForClass === "function"
+                  ? _inspectTeacherVerifiedClassesForClass(code)
+                  : null;
+              if (!verifiedBefore?.isVerifiedForActiveAccount) {
+                continue;
+              }
+            }
+          }
           const priorItem = priorRunningMap.get(code);
           const graceCheck = isFinishedClassWithinGraceWindow(
             code,
@@ -5115,6 +5198,14 @@ export class ClassSyncer {
     const shouldPersist = persistToConfig !== false;
     if (shouldPersist) {
       saveRunningClasses(runningList);
+      if (typeof _recordLmsVerifiedClassesForActiveAccount === "function") {
+        try {
+          _recordLmsVerifiedClassesForActiveAccount(
+            lmsVerifiedClassCodesBeforeSqliteMerge,
+            { mode: "replace" }
+          );
+        } catch {}
+      }
       if (Object.keys(discoveredLmsClassIds).length > 0) {
         try {
           saveLmsClassIdMappingsBatch(discoveredLmsClassIds);
@@ -5154,6 +5245,7 @@ export class ClassSyncer {
   }> {
     safeEnsureQueueNotStoppedSync();
     const collectedMap = new Map<string, RunningClassItem>();
+    const rawLmsConfirmedClassCodes = new Set<string>();
     const discoveredLmsClassIds: Record<string, string> = {};
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -5171,6 +5263,7 @@ export class ClassSyncer {
     const recordClassItem = (raw: any, forcedStatus: "Running" | "Finished") => {
       const classCode = String(raw?.name || raw?.code || "").trim().toUpperCase();
       if (!classCode || !/^[A-Z0-9]+(?:-[A-Z0-9]+)+$/i.test(classCode)) return;
+      rawLmsConfirmedClassCodes.add(classCode);
       const rawId = String(raw?.id ?? raw?._id ?? "").trim();
       if (
         isValidLmsClassCode(classCode) &&
@@ -5303,6 +5396,7 @@ export class ClassSyncer {
       persistToConfig: options?.persistToConfig,
       jobId,
       sourceLabel: "API thuần",
+      rawLmsConfirmedClassCodes: Array.from(rawLmsConfirmedClassCodes),
     });
   }
 
@@ -5840,6 +5934,7 @@ export class ClassSyncer {
       await page.waitForTimeout(800);
 
       const collectedMap = new Map<string, RunningClassItem>();
+      const rawLmsConfirmedClassCodes = new Set<string>();
       const maxPages = 5;
       const nowMs = Date.now();
       let unknownFinishedCandidatesCount = 0;
@@ -5930,6 +6025,7 @@ export class ClassSyncer {
         totalScrapedClassRows += pageRows.length;
 
         for (const item of pageRows) {
+          if (item.classCode) rawLmsConfirmedClassCodes.add(item.classCode);
           if (collectedMap.has(item.classCode)) continue;
 
           const startMs = parseClassDateToEndOfDayMs(item.rowStartDate);
@@ -6075,6 +6171,7 @@ export class ClassSyncer {
         nowMs,
         persistToConfig: options?.persistToConfig,
         jobId,
+        rawLmsConfirmedClassCodes: Array.from(rawLmsConfirmedClassCodes),
       });
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);

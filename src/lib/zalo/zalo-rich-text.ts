@@ -38,6 +38,11 @@ export interface ZaloSectionExtractResult {
   reason?: string;
 }
 
+export interface ExtractZaloNewHomeworkOptions {
+  /** Optional class roster full names used to fail-closed if any student name leaks into extracted homework lines. */
+  classRosterNames?: string[];
+}
+
 /**
  * Strict anti-XSS HTML escaping for text nodes.
  * Preserves technical tokens (`*.py`, `a * b`, `x ** 2`, `__init__`, URLs) verbatim
@@ -245,9 +250,20 @@ const MAJOR_SECTION_BOUNDARY_REGEX =
   /^(?:📘\s*NỘI\s+DUNG\s+BUỔI\s+HỌC|📝\s*NỘI\s+DUNG\s+BUỔI\s+HỌC|📍\s*NHỮNG\s+ĐIỂM\s+CẦN\s+LƯU\s+Ý|📝\s*NHIỆM\s+VỤ\s+KHI\s+VỀ\s+NHÀ|📝\s*DẶN\s+DÒ\s+SAU\s+KHÓA\s+HỌC|🏡\s*BÀI\s+TẬP\s+VỀ\s+NHÀ|🏡\s*DẶN\s+DÒ\s+SAU\s+KHÓA\s+HỌC|📌\s*NỘI\s+DUNG\s+BUỔI\s+HỌC\s+KẾ\s+TIẾP|🗓\s*BUỔI\s+HỌC\s+TIẾP\s+THEO|🎓\s*TỔNG\s+KẾT\s+KHÓA\s+HỌC|💖\s*Giáo\s+viên\s+chân\s+thành\s+cảm\s+ơn|🎯\s*ĐÁNH\s+GIÁ\s+QUÁ\s+TRÌNH|🌟\s*CẬP\s+NHẬT\s+TÌNH\s+HÌNH\s+CHUNG|🌟\s*TÌNH\s+HÌNH\s+HỌC\s+TẬP|🚀\s*TIẾN\s+ĐỘ\s+SẢN\s+PHẨM|📊\s*TÌNH\s+TRẠNG\s+BÀI\s+TẬP\s+VỀ\s+NHÀ|📸\s*HÌNH\s+ẢNH\s*&\s*TÀI\s+LIỆU|💬\s*GỢI\s+Ý\s+BA\s+MẸ)/iu;
 
 const PART2_LEAK_GUARD_REGEX =
-  /(?:📊|tình\s+trạng\s+(?:btvn|bài\s+tập|làm\s+bài|nộp\s+bài)|btvn\s+(?:buổi|tuần)\s+trước|(?:những\s+bạn|danh\s+sách|học\s+sinh|các\s+bạn|bạn)?\s*(?:chưa\s+nộp|cần\s+bổ\s+sung|cần\s+làm\s+lại|thiếu\s+bài)\s*:?|em\s+xin\s+phép\s+cập\s+nhật\s+tình\s+trạng\s+làm\s+bài)/iu;
+  /(?:📊|tình\s+trạng\s+(?:btvn|bài\s+tập|làm\s+bài|nộp\s+bài)|btvn\s+(?:buổi|tuần)\s+trước|nhắc\s+riêng\s+(?:tuần|buổi)\s+(?:rồi|trước)|(?:những\s+bạn|các\s+bạn|danh\s+sách|học\s+sinh|bạn)\s+(?:chưa\s+(?:nộp|làm|hoàn\s+thành)|cần\s+(?:bổ\s+sung|làm\s+lại|hoàn\s+thiện\s+lại)|thiếu\s+bài)|(?:^|[\s\-•+])(?:chưa\s+nộp|cần\s+bổ\s+sung|cần\s+làm\s+lại|thiếu\s+bài)\s*:|em\s+xin\s+phép\s+cập\s+nhật\s+tình\s+trạng\s+làm\s+bài)/iu;
 
-const HOMEWORK_DEADLINE_LINE_REGEX = /^⏰\s*Hạn\s+nộp\s*:/iu;
+const HOMEWORK_STANDALONE_DEADLINE_LINE_REGEX =
+  /^(?:[+\-•🔹]\s*)?(?:⏰\s*)?(?:Hạn\s+(?:nộp(?:\s+bài)?|chót)|Deadline)\s*:/iu;
+
+const STUDENT_BOOK_LINE_REGEX = /^📖\s*Sách\s+học\s+viên\b/iu;
+
+const ALLOWED_HOMEWORK_INTRO_COLON_REGEX =
+  /^(?:Làm\s+bài\s+tập(?:\s+về\s+nhà)?(?:\s+trên\s+\S+)?\s+bao\s+gồm|Bài\s+tập(?:\s+về\s+nhà)?(?:\s+trên\s+\S+)?\s+bao\s+gồm|Nhiệm\s+vụ(?:\s+về\s+nhà|\s+khi\s+về\s+nhà)?\s+bao\s+gồm|Nội\s+dung\s+bài\s+tập(?:\s+về\s+nhà)?\s+bao\s+gồm|Yêu\s+cầu(?:\s+bài\s+tập)?(?:\s+bao\s+gồm)?|Hướng\s+dẫn(?:\s+làm\s+bài)?|Bao\s+gồm)\s*:$/iu;
+
+const HOMEWORK_BULLET_PREFIX_REGEX = /^(?:\+|🔹)\s+/u;
+const URL_IN_LINE_REGEX = /https?:\/\/\S+/i;
+const STUDENT_LIST_DASH_LINE_REGEX = /^[-•]\s+(?:Bạn|Các\s+bạn|Em|Bé)\s+\p{Lu}/u;
+
 const CLOSING_THANKS_BOUNDARY_REGEX =
   /^(?:💖\s*)?(?:Giáo\s+viên\s+chân\s+thành\s+cảm\s+ơn|Em\s+xin\s+cảm\s+ơn|Cảm\s+ơn\s+(?:Quý\s+phụ\s+huynh|ba\s+mẹ|gia\s+đình)|Trân\s+trọng\s+cảm\s+ơn)/iu;
 const ALLOWED_HOMEWORK_EMOJI_PREFIX_REGEX = /^(?:⏰|📖|🔹)/u;
@@ -257,13 +273,196 @@ const UNRECOGNIZED_SECTION_HEADER_REGEX =
 const HOMEWORK_HINT_REGEX =
   /(?:Hạn\s+nộp\s*:|bài\s+tập\s+về\s+nhà\s+trên\s+Denise|10\s+câu\s+hỏi\s+trắc\s+nghiệm|2\s+bài\s+thực\s+hành|NHIỆM\s+VỤ\s+KHI\s+VỀ\s+NHÀ|BÀI\s+TẬP\s+VỀ\s+NHÀ)/iu;
 
+const VIETNAMESE_WEEKDAY_PHRASE_REGEX =
+  /^(?:thứ\s+(?:hai|ba|tư|bốn|năm|sáu|bảy|bẩy)|chủ\s+nhật)$/iu;
+
+function escapeRegexLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isWordCapitalizedVi(word: string): boolean {
+  return /^\p{Lu}/u.test(word);
+}
+
+function isMergedHomeworkDeadlineLine(trimmedLine: string): boolean {
+  const text = trimmedLine.normalize("NFC").trim();
+  if (!text) return false;
+  if (HOMEWORK_STANDALONE_DEADLINE_LINE_REGEX.test(text)) return true;
+  if (/(?:hạn\s*(?:nộp|chót)|deadline)\s*(?::|\s)/iu.test(text)) return true;
+
+  const hasSlashOrDashDate =
+    /(?<![\d/.-])\b(?:0?[1-9]|[12]\d|3[01])([\/\-])(?:0?[1-9]|1[0-2])(?:\1(?:\d{4}|\d{2}))?\b(?![\/\-]\d)/.test(
+      text
+    );
+  const hasThreePartDotDate =
+    /(?<![\d.])\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:\d{4}|\d{2})\b(?!\.\d)/.test(
+      text
+    );
+  const hasExplicitDayDotDate =
+    /(?:^|[^\p{L}\p{N}])ngày\s+(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])(?:\.(?:\d{4}|\d{2}))?\b(?!\.\d)/iu.test(
+      text
+    );
+  const hasDate = hasSlashOrDashDate || hasThreePartDotDate || hasExplicitDayDotDate;
+
+  if (
+    hasDate &&
+    /(?:hạn\s*(?:nộp|chót)|deadline|(?:hoàn\s*thành|nộp(?:\s+bài)?|gửi(?:\s+bài)?|làm\s*xong)\s*.*?\b(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|trước\s*(?:(?:\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})\s*)?(?:(?:sáng|trưa|chiều|tối|đêm)\s+)?)?(?:ngày\s*)?(?:0?[1-9]|[12]\d|3[01])[\/.\-](?:0?[1-9]|1[0-2]))/iu.test(
+      text
+    )
+  ) {
+    return true;
+  }
+
+  return /(?:hạn\s*(?:nộp|chót)|deadline|(?:hoàn\s*thành|nộp(?:\s+bài)?|gửi(?:\s+bài)?|làm\s*xong)\s*(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến))\s*(?:(?:lúc|vào|ngày|đến|muộn\s*nhất|chậm\s*nhất)\s*)*(?:(?:\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})\s*)?(?:(?:sáng|trưa|chiều|tối|đêm)\s+)?(?:thứ\s*(?:[2-7]|hai|ba|tư|bốn|năm|sáu|bảy|bẩy)(?![\p{L}\p{N}])|chủ\s*nhật(?![\p{L}\p{N}])|cn(?![\p{L}\p{N}])|t[2-7](?![\p{L}\p{N}])|buổi\s+học\s+(?:kế\s+tiếp|tiếp\s+theo|sau)|tối\s*nay|hôm\s*nay|ngày\s*mai|tối\s*mai|sáng\s*mai|chiều\s*mai|cuối\s*tuần)|\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})(?:\s*(?:sáng|trưa|chiều|tối|đêm))?(?:\s*(?:nay|mai|hôm\s*nay|ngày\s*mai|tối\s*nay|tối\s*mai))?)/iu.test(
+    text
+  );
+}
+
+function isOrdinaryCaseTrailingHeading(trimmedLine: string): boolean {
+  if (!trimmedLine.endsWith(":")) return false;
+  if (HOMEWORK_STANDALONE_DEADLINE_LINE_REGEX.test(trimmedLine)) return false;
+  if (STUDENT_BOOK_LINE_REGEX.test(trimmedLine)) return false;
+  if (HOMEWORK_BULLET_PREFIX_REGEX.test(trimmedLine)) return false;
+  if (URL_IN_LINE_REGEX.test(trimmedLine)) return false;
+  if (ALLOWED_HOMEWORK_INTRO_COLON_REGEX.test(trimmedLine)) return false;
+  return true;
+}
+
+function buildWholePhraseRegex(phrase: string, caseInsensitive: boolean): RegExp {
+  const escapedWords = phrase
+    .normalize("NFC")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(escapeRegexLiteral)
+    .join("\\s+");
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}])${escapedWords}(?![\\p{L}\\p{N}])`,
+    caseInsensitive ? "giu" : "gu"
+  );
+}
+
+function hasCapitalizedPhraseMatch(text: string, phrase: string): boolean {
+  if (VIETNAMESE_WEEKDAY_PHRASE_REGEX.test(phrase.trim())) return false;
+  const re = buildWholePhraseRegex(phrase, true);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const matchedWords = m[0].trim().split(/\s+/).filter(Boolean);
+    if (matchedWords.length >= 2 && matchedWords.every(isWordCapitalizedVi)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectLeakedRosterNameInLines(lines: string[], classRosterNames?: string[]): string | null {
+  if (!Array.isArray(classRosterNames) || classRosterNames.length === 0) return null;
+  const bodyLines = lines.slice(1);
+  if (bodyLines.length === 0) return null;
+  const joinedBody = bodyLines.join("\n").normalize("NFC");
+
+  for (const rawName of classRosterNames) {
+    const cleanFull = String(rawName || "").normalize("NFC").trim().replace(/\s+/g, " ");
+    if (!cleanFull) continue;
+    const parts = cleanFull.split(" ").filter(Boolean);
+    if (parts.length === 0) continue;
+
+    // 1. 3+ word full name -> unambiguous match anywhere in extracted body
+    if (parts.length >= 3) {
+      if (buildWholePhraseRegex(cleanFull, true).test(joinedBody)) {
+        return cleanFull;
+      }
+      const shortCallName = parts.slice(-2).join(" ");
+      // 2-word call name (Tên đệm + Tên): require Title Case / ALL CAPS in normal prose to avoid false positives like "Minh họa"
+      if (hasCapitalizedPhraseMatch(joinedBody, shortCallName)) {
+        return shortCallName;
+      }
+      // Or explicit student-reference context (case-insensitive for 2+ word call name)
+      const shortCallPattern = parts.slice(-2).map(escapeRegexLiteral).join("\\s+");
+      const explicitShortRefRe = new RegExp(
+        `(?:^|[\\s,(;:\\-•+])(?:bạn|các\\s+bạn|em|bé|hs|học\\s+sinh|học\\s+viên)\\s+${shortCallPattern}(?=$|[\\s,.;:)!?])`,
+        "iu"
+      );
+      if (explicitShortRefRe.test(joinedBody)) {
+        return shortCallName;
+      }
+    } else if (parts.length === 2) {
+      if (hasCapitalizedPhraseMatch(joinedBody, cleanFull)) {
+        return cleanFull;
+      }
+      const twoWordPattern = parts.map(escapeRegexLiteral).join("\\s+");
+      const explicitTwoWordRefRe = new RegExp(
+        `(?:^|[\\s,(;:\\-•+])(?:bạn|các\\s+bạn|em|bé|hs|học\\s+sinh|học\\s+viên)\\s+${twoWordPattern}(?=$|[\\s,.;:)!?])`,
+        "iu"
+      );
+      if (explicitTwoWordRefRe.test(joinedBody)) {
+        return cleanFull;
+      }
+    }
+
+    // 2. Single-word given name ONLY in explicit student-reference context with capitalized name (avoids "bạn học", "hình minh họa", "an toàn")
+    const givenName = parts[parts.length - 1];
+    const givenPattern = escapeRegexLiteral(givenName);
+    if (givenName.length >= 2) {
+      const refGivenRe = new RegExp(
+        `(?:^|[\\s,(;:\\-•+])(?:bạn|các\\s+bạn|em|bé|hs|học\\s+sinh|học\\s+viên)\\s+(${givenPattern})(?=$|[\\s,.;:)!?])`,
+        "giu"
+      );
+      let refMatch: RegExpExecArray | null;
+      while ((refMatch = refGivenRe.exec(joinedBody)) !== null) {
+        if (isWordCapitalizedVi(refMatch[1])) {
+          return cleanFull;
+        }
+      }
+    }
+
+    // 3. Dash/bullet student-list line (`- Minh Khôi, Gia An` or `- Minh, An`)
+    const lowerFull = cleanFull.toLocaleLowerCase("vi-VN");
+    const lowerShort = (parts.length >= 2 ? parts.slice(-2).join(" ") : cleanFull).toLocaleLowerCase("vi-VN");
+    const lowerGiven = givenName.toLocaleLowerCase("vi-VN");
+    for (const line of bodyLines) {
+      const dashMatch = line.match(/^\s*[-•]\s+(.+)$/u);
+      if (!dashMatch) continue;
+      const segments = dashMatch[1]
+        .split(/[,;]+/)
+        .map((seg) =>
+          seg
+            .trim()
+            .replace(/^(?:bạn|các\s+bạn|em|bé)\s+/iu, "")
+            .replace(/\s*\([^)]*\)\s*$/u, "")
+            .trim()
+        )
+        .filter(Boolean);
+      for (const seg of segments) {
+        const segNorm = seg.replace(/\s+/g, " ");
+        const segLower = segNorm.toLocaleLowerCase("vi-VN");
+        if (
+          (parts.length >= 2 && (segLower === lowerFull || segLower === lowerShort)) ||
+          (givenName.length >= 2 &&
+            segLower === lowerGiven &&
+            isWordCapitalizedVi(segNorm) &&
+            segments.length >= 2)
+        ) {
+          return cleanFull;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Extracts ONLY the new homework + deadline block from a full Zalo broadcast message.
  * NEVER includes Part 2 old BTVN student names; returns `{ ok: false, ambiguous: true }`
- * fail-closed when headers were edited, unrecognized headings/Part 2 markers appear,
- * or unexpected lines follow `⏰ Hạn nộp:`.
+ * fail-closed when headers were edited, blank lines separate trailing non-boundary paragraphs,
+ * ordinary-case trailing headings appear, unexpected lines follow standalone/merged deadlines,
+ * or class roster student names leak into the extracted block.
  */
-export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtractResult {
+export function extractZaloNewHomeworkOnly(
+  fullText: string,
+  options?: ExtractZaloNewHomeworkOptions
+): ZaloSectionExtractResult {
   const normalized = String(fullText ?? "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
@@ -316,11 +515,18 @@ export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtract
 
   const startIdx = startIndices[0];
   const collected: string[] = [lines[startIdx].trim()];
-  let seenDeadlineLine = false;
+  let seenStandaloneDeadline = false;
+  let seenMergedDeadline = false;
+  let seenBlankLineAfterContent = false;
 
   for (let i = startIdx + 1; i < lines.length; i++) {
     const trimmed = lines[i].trim();
-    if (!trimmed) continue;
+    if (!trimmed) {
+      if (collected.length > 1) {
+        seenBlankLineAfterContent = true;
+      }
+      continue;
+    }
     if (MAJOR_SECTION_BOUNDARY_REGEX.test(trimmed)) {
       break;
     }
@@ -336,18 +542,42 @@ export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtract
     if (CLOSING_THANKS_BOUNDARY_REGEX.test(trimmed)) {
       break;
     }
-    if (seenDeadlineLine) {
+    if (seenBlankLineAfterContent) {
       return {
         ok: false,
         text: "",
         ambiguous: true,
         reason:
-          "Có nội dung không thuộc ranh giới chuẩn nằm ngay sau dòng '⏰ Hạn nộp:' (có thể là mục đã chỉnh sửa tiêu đề). Vui lòng kiểm tra và bôi đen copy thủ công.",
+          "Phát hiện đoạn văn bản lạ nằm sau dòng trống ngăn cách với mục Bài tập mới (không phải tiêu đề mục chuẩn). Vui lòng kiểm tra và chọn thủ công để tránh sao chép nhầm tên học sinh.",
+      };
+    }
+    const isStandaloneDeadlineNow = HOMEWORK_STANDALONE_DEADLINE_LINE_REGEX.test(trimmed);
+    if (seenStandaloneDeadline) {
+      return {
+        ok: false,
+        text: "",
+        ambiguous: true,
+        reason:
+          "Có nội dung không thuộc ranh giới chuẩn nằm ngay sau dòng hạn nộp (có thể là mục đã chỉnh sửa tiêu đề). Vui lòng kiểm tra và bôi đen copy thủ công.",
       };
     }
     if (
-      !ALLOWED_HOMEWORK_EMOJI_PREFIX_REGEX.test(trimmed) &&
-      UNRECOGNIZED_SECTION_HEADER_REGEX.test(trimmed)
+      seenMergedDeadline &&
+      !isStandaloneDeadlineNow &&
+      !STUDENT_BOOK_LINE_REGEX.test(trimmed)
+    ) {
+      return {
+        ok: false,
+        text: "",
+        ambiguous: true,
+        reason:
+          "Có nội dung không thuộc ranh giới chuẩn nằm sau câu chứa hạn nộp bài tập mới. Vui lòng kiểm tra và bôi đen copy thủ công.",
+      };
+    }
+    if (
+      (!ALLOWED_HOMEWORK_EMOJI_PREFIX_REGEX.test(trimmed) &&
+        UNRECOGNIZED_SECTION_HEADER_REGEX.test(trimmed)) ||
+      isOrdinaryCaseTrailingHeading(trimmed)
     ) {
       return {
         ok: false,
@@ -357,9 +587,21 @@ export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtract
           "Phát hiện tiêu đề mục không chuẩn trong hoặc sau vùng Bài tập mới. Vui lòng kiểm tra lại để tránh sao chép nhầm Phần 2.",
       };
     }
+    if (STUDENT_LIST_DASH_LINE_REGEX.test(trimmed)) {
+      return {
+        ok: false,
+        text: "",
+        ambiguous: true,
+        reason:
+          "Phát hiện dòng liệt kê tên học sinh nằm ngay trong vùng Bài tập mới; đã chặn tách tự động để không lộ tên học sinh.",
+      };
+    }
+
     collected.push(trimmed);
-    if (HOMEWORK_DEADLINE_LINE_REGEX.test(trimmed)) {
-      seenDeadlineLine = true;
+    if (isStandaloneDeadlineNow) {
+      seenStandaloneDeadline = true;
+    } else if (isMergedHomeworkDeadlineLine(trimmed)) {
+      seenMergedDeadline = true;
     }
   }
 
@@ -380,6 +622,17 @@ export function extractZaloNewHomeworkOnly(fullText: string): ZaloSectionExtract
       ambiguous: true,
       reason:
         "Phát hiện nội dung tình trạng BTVN buổi trước nằm trong vùng Bài tập mới; đã chặn tách tự động để không lộ tên học sinh.",
+    };
+  }
+
+  const leakedRosterName = detectLeakedRosterNameInLines(collected, options?.classRosterNames);
+  if (leakedRosterName) {
+    return {
+      ok: false,
+      text: "",
+      ambiguous: true,
+      reason:
+        "Phát hiện tên học sinh trong lớp xuất hiện trong vùng Bài tập mới; đã chặn tách tự động để tuyệt đối không lộ tên học sinh.",
     };
   }
 

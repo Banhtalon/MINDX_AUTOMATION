@@ -1394,7 +1394,7 @@ async function main() {
       );
     });
 
-    await check("[G4-02] Progress AI Summary: re-anonymizes customExcerpt, teacher-scoped cache & 409 STALE_PROGRESS_DATA TOCTOU guard", async () => {
+    await check("[G4-02] Progress AI Summary: mandatory version/scope tokens, re-anonymization, pre-cache 409, account switch fail-closed & TOCTOU guard", async () => {
       process.env.LMS_USERNAME = "teacher_alpha";
       process.env.TEACHING_USERNAME = "teacher_alpha";
       capturedPrompts.length = 0;
@@ -1412,6 +1412,86 @@ async function main() {
       const dirtyCustomExcerpt =
         "Phạm Bảo Châu học cùng Lê Hoàng Minh, SĐT phụ huynh 0912345678, email parent@example.com, đã hoàn thành bài tốt.";
 
+      // 0) Fetch fresh GET profile for teacher_alpha -> verify top-level classId & canAnalyzeAi
+      const getAlphaRes1 = await progressGET(
+        makeLocalRequest(
+          `http://127.0.0.1:3000/api/student-progress?classId=${memCls}&studentId=MEM_S1&upToSession=6`
+        )
+      );
+      assert.equal(getAlphaRes1.status, 200);
+      const getAlphaJson1 = await getAlphaRes1.json();
+      assert.equal(getAlphaJson1.classId, memCls, "GET /api/student-progress must return top-level classId");
+      assert.equal(getAlphaJson1.canAnalyzeAi, true);
+      const alphaFp1 = getAlphaJson1.historyFingerprint;
+      const alphaScopeKey1 = getAlphaJson1.scope.teacherScopeKey;
+
+      // 1) Missing or malformed expectedHistoryFingerprint / expectedTeacherScopeKey -> HTTP 400 (0 Gemini calls)
+      const missingFpRes = await progressAiPOST(
+        makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: memCls,
+            studentId: "MEM_S1",
+            upToSession: 6,
+            expectedTeacherScopeKey: alphaScopeKey1,
+          }),
+        })
+      );
+      assert.equal(missingFpRes.status, 400, "Missing expectedHistoryFingerprint must return 400");
+      assert.equal(geminiCalls, 0);
+
+      const missingScopeRes = await progressAiPOST(
+        makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: memCls,
+            studentId: "MEM_S1",
+            upToSession: 6,
+            expectedHistoryFingerprint: alphaFp1,
+          }),
+        })
+      );
+      assert.equal(missingScopeRes.status, 400, "Missing expectedTeacherScopeKey must return 400");
+      assert.equal(geminiCalls, 0);
+
+      // Wrong tokens -> HTTP 409 STALE_PROGRESS_DATA (0 Gemini calls)
+      const wrongFpRes = await progressAiPOST(
+        makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: memCls,
+            studentId: "MEM_S1",
+            upToSession: 6,
+            expectedHistoryFingerprint: "stale_fp_mismatch",
+            expectedTeacherScopeKey: alphaScopeKey1,
+          }),
+        })
+      );
+      assert.equal(wrongFpRes.status, 409, "Wrong expectedHistoryFingerprint must return 409");
+      assert.equal((await wrongFpRes.json()).code, "STALE_PROGRESS_DATA");
+      assert.equal(geminiCalls, 0);
+
+      const wrongScopeRes = await progressAiPOST(
+        makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: memCls,
+            studentId: "MEM_S1",
+            upToSession: 6,
+            expectedHistoryFingerprint: alphaFp1,
+            expectedTeacherScopeKey: "scope_wrong_key",
+          }),
+        })
+      );
+      assert.equal(wrongScopeRes.status, 409, "Wrong expectedTeacherScopeKey must return 409");
+      assert.equal((await wrongScopeRes.json()).code, "STALE_PROGRESS_DATA");
+      assert.equal(geminiCalls, 0);
+
+      // 2) Valid first POST with exact fingerprint + scope + customExcerpt -> 200 & PII scrubbed
       const aiRes1 = await progressAiPOST(
         makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
           method: "POST",
@@ -1421,6 +1501,8 @@ async function main() {
             studentId: "MEM_S1",
             upToSession: 6,
             customExcerpt: dirtyCustomExcerpt,
+            expectedHistoryFingerprint: alphaFp1,
+            expectedTeacherScopeKey: alphaScopeKey1,
           }),
         })
       );
@@ -1436,7 +1518,7 @@ async function main() {
         assert.equal(aiJson1.anonymizedExcerpt.includes(pii), false, `anonymizedExcerpt leaked PII: ${pii}`);
       }
 
-      // Second identical call returns cached instantly (0 Gemini calls)
+      // 3) Second identical call returns cached instantly (0 Gemini calls)
       const aiRes2 = await progressAiPOST(
         makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
           method: "POST",
@@ -1446,6 +1528,8 @@ async function main() {
             studentId: "MEM_S1",
             upToSession: 6,
             customExcerpt: dirtyCustomExcerpt,
+            expectedHistoryFingerprint: alphaFp1,
+            expectedTeacherScopeKey: alphaScopeKey1,
           }),
         })
       );
@@ -1454,9 +1538,92 @@ async function main() {
       assert.equal(aiJson2.cached, true);
       assert.equal(geminiCalls, 1, "Cache hit MUST NOT call Gemini again");
 
-      // Different teacher account MUST NOT see teacher_alpha's cached summary!
+      // 4) Pre-cache stale guard: mutate DB BEFORE POST -> GET hides stale cache, POST rejects 409 (normal & forceRefresh)
+      upsertLog({
+        classId: memCls,
+        sessionNumber: 6,
+        studentId: "MEM_S1",
+        attendanceStatus: "PRESENT",
+        stars: 2,
+      });
+      const getAlphaAfterMutRes = await progressGET(
+        makeLocalRequest(
+          `http://127.0.0.1:3000/api/student-progress?classId=${memCls}&studentId=MEM_S1&upToSession=6`
+        )
+      );
+      assert.equal(getAlphaAfterMutRes.status, 200);
+      const getAlphaAfterMutJson = await getAlphaAfterMutRes.json();
+      assert.equal(
+        getAlphaAfterMutJson.cachedAiSummary,
+        null,
+        "GET /api/student-progress MUST return cachedAiSummary: null once historyFingerprint changes"
+      );
+      assert.equal(getAlphaAfterMutJson.cachedAiSummaryStale, true);
+
+      for (const forceFlag of [false, true]) {
+        const preCacheStaleRes = await progressAiPOST(
+          makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              classId: memCls,
+              studentId: "MEM_S1",
+              upToSession: 6,
+              customExcerpt: dirtyCustomExcerpt,
+              forceRefresh: forceFlag,
+              expectedHistoryFingerprint: alphaFp1,
+              expectedTeacherScopeKey: alphaScopeKey1,
+            }),
+          })
+        );
+        assert.equal(
+          preCacheStaleRes.status,
+          409,
+          `Stale fingerprint (forceRefresh=${forceFlag}) must return 409 BEFORE cache/Gemini`
+        );
+        assert.equal((await preCacheStaleRes.json()).code, "STALE_PROGRESS_DATA");
+        assert.equal(geminiCalls, 1, "Pre-cache 409 MUST make 0 Gemini calls");
+      }
+
+      // 5) Account switch: teacher_beta MUST NOT see teacher_alpha's cached summary AND fails closed until LMS-verified!
       process.env.LMS_USERNAME = "teacher_beta";
       process.env.TEACHING_USERNAME = "teacher_beta";
+      const getBetaUnverifiedRes = await progressGET(
+        makeLocalRequest(
+          `http://127.0.0.1:3000/api/student-progress?classId=${memCls}&studentId=MEM_S1&upToSession=6`
+        )
+      );
+      assert.equal(getBetaUnverifiedRes.status, 200);
+      const getBetaUnverifiedJson = await getBetaUnverifiedRes.json();
+      assert.equal(getBetaUnverifiedJson.cachedAiSummary, null, "teacher_beta MUST NOT see teacher_alpha's cached AI summary");
+      assert.deepEqual(
+        getBetaUnverifiedJson.scope.allowedSessionNumbers,
+        [],
+        "Unverified account switch MUST fail-closed to allowedSessionNumbers=[]"
+      );
+      assert.equal(getBetaUnverifiedJson.canAnalyzeAi, false);
+
+      // Even with matching empty tokens + old customExcerpt + forceRefresh -> HTTP 400 (0 Gemini calls)
+      const unverifiedBetaPostRes = await progressAiPOST(
+        makeLocalRequest("http://127.0.0.1:3000/api/student-progress/ai-summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: memCls,
+            studentId: "MEM_S1",
+            upToSession: 6,
+            customExcerpt: dirtyCustomExcerpt,
+            forceRefresh: true,
+            expectedHistoryFingerprint: getBetaUnverifiedJson.historyFingerprint,
+            expectedTeacherScopeKey: getBetaUnverifiedJson.scope.teacherScopeKey,
+          }),
+        })
+      );
+      assert.equal(unverifiedBetaPostRes.status, 400, "Unverified empty scope MUST return 400");
+      assert.equal(geminiCalls, 1, "Empty scope 400 MUST make 0 Gemini calls");
+
+      // 6) Once teacher_beta is LMS-verified for memCls, verify mid-flight TOCTOU 409 guard!
+      subClassMod.recordLmsVerifiedClassesForActiveAccount([memCls], { mode: "merge" });
       const getBetaRes = await progressGET(
         makeLocalRequest(
           `http://127.0.0.1:3000/api/student-progress?classId=${memCls}&studentId=MEM_S1&upToSession=6`
@@ -1464,10 +1631,11 @@ async function main() {
       );
       assert.equal(getBetaRes.status, 200);
       const getBetaJson = await getBetaRes.json();
-      assert.equal(getBetaJson.cachedAiSummary, null, "teacher_beta MUST NOT see teacher_alpha's cached AI summary");
+      assert.equal(getBetaJson.cachedAiSummary, null);
+      assert.equal(getBetaJson.canAnalyzeAi, true);
 
-      // TOCTOU Stale Guard: DB changes while Gemini is running -> 409 STALE_PROGRESS_DATA & 0 cache write!
       const betaScopeKey = getBetaJson.scope.teacherScopeKey;
+      const betaFp = getBetaJson.historyFingerprint;
       assert.equal(studentProgressSummaryRepo.findOne(betaScopeKey, memCls, "MEM_S1", 6), undefined);
       nextGeminiResponder = () => {
         // Mutate underlying DB data mid-flight while Gemini is running!
@@ -1493,6 +1661,8 @@ async function main() {
             classId: memCls,
             studentId: "MEM_S1",
             upToSession: 6,
+            expectedHistoryFingerprint: betaFp,
+            expectedTeacherScopeKey: betaScopeKey,
           }),
         })
       );
@@ -1505,7 +1675,9 @@ async function main() {
         "Stale AI result MUST NOT be persisted to SQLite cache"
       );
 
-      // Restore teacher_alpha
+      // Clean up temporary teacher_beta verified-classes test file and restore teacher_alpha
+      const verifiedFile = path.join(tmpConfigDir, "teacher_verified_classes.json");
+      if (fs.existsSync(verifiedFile)) fs.unlinkSync(verifiedFile);
       process.env.LMS_USERNAME = "teacher_alpha";
       process.env.TEACHING_USERNAME = "teacher_alpha";
     });
@@ -2584,11 +2756,28 @@ async function main() {
         .split(/\r?\n/)
         .map((line, idx) => ({ line, num: idx + 1 }))
         .filter((x) => /fs\.readFileSync\s*\(/.test(x.line));
-      assert.equal(readSyncLines.length, 1, `Expected only safe token metadata readFileSync, found: ${JSON.stringify(readSyncLines)}`);
-      assert.ok(
-        readSyncLines[0].line.includes("safeTokenPath"),
-        `fs.readFileSync must read allowlist-validated safeTokenPath, got: ${readSyncLines[0].line}`
+      assert.equal(
+        readSyncLines.length,
+        0,
+        `student-progress-service.ts should delegate token reading to substitute-classes.ts (0 raw fs.readFileSync), found: ${JSON.stringify(readSyncLines)}`
       );
+
+      const subClassSrc = fs.readFileSync(
+        path.resolve(repoRoot, "src/lib/classes/substitute-classes.ts"),
+        "utf8"
+      );
+      assert.ok(subClassSrc.includes("assertPathAllowed"), "substitute-classes.ts must enforce assertPathAllowed");
+      const subReadSyncLines = subClassSrc
+        .split(/\r?\n/)
+        .map((line, idx) => ({ line, num: idx + 1 }))
+        .filter((x) => /fs\.readFileSync\s*\(/.test(x.line));
+      assert.ok(subReadSyncLines.length >= 1, "substitute-classes.ts must read allowlist-validated files");
+      for (const r of subReadSyncLines) {
+        assert.ok(
+          r.line.includes("safeTokenPath") || r.line.includes("filePath"),
+          `Every fs.readFileSync in substitute-classes.ts must use allowlist-validated path, got: ${r.line}`
+        );
+      }
 
       const sanitizerSrc = fs.readFileSync(
         path.resolve(repoRoot, "scripts/lib/fixture-sanitizer.ts"),

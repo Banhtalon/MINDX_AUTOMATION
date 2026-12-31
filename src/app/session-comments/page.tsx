@@ -27,8 +27,10 @@ import {
   addDaysToDdMmYyyy as sharedAddDaysToDdMmYyyy,
   addDaysToDdMmYyyyDetailed as sharedAddDaysToDdMmYyyyDetailed,
   buildAutoZaloBroadcastText as sharedBuildAutoZaloBroadcastText,
+  buildAutoZaloNewHomeworkBlock as sharedBuildAutoZaloNewHomeworkBlock,
   doesZaloTextContainExactUrl as sharedDoesZaloTextContainExactUrl,
   sanitizeZaloPlainText as sharedSanitizeZaloPlainText,
+  type BuildAutoZaloBroadcastParams,
   type ZaloBroadcastTemplateMode,
 } from "@/lib/zalo/zalo-summary";
 import {
@@ -37,6 +39,7 @@ import {
   extractZaloNewHomeworkOnly as sharedExtractZaloNewHomeworkOnly,
   extractZaloOldBtvnStatusOnly as sharedExtractZaloOldBtvnStatusOnly,
   type CopyZaloClipboardResult,
+  type ExtractZaloNewHomeworkOptions,
   type ZaloSectionExtractResult,
 } from "@/lib/zalo/zalo-rich-text";
 import {
@@ -1115,9 +1118,12 @@ export default function SessionCommentsPage() {
       fallbackUsed: mode === "rich",
     };
   };
-  const safeExtractZaloNewHomeworkOnly = (fullText: string): ZaloSectionExtractResult => {
+  const safeExtractZaloNewHomeworkOnly = (
+    fullText: string,
+    options?: ExtractZaloNewHomeworkOptions
+  ): ZaloSectionExtractResult => {
     if (typeof sharedExtractZaloNewHomeworkOnly === "function") {
-      return sharedExtractZaloNewHomeworkOnly(fullText);
+      return sharedExtractZaloNewHomeworkOnly(fullText, options);
     }
     return {
       ok: false,
@@ -1202,13 +1208,23 @@ export default function SessionCommentsPage() {
   const [listStudyMaterialsLabel, setListStudyMaterialsLabel] = useState("");
 
   // Zalo Broadcast
+  const [pendingZaloExtractReview, setPendingZaloExtractReview] = useState<{
+    mode: "new_homework" | "old_btvn";
+    text: string;
+    ambiguous: boolean;
+    reason?: string;
+  } | null>(null);
   const [zaloBroadcastText, rawSetZaloBroadcastText] = useState("");
   const zaloBroadcastTextRef = useRef("");
   zaloBroadcastTextRef.current = zaloBroadcastText;
   const setZaloBroadcastText = (updater: string | ((prev: string) => string)) => {
-    const next = typeof updater === "function" ? updater(zaloBroadcastTextRef.current) : updater;
+    const prev = zaloBroadcastTextRef.current;
+    const next = typeof updater === "function" ? updater(prev) : updater;
     zaloBroadcastTextRef.current = next;
     rawSetZaloBroadcastText(next);
+    if (next !== prev) {
+      setPendingZaloExtractReview(null);
+    }
   };
   const [zaloBtvnPart2Text, rawSetZaloBtvnPart2Text] = useState("");
   const zaloBtvnPart2TextRef = useRef("");
@@ -1242,12 +1258,6 @@ export default function SessionCommentsPage() {
   const [pendingZaloTemplateChange, setPendingZaloTemplateChange] = useState<{
     label: string;
     apply: () => void;
-  } | null>(null);
-  const [pendingZaloExtractReview, setPendingZaloExtractReview] = useState<{
-    mode: "new_homework" | "old_btvn";
-    text: string;
-    ambiguous: boolean;
-    reason?: string;
   } | null>(null);
   const [isAnalyzingBtvnImage, setIsAnalyzingBtvnImage] = useState(false);
   const [isFetchingBtvnLms, setIsFetchingBtvnLms] = useState(false);
@@ -2657,7 +2667,7 @@ export default function SessionCommentsPage() {
     ? ""
     : String(listStudyMaterialsLabel || "").trim();
 
-  const buildAutoZaloBroadcastText = (
+  const buildAutoZaloBroadcastParams = (
     part2Override?: string,
     optionsOverride?: {
       includeCheckpointSummary?: boolean;
@@ -2669,7 +2679,7 @@ export default function SessionCommentsPage() {
       includeParentQuestions?: boolean;
       includeStudentBookPages?: boolean;
     }
-  ) => {
+  ): BuildAutoZaloBroadcastParams => {
     const activePart2 = part2Override !== undefined ? part2Override : zaloBtvnPart2Text;
     const upperCode = (classCode || classId || "").trim().toUpperCase();
     const sess = sessions.find((s) => s.sessionId === selectedSessionId);
@@ -2751,7 +2761,7 @@ export default function SessionCommentsPage() {
         ? optionsOverride.includeStudentBookPages
         : zaloIncludeStudentBookPages;
 
-    return sharedBuildAutoZaloBroadcastText({
+    return {
       classCode: upperCode,
       selectedSessionId,
       sessionNumber: sessionNum,
@@ -2774,7 +2784,37 @@ export default function SessionCommentsPage() {
       includeGeneralUpdate: effGeneralUpdate,
       includeSpckProgress: effSpckProgress,
       includePart3MediaReminder: effPart3Media,
+    };
+  };
+
+  const buildAutoZaloBroadcastText = (
+    part2Override?: string,
+    optionsOverride?: {
+      includeCheckpointSummary?: boolean;
+      includeGeneralUpdate?: boolean;
+      includeSpckProgress?: boolean;
+      includePart3MediaReminder?: boolean;
+      replaceDefaultHomework?: boolean;
+      templateMode?: ZaloBroadcastTemplateMode;
+      includeParentQuestions?: boolean;
+      includeStudentBookPages?: boolean;
+    }
+  ) => sharedBuildAutoZaloBroadcastText(buildAutoZaloBroadcastParams(part2Override, optionsOverride));
+
+  const buildAutoZaloNewHomeworkBlockUi = () => {
+    const cleanParams = buildAutoZaloBroadcastParams("", {
+      includeCheckpointSummary: false,
+      includeGeneralUpdate: false,
+      includeSpckProgress: false,
+      includePart3MediaReminder: false,
+      includeParentQuestions: false,
     });
+    if (typeof sharedBuildAutoZaloNewHomeworkBlock === "function") {
+      return sharedBuildAutoZaloNewHomeworkBlock(cleanParams);
+    }
+    const part1Only = sharedBuildAutoZaloBroadcastText(cleanParams);
+    const extracted = safeExtractZaloNewHomeworkOnly(part1Only);
+    return extracted.ok && !extracted.ambiguous ? extracted.text : "";
   };
 
   const handleUploadBtvnImage = async (file?: File | null) => {
@@ -3222,6 +3262,7 @@ export default function SessionCommentsPage() {
     }
 
     const part2 = preview.part2Text.trim();
+    setPendingZaloExtractReview(null);
     setBtvnStaleCopyWarning(null);
     setZaloBtvnPart2Text(part2);
     if (isZaloManuallyEditedRef.current) {
@@ -3239,6 +3280,7 @@ export default function SessionCommentsPage() {
   };
 
   const handleClearZaloPart2 = () => {
+    setPendingZaloExtractReview(null);
     const isManualNow = isZaloManuallyEditedRef.current || isZaloManuallyEdited;
     if (isManualNow) {
       const removal = removePart2FromManualZaloText(
@@ -8090,12 +8132,14 @@ export default function SessionCommentsPage() {
             .map((c) => c.courseCode);
 
   const requestZaloTemplateChange = (label: string, applyFn: () => void) => {
+    setPendingZaloExtractReview(null);
     if (isZaloManuallyEditedRef.current) {
       setPendingZaloTemplateChange({
         label,
         apply: () => {
           restoredManualLockRef.current = "";
           setIsZaloManuallyEdited(false);
+          setPendingZaloExtractReview(null);
           applyFn();
           setPendingZaloTemplateChange(null);
         },
@@ -8138,29 +8182,91 @@ export default function SessionCommentsPage() {
 
   const handleCopyZaloNewHomeworkOnly = async () => {
     setIsZaloCopyMenuOpen(false);
-    const extracted = safeExtractZaloNewHomeworkOnly(zaloBroadcastText);
-    if (extracted.ok && !extracted.ambiguous && extracted.text) {
-      setPendingZaloExtractReview(null);
-      const ok = await copyToClipboard(extracted.text);
-      if (ok) {
+    const rosterNames = (studentsRef.current || students || [])
+      .map((s) => String(s?.fullName || "").trim())
+      .filter(Boolean);
+    const curCode = (classId || classCode || "").trim().toUpperCase();
+    const curSess = selectedSessionId.trim();
+    const curScopeKey = curCode && curSess ? `${curCode}::${curSess}` : "";
+    const normalizeForCompare = (s: string) =>
+      String(s || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    const currentText = zaloBroadcastTextRef.current;
+    const autoFullText = buildAutoZaloBroadcastText();
+    const isManuallyEditedNow =
+      isZaloManuallyEditedRef.current ||
+      isZaloManuallyEdited ||
+      Boolean(curScopeKey && restoredManualLockRef.current === curScopeKey) ||
+      (Boolean(currentText.trim()) &&
+        normalizeForCompare(currentText) !== normalizeForCompare(autoFullText));
+
+    if (!isManuallyEditedNow) {
+      const autoNewHomeworkBlock = buildAutoZaloNewHomeworkBlockUi();
+      if (!autoNewHomeworkBlock.trim()) {
+        setPendingZaloExtractReview(null);
         setZaloCopyNotice({
-          type: "success",
-          text: "📝 Đã sao chép riêng mục Bài tập mới & hạn nộp (tuyệt đối không kèm tên HS BTVN cũ).",
+          type: "warning",
+          text: "Thông báo hiện tại không có mục Bài tập mới để tách.",
         });
+        return;
       }
+      const verifiedAuto = safeExtractZaloNewHomeworkOnly(autoNewHomeworkBlock, {
+        classRosterNames: rosterNames,
+      });
+      if (verifiedAuto.ok && !verifiedAuto.ambiguous && verifiedAuto.text) {
+        setPendingZaloExtractReview(null);
+        const ok = await copyToClipboard(verifiedAuto.text);
+        if (ok) {
+          setZaloCopyNotice({
+            type: "success",
+            text: "📝 Đã sao chép riêng mục Bài tập mới & hạn nộp (tuyệt đối không kèm tên HS BTVN cũ).",
+          });
+        } else {
+          setZaloCopyNotice({
+            type: "error",
+            text: "❌ Không thể sao chép mục Bài tập mới vào Clipboard.",
+          });
+        }
+        return;
+      }
+      setZaloCopyNotice(null);
+      setPendingZaloExtractReview({
+        mode: "new_homework",
+        text: "",
+        ambiguous: true,
+        reason:
+          verifiedAuto.reason ||
+          "Không xác minh chắc chắn ranh giới mục Bài tập mới. Vui lòng bôi đen chọn thủ công để tránh sao chép nhầm.",
+      });
+      return;
+    }
+
+    // Manually edited or restored edited draft -> ALWAYS require preview review & explicit confirmation (0 silent copy)
+    setZaloCopyNotice(null);
+    const extracted = safeExtractZaloNewHomeworkOnly(currentText, {
+      classRosterNames: rosterNames,
+    });
+    if (extracted.ok && !extracted.ambiguous && extracted.text) {
+      setPendingZaloExtractReview({
+        mode: "new_homework",
+        text: extracted.text,
+        ambiguous: false,
+        reason:
+          "Tin nhắn Zalo đã sửa tay hoặc khôi phục từ bản nháp — thầy vui lòng xem kỹ đoạn Bài tập mới bên dưới rồi bấm xác nhận để sao chép.",
+      });
       return;
     }
     if (extracted.ambiguous) {
       setPendingZaloExtractReview({
         mode: "new_homework",
-        text: extracted.text || "",
+        text: "",
         ambiguous: true,
         reason:
           extracted.reason ||
-          "Tiêu đề mục bài tập mới có thể đã bị sửa tay. Vui lòng kiểm tra kỹ trước khi sao chép.",
+          "Không xác định chắc chắn ranh giới mục Bài tập mới sau khi sửa tay. Vui lòng bôi đen chọn thủ công phần Bài tập mới để tránh sao chép nhầm tên học sinh.",
       });
       return;
     }
+    setPendingZaloExtractReview(null);
     setZaloCopyNotice({
       type: "warning",
       text: extracted.reason || "Thông báo hiện tại không có mục Bài tập mới để tách.",
@@ -9846,6 +9952,7 @@ export default function SessionCommentsPage() {
                     data-testid="toggle-zalo-checkpoint-btn"
                     onClick={() => {
                       const nextVal = !isCpZaloActive;
+                      setPendingZaloExtractReview(null);
                       setZaloIncludeCheckpointSummary(nextVal);
                       setIsZaloManuallyEdited(false);
                       setZaloBroadcastText(
@@ -9870,6 +9977,7 @@ export default function SessionCommentsPage() {
               type="button"
               onClick={() => {
                 const nextVal = !zaloIncludeGeneralUpdate;
+                setPendingZaloExtractReview(null);
                 setZaloIncludeGeneralUpdate(nextVal);
                 setIsZaloManuallyEdited(false);
                 setZaloBroadcastText(
@@ -9900,6 +10008,7 @@ export default function SessionCommentsPage() {
                   data-testid="toggle-zalo-spck-btn"
                   onClick={() => {
                     const nextVal = !isSpckActive;
+                    setPendingZaloExtractReview(null);
                     setZaloIncludeSpckProgress(nextVal);
                     setIsZaloManuallyEdited(false);
                     setZaloBroadcastText(
@@ -9924,6 +10033,7 @@ export default function SessionCommentsPage() {
               data-testid="toggle-zalo-part3-btn"
               onClick={() => {
                 const nextVal = !isPart3MediaEffective;
+                setPendingZaloExtractReview(null);
                 setZaloIncludePart3Media(nextVal);
                 setIsZaloManuallyEdited(false);
                 setZaloBroadcastText(
@@ -10425,7 +10535,9 @@ export default function SessionCommentsPage() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-black">
                 {pendingZaloExtractReview.mode === "new_homework"
-                  ? "⚠️ Cần kiểm tra mục Bài tập mới trước khi sao chép"
+                  ? !pendingZaloExtractReview.ambiguous && pendingZaloExtractReview.text
+                    ? "📝 Xác nhận sao chép riêng phần Bài tập mới"
+                    : "⚠️ Cần chọn thủ công mục Bài tập mới trước khi sao chép"
                   : "📊 Xác nhận sao chép thông báo kèm Phần 2 (Tình trạng BTVN cũ)"}
               </span>
               <button
@@ -10440,10 +10552,43 @@ export default function SessionCommentsPage() {
               <div className="font-bold">{pendingZaloExtractReview.reason}</div>
             )}
             {pendingZaloExtractReview.text && (
-              <pre className="whitespace-pre-wrap font-sans text-xs rounded-lg bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-600 p-2.5 max-h-40 overflow-y-auto">
+              <pre
+                data-testid="zalo-extract-review-preview"
+                className="whitespace-pre-wrap font-sans text-xs rounded-lg bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-600 p-2.5 max-h-40 overflow-y-auto"
+              >
                 {pendingZaloExtractReview.text}
               </pre>
             )}
+            {pendingZaloExtractReview.mode === "new_homework" &&
+              !pendingZaloExtractReview.ambiguous &&
+              pendingZaloExtractReview.text && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="zalo-extract-confirm-copy-new-hw-btn"
+                    onClick={() => {
+                      const reviewedNewHw = pendingZaloExtractReview.text;
+                      setPendingZaloExtractReview(null);
+                      void copyToClipboard(reviewedNewHw).then((ok) => {
+                        if (ok) {
+                          setZaloCopyNotice({
+                            type: "success",
+                            text: "📝 Đã xác nhận sao chép đúng phần Bài tập mới đã kiểm tra.",
+                          });
+                        } else {
+                          setZaloCopyNotice({
+                            type: "error",
+                            text: "❌ Không thể sao chép phần Bài tập mới vào Clipboard.",
+                          });
+                        }
+                      });
+                    }}
+                    className="neo-btn-emerald mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-black cursor-pointer"
+                  >
+                    ✓ Xác nhận copy đúng phần Bài tập mới
+                  </button>
+                </div>
+              )}
             {pendingZaloExtractReview.mode === "old_btvn" && (
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -10511,6 +10656,8 @@ export default function SessionCommentsPage() {
               restoredManualLockRef.current = "";
               zaloManualEditSeqRef.current++;
               setIsZaloManuallyEdited(true);
+              setPendingZaloExtractReview(null);
+              setZaloCopyNotice(null);
               setZaloBroadcastText(e.target.value);
             }}
             className="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 font-sans text-sm text-slate-200 focus:outline-none focus:border-emerald-500 leading-relaxed resize-y"

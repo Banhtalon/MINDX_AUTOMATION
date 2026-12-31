@@ -7,6 +7,7 @@ import { ClassSyncer } from "@/lib/playwright/sync-class";
 import {
   getSubstituteClassesMap,
   getSubstituteClassMeta,
+  isClassOwnershipUnverifiedForActiveAccount,
   setManualClassRole,
   setManualSubstituteClass,
   setSubstituteArchived,
@@ -300,8 +301,13 @@ export async function POST(req: Request) {
           .get(classCode) as { cnt?: number } | undefined;
         const existingSessionsCount = Number(sessRow?.cnt || 0);
         const existingStudentsCount = Number(stuRow?.cnt || 0);
+        const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(classCode);
 
-        if (existingSessionsCount > 0 && existingStudentsCount > 0) {
+        if (
+          existingSessionsCount > 0 &&
+          existingStudentsCount > 0 &&
+          !ownershipCheck.unverified
+        ) {
           return NextResponse.json({
             success: true,
             alreadySynced: true,

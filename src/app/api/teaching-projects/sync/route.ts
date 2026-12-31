@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
+import {
+  getSubstituteClassMeta,
+  isClassOwnershipUnverifiedForActiveAccount,
+} from "@/lib/classes/substitute-classes";
 import {
   normalizeTeachingProjectTasks,
   teachingProjectRepo,
@@ -31,6 +34,20 @@ export async function POST(request: NextRequest) {
           error: substituteMeta?.isTransferredOut
             ? `Lớp ${classCode} đã chuyển giao sang giáo viên khác — hệ thống khóa đồng bộ Dự án Teaching để tránh đè dữ liệu của giáo viên mới.`
             : "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Dự án Teaching của giáo viên chính.",
+        },
+        { status: 403 }
+      );
+    }
+
+    const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(classCode);
+    if (ownershipCheck.unverified) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: ownershipCheck.reason,
+          error:
+            ownershipCheck.guidance ||
+            `Tài khoản hiện tại chưa được xác minh quyền phụ trách lớp ${classCode} từ MindX LMS — khóa đồng bộ Dự án Teaching để tránh ghi đè dữ liệu của giáo viên khác.`,
         },
         { status: 403 }
       );

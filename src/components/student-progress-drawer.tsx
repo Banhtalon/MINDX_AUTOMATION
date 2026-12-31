@@ -23,18 +23,22 @@ type ProgressBtvnStatus =
   | "GRADED"
   | "SUBMITTED_UNGRADED"
   | "NOT_SUBMITTED"
-  | "REDO";
+  | "REDO"
+  | "UNKNOWN";
 
 type IssueEvidenceSource = "classroom_log" | "session_note";
 
 interface ProgressScopeDto {
   teacherScopeKey: string;
+  ownerAccountKey?: string;
   role: "MAIN" | "SUBSTITUTE" | "TRANSFERRED_OUT";
   isRestricted: boolean;
   allowedSessionNumbers: number[] | null;
   excludedSessionNumbers: number[];
   mainTeacherName?: string;
   transferredAfterSession?: number;
+  scopeReason?: string;
+  syncGuidance?: string;
 }
 
 interface ProgressIssueDto {
@@ -112,10 +116,12 @@ interface ProgressOverviewDto {
   };
   btvn: {
     assignedCount: number;
+    knownAssignedCount?: number;
     gradedCount: number;
     submittedUngradedCount: number;
     notSubmittedCount: number;
     redoCount: number;
+    missingDataCount?: number;
     avgScore100: number | null;
     submissionRatePct: number | null;
   } | null;
@@ -134,6 +140,12 @@ interface ProgressAiSummaryDto {
 interface ProgressGetResponseDto {
   success: boolean;
   error?: string;
+  classId?: string;
+  student?: {
+    studentId: string;
+    fullName: string;
+    isActive: boolean;
+  };
   upToSessionNumber: number;
   scope: ProgressScopeDto;
   overview: ProgressOverviewDto;
@@ -141,8 +153,17 @@ interface ProgressGetResponseDto {
   historyFingerprint: string;
   previewExcerpt: string;
   previewExcerptHash: string;
+  canAnalyzeAi?: boolean;
+  aiUnavailableCode?: string | null;
+  aiUnavailableReason?: string | null;
   cachedAiSummary: ProgressAiSummaryDto | null;
   cachedAiSummaryStale: boolean;
+}
+
+interface LoadedProgressTarget {
+  classId: string;
+  studentId: string;
+  upToSessionNumber: number;
 }
 
 type TimelineFilter = "all" | "issues" | "checkpoint";
@@ -216,6 +237,9 @@ function formatBtvnBadge(btvn: ProgressBtvnSessionDto): {
   if (btvn.status === "REDO") {
     return { label: "BTVN: 🔄 Làm lại", className: "cm-act-late-hit" };
   }
+  if (btvn.status === "UNKNOWN") {
+    return { label: "BTVN: ? Chưa đủ dữ liệu", className: "cm-slot-muted" };
+  }
   return { label: "BTVN: ✕ Chưa nộp", className: "cm-act-issue-hit" };
 }
 
@@ -232,7 +256,18 @@ export function StudentProgressDrawer({
   studentName,
   upToSessionNumber,
 }: StudentProgressDrawerProps) {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  const normalizedStudentId = String(studentId || "").trim();
+  const normalizedUpToSession =
+    typeof upToSessionNumber === "number" &&
+    Number.isInteger(upToSessionNumber) &&
+    upToSessionNumber >= 1 &&
+    upToSessionNumber <= 14
+      ? upToSessionNumber
+      : 14;
+
   const [profile, setProfile] = useState<ProgressGetResponseDto | null>(null);
+  const [loadedTarget, setLoadedTarget] = useState<LoadedProgressTarget | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<TimelineFilter>("all");
@@ -246,86 +281,204 @@ export function StudentProgressDrawer({
   const [aiStaleConflict, setAiStaleConflict] = useState(false);
   const [copiedAi, setCopiedAi] = useState(false);
 
-  const reqSeqRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
+  const openSessionSeqRef = useRef(0);
+  const getReqSeqRef = useRef(0);
+  const aiReqSeqRef = useRef(0);
+  const getAbortRef = useRef<AbortController | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
-  const loadProfile = useCallback(async () => {
-    const cleanClassId = String(classId || "").trim().toUpperCase();
-    const cleanStudentId = String(studentId || "").trim();
-    if (!cleanClassId || !cleanStudentId) return;
-
-    if (abortRef.current) {
-      abortRef.current.abort();
+  const abortAllRequests = useCallback(() => {
+    if (getAbortRef.current) {
+      getAbortRef.current.abort();
+      getAbortRef.current = null;
     }
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const reqId = ++reqSeqRef.current;
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+  }, []);
 
-    setIsLoading(true);
+  const wipeAllTargetState = useCallback(() => {
+    setProfile(null);
+    setLoadedTarget(null);
+    setIsLoading(false);
     setLoadError(null);
+    setExcerptDraft("");
+    setAiSummary(null);
+    setAiSummaryStale(false);
+    setAiWasCached(false);
+    setIsAnalyzingAi(false);
     setAiError(null);
     setAiStaleConflict(false);
     setCopiedAi(false);
+    setFilter("all");
+  }, []);
 
-    try {
-      const qs = new URLSearchParams({
-        classId: cleanClassId,
-        studentId: cleanStudentId,
-      });
-      if (
-        typeof upToSessionNumber === "number" &&
-        Number.isInteger(upToSessionNumber) &&
-        upToSessionNumber >= 1 &&
-        upToSessionNumber <= 14
-      ) {
-        qs.set("upToSession", String(upToSessionNumber));
+  const loadProfile = useCallback(
+    async (
+      expectedOpenSessionSeq?: number,
+      opts?: { preserveAiNotice?: boolean }
+    ) => {
+      if (!normalizedClassId || !normalizedStudentId) return;
+
+      const sessionSeq = expectedOpenSessionSeq ?? openSessionSeqRef.current;
+
+      if (getAbortRef.current) {
+        getAbortRef.current.abort();
       }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
+      }
+      aiReqSeqRef.current += 1;
+      setIsAnalyzingAi(false);
 
-      const res = await fetch(`/api/student-progress?${qs.toString()}`, {
-        method: "GET",
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      const parsed = await readClientJson<Record<string, unknown>>(res);
-      if (reqId !== reqSeqRef.current) return;
+      const controller = new AbortController();
+      getAbortRef.current = controller;
+      const reqId = ++getReqSeqRef.current;
+      const reqClassId = normalizedClassId;
+      const reqStudentId = normalizedStudentId;
+      const reqUpTo = normalizedUpToSession;
 
-      if (!parsed.ok) {
-        setLoadError(
-          typeof parsed.data.error === "string"
-            ? parsed.data.error
-            : "Không thể tải hồ sơ tiến độ học viên."
-        );
+      setIsLoading(true);
+      setLoadError(null);
+      if (!opts?.preserveAiNotice) {
+        setAiError(null);
+        setAiStaleConflict(false);
+      }
+      setCopiedAi(false);
+
+      try {
+        const qs = new URLSearchParams({
+          classId: reqClassId,
+          studentId: reqStudentId,
+        });
+        if (
+          typeof upToSessionNumber === "number" &&
+          Number.isInteger(upToSessionNumber) &&
+          upToSessionNumber >= 1 &&
+          upToSessionNumber <= 14
+        ) {
+          qs.set("upToSession", String(upToSessionNumber));
+        }
+
+        const res = await fetch(`/api/student-progress?${qs.toString()}`, {
+          method: "GET",
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        const parsed = await readClientJson<Record<string, unknown>>(res);
+        if (
+          controller.signal.aborted ||
+          sessionSeq !== openSessionSeqRef.current ||
+          reqId !== getReqSeqRef.current
+        ) {
+          return;
+        }
+
+        if (!parsed.ok) {
+          setLoadError(
+            typeof parsed.data.error === "string"
+              ? parsed.data.error
+              : "Không thể tải hồ sơ tiến độ học viên."
+          );
+          setProfile(null);
+          setLoadedTarget(null);
+          setExcerptDraft("");
+          setAiSummary(null);
+          setAiSummaryStale(false);
+          setAiWasCached(false);
+          return;
+        }
+
+        const dto = parsed.data as unknown as ProgressGetResponseDto;
+        const dtoClassId = String(dto.classId || "").trim().toUpperCase();
+        const dtoStudentId = String(dto.student?.studentId || "").trim();
+        const dtoUpTo = Number(dto.upToSessionNumber);
+        if (
+          (dtoClassId && dtoClassId !== reqClassId) ||
+          (dtoStudentId && dtoStudentId !== reqStudentId) ||
+          (Number.isFinite(dtoUpTo) && dtoUpTo !== reqUpTo)
+        ) {
+          return;
+        }
+
+        const resolvedCanAnalyze =
+          typeof dto.canAnalyzeAi === "boolean"
+            ? dto.canAnalyzeAi
+            : Boolean(
+                Array.isArray(dto.timeline) &&
+                  dto.timeline.length > 0 &&
+                  String(dto.previewExcerpt || "").trim()
+              );
+
+        setProfile(dto);
+        setLoadedTarget({
+          classId: reqClassId,
+          studentId: reqStudentId,
+          upToSessionNumber: Number.isFinite(dtoUpTo) ? dtoUpTo : reqUpTo,
+        });
+        setExcerptDraft(resolvedCanAnalyze ? dto.previewExcerpt || "" : "");
+        setAiSummary(resolvedCanAnalyze ? dto.cachedAiSummary || null : null);
+        setAiSummaryStale(Boolean(dto.cachedAiSummaryStale));
+        setAiWasCached(Boolean(resolvedCanAnalyze && dto.cachedAiSummary));
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          sessionSeq !== openSessionSeqRef.current ||
+          reqId !== getReqSeqRef.current
+        ) {
+          return;
+        }
+        setLoadError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
         setProfile(null);
-        return;
+        setLoadedTarget(null);
+        setExcerptDraft("");
+        setAiSummary(null);
+        setAiSummaryStale(false);
+        setAiWasCached(false);
+      } finally {
+        if (
+          sessionSeq === openSessionSeqRef.current &&
+          reqId === getReqSeqRef.current
+        ) {
+          setIsLoading(false);
+        }
       }
+    },
+    [normalizedClassId, normalizedStudentId, normalizedUpToSession, upToSessionNumber]
+  );
 
-      const dto = parsed.data as unknown as ProgressGetResponseDto;
-      setProfile(dto);
-      setExcerptDraft(dto.previewExcerpt || "");
-      setAiSummary(dto.cachedAiSummary || null);
-      setAiSummaryStale(Boolean(dto.cachedAiSummaryStale));
-      setAiWasCached(Boolean(dto.cachedAiSummary));
-    } catch (err: unknown) {
-      if (controller.signal.aborted || reqId !== reqSeqRef.current) return;
-      setLoadError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
-    } finally {
-      if (reqId === reqSeqRef.current) {
-        setIsLoading(false);
-      }
-    }
-  }, [classId, studentId, upToSessionNumber]);
-
+  // Immediately wipe all stale state & cancel in-flight requests on open/close or ANY target change
   useEffect(() => {
-    if (!open) {
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
+    openSessionSeqRef.current += 1;
+    getReqSeqRef.current += 1;
+    aiReqSeqRef.current += 1;
+    abortAllRequests();
+    wipeAllTargetState();
+
+    if (!open || !normalizedClassId || !normalizedStudentId) {
       return;
     }
-    setFilter("all");
-    void loadProfile();
-  }, [open, loadProfile]);
+
+    const activeSessionSeq = openSessionSeqRef.current;
+    void loadProfile(activeSessionSeq);
+
+    return () => {
+      openSessionSeqRef.current += 1;
+      getReqSeqRef.current += 1;
+      aiReqSeqRef.current += 1;
+      abortAllRequests();
+    };
+  }, [
+    open,
+    normalizedClassId,
+    normalizedStudentId,
+    normalizedUpToSession,
+    abortAllRequests,
+    wipeAllTargetState,
+    loadProfile,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -336,8 +489,59 @@ export function StudentProgressDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
+  const profileMatchesCurrentTarget = Boolean(
+    profile &&
+      loadedTarget &&
+      loadedTarget.classId === normalizedClassId &&
+      loadedTarget.studentId === normalizedStudentId &&
+      loadedTarget.upToSessionNumber === normalizedUpToSession &&
+      (!profile.classId ||
+        String(profile.classId).trim().toUpperCase() === normalizedClassId) &&
+      (!profile.student?.studentId ||
+        String(profile.student.studentId).trim() === normalizedStudentId) &&
+      Number(profile.upToSessionNumber) === normalizedUpToSession
+  );
+
+  const canAnalyzeAi = Boolean(
+    profileMatchesCurrentTarget &&
+      profile &&
+      (typeof profile.canAnalyzeAi === "boolean"
+        ? profile.canAnalyzeAi
+        : Boolean(
+            Array.isArray(profile.timeline) &&
+              profile.timeline.length > 0 &&
+              String(profile.previewExcerpt || "").trim()
+          ))
+  );
+
+  const canSubmitAi = Boolean(
+    !isLoading &&
+      !isAnalyzingAi &&
+      profileMatchesCurrentTarget &&
+      canAnalyzeAi &&
+      Boolean(profile?.historyFingerprint) &&
+      Boolean(profile?.scope?.teacherScopeKey) &&
+      excerptDraft.trim().length > 0
+  );
+
   const handleAnalyzeAi = async (forceRefresh = false) => {
-    if (!profile || isAnalyzingAi) return;
+    if (!canSubmitAi || !profile) return;
+
+    const sessionSeq = openSessionSeqRef.current;
+    const targetClassId = normalizedClassId;
+    const targetStudentId = normalizedStudentId;
+    const targetUpToSession = profile.upToSessionNumber;
+    const expectedHistoryFingerprint = profile.historyFingerprint;
+    const expectedTeacherScopeKey = profile.scope.teacherScopeKey;
+    const submittedExcerpt = excerptDraft;
+
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+    }
+    const aiController = new AbortController();
+    aiAbortRef.current = aiController;
+    const aiReqId = ++aiReqSeqRef.current;
+
     setIsAnalyzingAi(true);
     setAiError(null);
     setAiStaleConflict(false);
@@ -347,24 +551,41 @@ export function StudentProgressDrawer({
       const res = await fetch("/api/student-progress/ai-summary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: aiController.signal,
         body: JSON.stringify({
-          classId: String(classId || "").trim().toUpperCase(),
-          studentId: String(studentId || "").trim(),
-          upToSession: profile.upToSessionNumber,
-          customExcerpt: excerptDraft,
+          classId: targetClassId,
+          studentId: targetStudentId,
+          upToSession: targetUpToSession,
+          customExcerpt: submittedExcerpt,
           forceRefresh,
+          expectedHistoryFingerprint,
+          expectedTeacherScopeKey,
         }),
       });
       const parsed = await readClientJson<Record<string, unknown>>(res);
+      if (
+        aiController.signal.aborted ||
+        sessionSeq !== openSessionSeqRef.current ||
+        aiReqId !== aiReqSeqRef.current
+      ) {
+        return;
+      }
+
       if (parsed.status === 409 || parsed.data.code === "STALE_PROGRESS_DATA") {
+        setAiSummary(null);
+        setAiWasCached(false);
+        setAiSummaryStale(true);
         setAiStaleConflict(true);
         setAiError(
           typeof parsed.data.error === "string"
             ? parsed.data.error
-            : "Dữ liệu học tập vừa thay đổi. Vui lòng tải lại trước khi phân tích."
+            : "Dữ liệu học tập hoặc phạm vi giáo viên vừa thay đổi. Hồ sơ đang được tải lại — vui lòng kiểm tra dữ liệu mới trước khi gửi lại."
         );
+        // Reload fresh profile immediately; NEVER auto-resubmit the old excerpt!
+        void loadProfile(sessionSeq, { preserveAiNotice: true });
         return;
       }
+
       if (!parsed.ok) {
         setAiError(
           typeof parsed.data.error === "string"
@@ -388,9 +609,21 @@ export function StudentProgressDrawer({
         }
       }
     } catch (err: unknown) {
+      if (
+        aiController.signal.aborted ||
+        sessionSeq !== openSessionSeqRef.current ||
+        aiReqId !== aiReqSeqRef.current
+      ) {
+        return;
+      }
       setAiError(err instanceof Error ? err.message : "Lỗi kết nối khi gọi AI phân tích.");
     } finally {
-      setIsAnalyzingAi(false);
+      if (
+        sessionSeq === openSessionSeqRef.current &&
+        aiReqId === aiReqSeqRef.current
+      ) {
+        setIsAnalyzingAi(false);
+      }
     }
   };
 
@@ -412,8 +645,10 @@ export function StudentProgressDrawer({
     }
   };
 
+  const activeProfile = profileMatchesCurrentTarget ? profile : null;
+
   const filteredTimeline = useMemo(() => {
-    const items = profile?.timeline || [];
+    const items = activeProfile?.timeline || [];
     if (filter === "issues") {
       return items.filter((item) => item.issues.length > 0);
     }
@@ -421,12 +656,12 @@ export function StudentProgressDrawer({
       return items.filter((item) => item.checkpoint !== null || item.session14 !== null);
     }
     return items;
-  }, [profile, filter]);
+  }, [activeProfile, filter]);
 
   if (!open) return null;
 
-  const overview = profile?.overview;
-  const scope = profile?.scope;
+  const overview = activeProfile?.overview;
+  const scope = activeProfile?.scope;
   const latestCp =
     overview && overview.checkpoints.length > 0
       ? overview.checkpoints[overview.checkpoints.length - 1]
@@ -451,8 +686,8 @@ export function StudentProgressDrawer({
               📊 {studentName || studentId}
             </h2>
             <span className="cm-stat-pill px-2 py-0.5 rounded-md text-[11px] font-extrabold whitespace-nowrap">
-              {String(classId || "").trim().toUpperCase()} · Đến B
-              {profile?.upToSessionNumber ?? upToSessionNumber ?? 14}
+              {normalizedClassId} · Đến B
+              {activeProfile?.upToSessionNumber ?? normalizedUpToSession}
             </span>
             {scope?.isRestricted && (
               <span
@@ -499,12 +734,23 @@ export function StudentProgressDrawer({
             </div>
           )}
 
-          {isLoading && !profile ? (
-            <div className="cm-stat-pill rounded-xl px-4 py-10 text-center text-sm font-bold">
-              Đang tải hồ sơ 14 buổi...
-            </div>
+          {!profileMatchesCurrentTarget ? (
+            loadError ? null : (
+              <div className="cm-stat-pill rounded-xl px-4 py-10 text-center text-sm font-bold">
+                Đang tải hồ sơ 14 buổi...
+              </div>
+            )
           ) : profile && overview ? (
             <>
+              {scope?.syncGuidance && (
+                <div
+                  role="alert"
+                  data-testid="student-progress-scope-guidance"
+                  className="cm-act-late-hit rounded-xl px-3.5 py-2.5 text-xs font-bold"
+                >
+                  🔒 {scope.syncGuidance}
+                </div>
+              )}
               {/* 4 Compact KPI Cards (0 caption bloat) */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div
@@ -598,31 +844,47 @@ export function StudentProgressDrawer({
                     {overview.isRobotics ? "Checkpoint" : "BTVN / CP"}
                   </div>
                   {!overview.isRobotics && overview.btvn ? (
-                    <div className="mt-0.5 space-y-0.5">
-                      <div className="text-sm font-black">
-                        {overview.btvn.assignedCount > 0
-                          ? `${
-                              overview.btvn.gradedCount +
-                              overview.btvn.submittedUngradedCount +
-                              overview.btvn.redoCount
-                            }/${overview.btvn.assignedCount} nộp`
-                          : "Chưa giao BTVN"}
-                      </div>
-                      <div className="text-[11px] font-bold flex flex-wrap gap-1">
-                        {overview.btvn.avgScore100 !== null && (
-                          <span>TB {overview.btvn.avgScore100}đ</span>
-                        )}
-                        {overview.btvn.submittedUngradedCount > 0 && (
-                          <span>· ⏳{overview.btvn.submittedUngradedCount}</span>
-                        )}
-                        {overview.btvn.redoCount > 0 && (
-                          <span>· 🔄{overview.btvn.redoCount}</span>
-                        )}
-                        {latestCp && latestCp.competencyAverage !== null && (
-                          <span>· ĐNL {latestCp.competencyAverage.toFixed(1)}</span>
-                        )}
-                      </div>
-                    </div>
+                    (() => {
+                      const btvn = overview.btvn;
+                      const missingCount = btvn.missingDataCount ?? 0;
+                      const knownCount =
+                        btvn.knownAssignedCount ??
+                        Math.max(0, btvn.assignedCount - missingCount);
+                      const submittedKnownCount =
+                        btvn.gradedCount + btvn.submittedUngradedCount + btvn.redoCount;
+                      return (
+                        <div className="mt-0.5 space-y-0.5">
+                          <div className="text-sm font-black">
+                            {btvn.assignedCount === 0
+                              ? "Chưa giao BTVN"
+                              : knownCount > 0
+                                ? `${submittedKnownCount}/${knownCount} nộp`
+                                : "Chưa đủ dữ liệu"}
+                          </div>
+                          <div className="text-[11px] font-bold flex flex-wrap gap-1">
+                            {btvn.avgScore100 !== null && (
+                              <span>TB {btvn.avgScore100}đ</span>
+                            )}
+                            {btvn.submittedUngradedCount > 0 && (
+                              <span>· ⏳{btvn.submittedUngradedCount}</span>
+                            )}
+                            {btvn.redoCount > 0 && (
+                              <span>· 🔄{btvn.redoCount}</span>
+                            )}
+                            {missingCount > 0 && (
+                              <span>
+                                {knownCount > 0
+                                  ? `· ?${missingCount} thiếu DL`
+                                  : `?${missingCount} bài thiếu DL`}
+                              </span>
+                            )}
+                            {latestCp && latestCp.competencyAverage !== null && (
+                              <span>· ĐNL {latestCp.competencyAverage.toFixed(1)}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()
                   ) : (
                     <div className="mt-0.5 space-y-0.5">
                       <div className="text-sm font-black">
@@ -705,6 +967,18 @@ export function StudentProgressDrawer({
                 </summary>
 
                 <div className="p-3.5 space-y-3 border-t-2 border-[#0f172a] dark:border-amber-600 bg-white dark:bg-[#141f38] text-[#0f172a] dark:text-[#f8fafc]">
+                  {!canAnalyzeAi && (
+                    <div
+                      role="status"
+                      data-testid="student-progress-ai-unavailable"
+                      className="cm-act-late-hit rounded-lg px-3 py-2 text-xs font-bold"
+                    >
+                      ℹ️{" "}
+                      {profile.aiUnavailableReason ||
+                        "Chưa có dữ liệu học tập thực tế để phân tích."}
+                    </div>
+                  )}
+
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <label
@@ -715,8 +989,9 @@ export function StudentProgressDrawer({
                       </label>
                       <button
                         type="button"
+                        disabled={!canAnalyzeAi || isLoading || isAnalyzingAi}
                         onClick={() => setExcerptDraft(profile.previewExcerpt || "")}
-                        className="neo-btn-neutral px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer"
+                        className="neo-btn-neutral px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer disabled:opacity-50"
                       >
                         Khôi phục gốc
                       </button>
@@ -725,9 +1000,10 @@ export function StudentProgressDrawer({
                       id="student-progress-excerpt-textarea"
                       data-testid="student-progress-excerpt-textarea"
                       rows={5}
+                      disabled={!canAnalyzeAi || isLoading}
                       value={excerptDraft}
                       onChange={(e) => setExcerptDraft(e.target.value)}
-                      className="cm-select w-full p-2.5 text-xs leading-relaxed resize-y"
+                      className="cm-select w-full p-2.5 text-xs leading-relaxed resize-y disabled:opacity-60"
                     />
                   </div>
 
@@ -735,7 +1011,7 @@ export function StudentProgressDrawer({
                     <button
                       type="button"
                       data-testid="student-progress-ai-submit-btn"
-                      disabled={isAnalyzingAi || !excerptDraft.trim()}
+                      disabled={!canSubmitAi}
                       onClick={() => void handleAnalyzeAi(false)}
                       className="neo-btn-blue mindx-dark-keep px-3.5 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer disabled:opacity-50"
                     >
@@ -746,7 +1022,7 @@ export function StudentProgressDrawer({
                         <button
                           type="button"
                           data-testid="student-progress-ai-refresh-btn"
-                          disabled={isAnalyzingAi || !excerptDraft.trim()}
+                          disabled={!canSubmitAi}
                           onClick={() => void handleAnalyzeAi(true)}
                           className="neo-btn-neutral px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer disabled:opacity-50"
                         >

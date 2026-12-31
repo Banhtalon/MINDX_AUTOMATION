@@ -229,6 +229,38 @@ export async function POST(req: Request) {
     }
     const forceRefresh = body.forceRefresh === true;
 
+    const expectedHistoryFingerprint =
+      typeof body.expectedHistoryFingerprint === "string"
+        ? body.expectedHistoryFingerprint.trim()
+        : "";
+    if (!expectedHistoryFingerprint || expectedHistoryFingerprint.length > 256) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "MISSING_EXPECTED_VERSION",
+          error:
+            "Thiếu dấu phiên bản dữ liệu (expectedHistoryFingerprint). Vui lòng tải lại hồ sơ trước khi gửi AI.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const expectedTeacherScopeKey =
+      typeof body.expectedTeacherScopeKey === "string"
+        ? body.expectedTeacherScopeKey.trim()
+        : "";
+    if (!expectedTeacherScopeKey || expectedTeacherScopeKey.length > 256) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "MISSING_EXPECTED_SCOPE",
+          error:
+            "Thiếu khóa phạm vi giáo viên (expectedTeacherScopeKey). Vui lòng tải lại hồ sơ trước khi gửi AI.",
+        },
+        { status: 400 }
+      );
+    }
+
     const dbStudent = studentRepo.findOne(studentId, classId);
     if (!dbStudent) {
       return NextResponse.json(
@@ -256,6 +288,38 @@ export async function POST(req: Request) {
       studentId,
       upToSessionNumber,
     });
+
+    // MANDATORY PRE-CACHE VERSION & SCOPE GUARD (first send, cache hit, AND forceRefresh=true):
+    // Reject 409 STALE_PROGRESS_DATA immediately with 0 Gemini calls, 0 cached return, 0 DB write!
+    if (
+      expectedHistoryFingerprint !== initialProfile.historyFingerprint ||
+      expectedTeacherScopeKey !== initialProfile.scope.teacherScopeKey
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "STALE_PROGRESS_DATA",
+          stale: true,
+          error:
+            "Dữ liệu học tập hoặc phạm vi giáo viên đã thay đổi so với lúc mở hồ sơ. Vui lòng tải lại hồ sơ mới nhất trước khi gửi AI phân tích.",
+        },
+        { status: 409 }
+      );
+    }
+
+    // MANDATORY EMPTY SCOPE / EMPTY LEARNING DATA GUARD (blocks even if old customExcerpt or forceRefresh is passed)
+    if (!initialProfile.canAnalyzeAi) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: initialProfile.aiUnavailableCode || "NO_LEARNING_DATA",
+          error:
+            initialProfile.aiUnavailableReason ||
+            "Chưa có dữ liệu học tập thực tế trong phạm vi buổi học để AI phân tích.",
+        },
+        { status: 400 }
+      );
+    }
 
     const rawInputExcerpt =
       typeof body.customExcerpt === "string" && body.customExcerpt.trim()
@@ -323,7 +387,7 @@ Nhiệm vụ: Phân tích tiến bộ học tập của học viên (ẩn danh l
 1. **Xưng hô & Văn phong sư phạm hợp tác:** Xưng **"thầy"**, gọi học viên là **"con"**, gọi phụ huynh là **"ba mẹ"** hoặc **"gia đình"**. Ấm áp, khách quan, chân thực, không phóng đại, không miệt thị nhân cách.
 2. **BÁM SÁT 100% DỮ LIỆU GỐC:**
    - Tuyệt đối KHÔNG tự bịa điểm số, sự kiện, lỗi kỷ luật hay thành tích không có trong trích lược.
-   - Phân biệt rạch ròi giữa buổi **chưa học** / **chưa điểm danh** / **vắng**, giữa BTVN **chưa chấm** / **chưa nộp** / **yêu cầu làm lại** với điểm số thực tế.
+   - Phân biệt rạch ròi giữa buổi **chưa học** / **chưa điểm danh** / **vắng**, giữa BTVN **chưa chấm** / **chưa nộp** / **yêu cầu làm lại** / **chưa đủ dữ liệu** với điểm số thực tế (tuyệt đối KHÔNG suy diễn "chưa đủ dữ liệu" thành "chưa nộp").
    - Nếu trích lược là hệ **LEGO Robotics**: TUYỆT ĐỐI KHÔNG nhắc tới điểm Lý thuyết (LT) hoặc Thực hành (TH).
    - Không khẳng định quá mức như "đã khắc phục hoàn toàn" nếu trích lược không có bằng chứng rõ ràng.
 3. **AN TOÀN ẨN DANH TUYỆT ĐỐI:**
@@ -398,6 +462,7 @@ ${anonymizedExcerpt}
     });
 
     if (
+      !freshProfile.canAnalyzeAi ||
       freshProfile.historyFingerprint !== initialProfile.historyFingerprint ||
       freshProfile.scope.teacherScopeKey !== initialProfile.scope.teacherScopeKey
     ) {

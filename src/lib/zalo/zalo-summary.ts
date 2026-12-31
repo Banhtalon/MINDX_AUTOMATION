@@ -901,12 +901,19 @@ function doesHomeworkTextStateExplicitDeadline(cleanHomework: string): boolean {
   return false;
 }
 
+export interface BuildAutoZaloBroadcastPartsResult {
+  fullText: string;
+  /** Clean Part 1 new-homework + deadline block for this class/session (0% Part 2 leakage; empty string when session has no new homework block). */
+  newHomeworkBlock: string;
+}
+
 /**
- * Xây dựng nội dung Thông báo Zalo Tổng kết Buổi học theo quy chuẩn 3 đoạn v3.9.42:
- * - Trung thực 100% theo dữ liệu thực tế (không bịa lời khen, không đếm UNKNOWN thành hiện diện, không bịa % SPCK, không tạo Buổi 15, không dùng ngày sai lịch).
- * - Loại bỏ Markdown emphasis (`*`/`**`) an toàn nhưng bảo toàn nguyên vẹn `*.sb3`, `*.py`, `a * b`, `x ** 2`, `__init__`, `getElementById` và URL.
+ * Xây dựng đồng thời toàn văn Thông báo Zalo Tổng kết Buổi học (`fullText`) và khối Bài tập mới thuần Part 1 (`newHomeworkBlock`)
+ * theo quy chuẩn 3 đoạn v3.9.42–v3.9.76.
  */
-export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams): string {
+export function buildAutoZaloBroadcastParts(
+  params: BuildAutoZaloBroadcastParams
+): BuildAutoZaloBroadcastPartsResult {
   const sessions = Array.isArray(params.sessions) ? params.sessions : [];
   const students = Array.isArray(params.students) ? params.students : [];
   const syllabusList = Array.isArray(params.syllabusList) ? params.syllabusList : [];
@@ -1208,9 +1215,12 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     if (section3Block) {
       openingExtras.push(section3Block);
     }
-    return compactZaloBlankLines(
-      sanitizeZaloPlainText([openingLines.join("\n"), ...openingExtras].filter(Boolean).join("\n"))
-    );
+    return {
+      fullText: compactZaloBlankLines(
+        sanitizeZaloPlainText([openingLines.join("\n"), ...openingExtras].filter(Boolean).join("\n"))
+      ),
+      newHomeworkBlock: "",
+    };
   }
 
   const approvedNextCourseForS14 =
@@ -1273,14 +1283,19 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
         : []),
     ];
 
+    const roboticsNewHomeworkLines: string[] = [];
+
     if (isFinalSession14) {
       const explicitCustomHw14 =
         params.currentHomeworkBrief !== undefined
           ? String(params.currentHomeworkBrief || "").trim()
           : "";
       if (explicitCustomHw14) {
-        roboticsPart1Lines.push("🏡 DẶN DÒ SAU KHÓA HỌC");
-        roboticsPart1Lines.push(formatRoboticsHomeworkLines(explicitCustomHw14));
+        roboticsNewHomeworkLines.push(
+          "🏡 DẶN DÒ SAU KHÓA HỌC",
+          formatRoboticsHomeworkLines(explicitCustomHw14)
+        );
+        roboticsPart1Lines.push(...roboticsNewHomeworkLines);
       }
       roboticsPart1Lines.push("🎓 TỔNG KẾT KHÓA HỌC");
       roboticsPart1Lines.push(
@@ -1323,11 +1338,11 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
         roboticsNextTimeLine = "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)";
       }
 
-      roboticsPart1Lines.push("🏡 BÀI TẬP VỀ NHÀ");
-      roboticsPart1Lines.push(roboticsHomeworkBlock);
+      roboticsNewHomeworkLines.push("🏡 BÀI TẬP VỀ NHÀ", roboticsHomeworkBlock);
       if (verifiedStudentBookPages) {
-        roboticsPart1Lines.push(`📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`);
+        roboticsNewHomeworkLines.push(`📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`);
       }
+      roboticsPart1Lines.push(...roboticsNewHomeworkLines);
       roboticsPart1Lines.push(`🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}`);
       roboticsPart1Lines.push(`⏰ ${roboticsNextTimeLine}`);
       roboticsPart1Lines.push(
@@ -1341,7 +1356,13 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     const rawCombined = [roboticsPart1Lines.join("\n"), ...section2Blocks, section3Block]
       .filter(Boolean)
       .join("\n");
-    return compactZaloBlankLines(sanitizeZaloPlainText(rawCombined));
+    return {
+      fullText: compactZaloBlankLines(sanitizeZaloPlainText(rawCombined)),
+      newHomeworkBlock:
+        roboticsNewHomeworkLines.length > 0
+          ? compactZaloBlankLines(sanitizeZaloPlainText(roboticsNewHomeworkLines.join("\n")))
+          : "",
+    };
   }
 
   // =========================================================================
@@ -1402,6 +1423,8 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     keyNotesText,
   ];
 
+  const codingNewHomeworkLines: string[] = [];
+
   if (isFinalSession14) {
     const explicitCustomHw14 =
       params.currentHomeworkBrief !== undefined
@@ -1414,8 +1437,8 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
         .filter(Boolean)
         .map((l) => `+ ${l}`);
       if (hw14Lines.length > 0) {
-        codingPart1Lines.push("📝 DẶN DÒ SAU KHÓA HỌC:");
-        codingPart1Lines.push(hw14Lines.join("\n"));
+        codingNewHomeworkLines.push("📝 DẶN DÒ SAU KHÓA HỌC:", hw14Lines.join("\n"));
+        codingPart1Lines.push(...codingNewHomeworkLines);
       }
     }
     codingPart1Lines.push("🎓 TỔNG KẾT KHÓA HỌC:");
@@ -1444,21 +1467,21 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       params.replaceDefaultHomework === true ||
       isExplicitReplacementHomework(customHwJoined);
 
-    codingPart1Lines.push("📝 NHIỆM VỤ KHI VỀ NHÀ:");
+    codingNewHomeworkLines.push("📝 NHIỆM VỤ KHI VỀ NHÀ:");
     if (shouldReplaceDenise && customHwLines.length > 0) {
-      codingPart1Lines.push(customHwLines.map((l) => `+ ${l}`).join("\n"));
+      codingNewHomeworkLines.push(customHwLines.map((l) => `+ ${l}`).join("\n"));
     } else if (shouldReplaceDenise && customHwLines.length === 0) {
-      codingPart1Lines.push("+ Không giao thêm bài tập về nhà mới.");
+      codingNewHomeworkLines.push("+ Không giao thêm bài tập về nhà mới.");
     } else {
-      codingPart1Lines.push("Làm bài tập về nhà trên Denise bao gồm:");
+      codingNewHomeworkLines.push("Làm bài tập về nhà trên Denise bao gồm:");
       const combinedHwLines =
         customHwLines.length > 0
           ? [...defaultDeniseLines, ...customHwLines.map((l) => `+ ${l}`)]
           : defaultDeniseLines;
-      codingPart1Lines.push(combinedHwLines.join("\n"));
+      codingNewHomeworkLines.push(combinedHwLines.join("\n"));
     }
     if (verifiedStudentBookPages) {
-      codingPart1Lines.push(`📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`);
+      codingNewHomeworkLines.push(`📖 Sách học viên (Student Book): ${verifiedStudentBookPages}`);
     }
 
     // Z2a/Z2c/Z2d (v3.9.45): Explicit 3-tier precedence for `⏰ Hạn nộp:`:
@@ -1489,15 +1512,16 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
           : "";
         const exactOverridePattern = new RegExp(`${startGuard}${escapedOverride}${endGuard}`, "u");
         if (!exactOverridePattern.test(normalizedCustomLower)) {
-          codingPart1Lines.push(`⏰ Hạn nộp: ${normalizedDeadlineOverride}`);
+          codingNewHomeworkLines.push(`⏰ Hạn nộp: ${normalizedDeadlineOverride}`);
         }
       } else if (!customHasExplicitDeadline) {
         const deadlineLine = params.isNextSessionCancelledOrPostponed
           ? "Trước buổi học kế tiếp (theo lịch học bù sẽ thông báo sau)"
           : nextDateDisplayLabel || "Trước buổi học kế tiếp";
-        codingPart1Lines.push(`⏰ Hạn nộp: ${deadlineLine}`);
+        codingNewHomeworkLines.push(`⏰ Hạn nộp: ${deadlineLine}`);
       }
     }
+    codingPart1Lines.push(...codingNewHomeworkLines);
 
     const nextTopicHeading =
       uppercaseTopicPreservingTechnicalTokens(
@@ -1534,5 +1558,37 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const rawCombined = [codingPart1Lines.join("\n"), ...section2Blocks, section3Block]
     .filter(Boolean)
     .join("\n");
-  return compactZaloBlankLines(sanitizeZaloPlainText(rawCombined));
+  return {
+    fullText: compactZaloBlankLines(sanitizeZaloPlainText(rawCombined)),
+    newHomeworkBlock:
+      codingNewHomeworkLines.length > 0
+        ? compactZaloBlankLines(sanitizeZaloPlainText(codingNewHomeworkLines.join("\n")))
+        : "",
+  };
+}
+
+/**
+ * Xây dựng nội dung Thông báo Zalo Tổng kết Buổi học theo quy chuẩn 3 đoạn v3.9.42:
+ * - Trung thực 100% theo dữ liệu thực tế (không bịa lời khen, không đếm UNKNOWN thành hiện diện, không bịa % SPCK, không tạo Buổi 15, không dùng ngày sai lịch).
+ * - Loại bỏ Markdown emphasis (`*`/`**`) an toàn nhưng bảo toàn nguyên vẹn `*.sb3`, `*.py`, `a * b`, `x ** 2`, `__init__`, `getElementById` và URL.
+ */
+export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams): string {
+  return buildAutoZaloBroadcastParts(params).fullText;
+}
+
+/**
+ * Xuất trực tiếp khối Bài tập mới & hạn nộp sạch từ nguồn tạo thông báo Part 1 của đúng lớp + buổi
+ * (`part2Text = ""` — tuyệt đối 0 khả năng lẫn tên học sinh Phần 2 BTVN cũ).
+ */
+export function buildAutoZaloNewHomeworkBlock(params: BuildAutoZaloBroadcastParams): string {
+  return buildAutoZaloBroadcastParts({
+    ...params,
+    part2Text: "",
+    includeCheckpointSummary: false,
+    includeGeneralUpdate: false,
+    includeSpckProgress: false,
+    includePart3MediaReminder: false,
+    includeParentQuestions: false,
+    includeNextCourseSuggestion: false,
+  }).newHomeworkBlock;
 }

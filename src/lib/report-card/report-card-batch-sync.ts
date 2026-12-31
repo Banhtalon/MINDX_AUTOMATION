@@ -2,7 +2,10 @@ import {
   isSyntheticClassCode,
   listClasses,
 } from "@/lib/classes/class-directory";
-import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
+import {
+  getSubstituteClassMeta,
+  isClassOwnershipUnverifiedForActiveAccount,
+} from "@/lib/classes/substitute-classes";
 import {
   computeReportCardContentHash,
   parseManualOverridesMap,
@@ -342,7 +345,11 @@ function buildFilteredBatchTargetClasses(
     });
     if (!code || seen.has(code)) continue;
     const meta = getSubstituteClassMeta(code);
-    if (meta?.isSubstitute === true || meta?.isTransferredOut === true) {
+    if (
+      meta?.isSubstitute === true ||
+      meta?.isTransferredOut === true ||
+      isClassOwnershipUnverifiedForActiveAccount(code).unverified
+    ) {
       continue;
     }
 
@@ -527,6 +534,22 @@ export async function syncSingleClassReportCardFlow(
       message: subMeta?.isTransferredOut
         ? "Lớp đã chuyển cho giáo viên khác — bỏ qua đồng bộ Phiếu điểm Teaching."
         : "Lớp dạy thay — bỏ qua đồng bộ Phiếu điểm Teaching (chỉ thực hiện nhiệm vụ LMS).",
+    };
+  }
+
+  const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(classId);
+  if (ownershipCheck.unverified) {
+    return {
+      success: true,
+      statusCode: 200,
+      classCode: classId,
+      outcome: "SKIPPED_UNCHANGED",
+      stage: "INIT",
+      syncedScoreCount: 0,
+      declaredExerciseCount: 0,
+      message:
+        ownershipCheck.guidance ||
+        "Lớp chưa được xác minh thuộc tài khoản giáo viên hiện tại — bỏ qua đồng bộ Phiếu điểm Teaching.",
     };
   }
 
@@ -930,7 +953,11 @@ export async function runBatchReportCardSync(
           };
         }
         const safeMeta = getSubstituteClassMeta(safe);
-        if (safeMeta?.isSubstitute === true || safeMeta?.isTransferredOut === true) {
+        if (
+          safeMeta?.isSubstitute === true ||
+          safeMeta?.isTransferredOut === true ||
+          isClassOwnershipUnverifiedForActiveAccount(safe).unverified
+        ) {
           continue;
         }
         if (!seen.has(safe)) {

@@ -1223,7 +1223,7 @@ const QC_INVENTED_PROSE_DISCIPLINE_RULES: readonly IssueCategoryRule[] = [
   {
     id: "chua_btvn",
     matchRegex:
-      /(?:chưa\s*(?:kịp\s*)?(?:hoàn\s*thành|hoàn\s*thiện|làm|nộp)|thiếu|quên(?:\s+làm)?|không\s*làm)\s*(?:đủ\s+|đầy\s+đủ\s+)?(?:btvn|bài\s*tập\s*về\s*nhà)/i,
+      /(?:(?:chưa\s*(?:kịp\s*)?(?:hoàn\s*thành|hoàn\s*thiện|làm(?:\s+(?:xong|hết|đủ|đầy\s+đủ))?|nộp(?:\s+(?:đủ|đầy\s+đủ))?)|(?:làm|nộp)\s+thiếu|thiếu|quên(?:\s+(?:làm|nộp))?|không\s*(?:làm|nộp))\s*(?:đủ\s+|đầy\s+đủ\s+|hết\s+|xong\s+)?(?:btvn|bài\s*tập\s*về\s*nhà))/i,
   },
   {
     id: "noi_chuyen",
@@ -1866,11 +1866,39 @@ export interface ValidateMemoryCommentAgainstTodayEvidenceResult {
 }
 
 const MEMORY_DISCIPLINE_BLEED_RULES: readonly IssueCategoryRule[] = [
-  ...QC_INVENTED_PROSE_DISCIPLINE_RULES,
+  {
+    id: "di_muon",
+    matchRegex:
+      /(?:(?:đi(?:\s+học)?|đến(?:\s+lớp)?|vào(?:\s+lớp)?)\s+(?:hơi\s+|khá\s+|bị\s+|còn\s+)?(?:muộn|trễ)|trễ\s*giờ|muộn\s*giờ|chưa\s+(?:đi\s+học\s+|đến\s+lớp\s+|vào\s+lớp\s+)?đúng\s+giờ)/i,
+  },
+  {
+    id: "chua_btvn",
+    matchRegex:
+      /(?:(?:chưa\s*(?:kịp\s*)?(?:hoàn\s*thành|hoàn\s*thiện|làm(?:\s+(?:xong|hết|đủ|đầy\s+đủ))?|nộp(?:\s+(?:đủ|đầy\s+đủ))?)|(?:làm|nộp)\s+thiếu|thiếu|quên(?:\s+(?:làm|nộp))?|không\s*(?:làm|nộp))\s*(?:đủ\s+|đầy\s+đủ\s+|hết\s+|xong\s+)?(?:btvn|bài\s*tập\s*về\s*nhà))/i,
+  },
+  {
+    id: "noi_chuyen",
+    matchRegex:
+      /(?:(?:hay|mải|còn|vẫn|đôi\s*lúc|thỉnh\s*thoảng)\s+nói\s*chuyện|nói\s*chuyện\s*(?:riêng|trong\s*giờ|với\s*bạn)|trò\s*chuyện\s*riêng|trao\s*đổi\s*riêng|làm\s*ồn|(?:gây\s+)?mất\s*trật\s*tự)/i,
+  },
+  {
+    id: "viec_rieng",
+    matchRegex:
+      /(?:làm\s*việc\s*riêng|việc\s*riêng|chơi\s*(?:game|riêng)|xem\s*(?:youtube|video\s*riêng))/i,
+  },
+  {
+    id: "roi_cho",
+    matchRegex: /(?:rời\s*(?:khỏi\s*)?chỗ|đi\s*lại\s*tự\s*do|tự\s*ý\s*đi\s*lại)/i,
+  },
+  {
+    id: "toc_do_thai_do",
+    matchRegex:
+      /(?:chưa\s*(?:thực\s*sự\s+|thật\s*sự\s+|thật\s+)?nghiêm\s*túc|thiếu\s*nghiêm\s*túc|\blười(?:\s+biếng)?\b|trì\s*hoãn)/i,
+  },
   {
     id: "khong_chu_y",
     matchRegex:
-      /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|phân\s*tâm)/i,
+      /(?:mất\s*(?:sự\s+)?tập\s*trung|(?:thiếu|chưa\s+có|không\s+có|giảm|kém)\s*(?:thực\s*sự\s+|thật\s*sự\s+|đủ\s+)?(?:sự\s+|tính\s+)?(?:tập\s*trung|chú\s*ý)|cần\s*nhắc(?:\s*nhở)?\s*(?:để\s+)?(?:tập\s*trung|chú\s*ý)|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|(?:hay\s+|dễ\s+)?(?:bị\s+)?phân\s*tâm|(?:chưa|không|giảm|kém|khó|ít)\s*(?:thực\s*sự\s+|thật\s*sự\s+|thật\s+|đủ\s+|được\s+)?(?:sự\s+|tính\s+)?(?:tập\s*trung|chú\s*ý)|tập\s*trung\s+(?:còn\s+)?chưa\s+(?:cao|tốt|đủ|ổn\s*định|đều))/i,
   },
 ];
 
@@ -1913,22 +1941,137 @@ const MEMORY_ABSOLUTE_OVERCLAIM_RULES: ReadonlyArray<{ pattern: RegExp; label: s
 ];
 
 const MEMORY_SPECIFIC_RESOLUTION_CLAIM_RE =
-  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s+tập\s+trung|không\s+chú\s+ý|thiếu\s+tập\s+trung|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
+  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s*(?:sự\s+)?tập\s+trung|chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|thật\s+|có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|không\s+(?:có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|thiếu\s+(?:sự\s+|tính\s+)?(?:tập\s+trung|chú\s+ý)|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm(?:\s+xong)?|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s*(?:sự\s+)?tập\s+trung|chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|thật\s+|có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|không\s+(?:có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|thiếu\s+(?:sự\s+|tính\s+)?(?:tập\s+trung|chú\s+ý)|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm(?:\s+xong)?|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
 
 const MEMORY_PRIOR_RECALL_MARKER_RE =
-  /(?:(?:ở|từ|của|so\s+với)\s+(?:các\s+)?buổi\s+(?:trước|học\s+trước|\d+)|buổi\s+(?:trước|\d+)\s+(?:con\s+)?(?:từng|đã|bị|còn)|lần\s+trước|hôm\s+trước|trước\s+đó\s+con\s+(?:từng|bị|còn))/i;
+  /(?:(?:ở|từ|của|so\s+với|như)\s+(?:các\s+)?buổi\s+(?:trước|học\s+trước|\d+)|buổi\s+(?:trước|học\s+trước|\d+)\s+(?:con\s+)?(?:từng|đã|bị|còn)|lần\s+trước|hôm\s+trước|trước\s+đó\s+con\s+(?:từng|bị|còn))/i;
+
+const MEMORY_GENERIC_PAST_DISCIPLINE_RE =
+  /(?:(?:từng|đã)\s+(?:bị\s+(?:thầy\s+)?nhắc(?:\s*nhở)?|mắc\s+lỗi|vi\s+phạm|gặp\s+lỗi\s+(?:nề\s+nếp|kỷ\s+luật))|bị\s+(?:thầy\s+)?nhắc(?:\s*nhở)?\s+(?:về\s+(?:nề\s+nếp|kỷ\s+luật|ý\s+thức)|ở\s+(?:các\s+)?buổi\s+trước|nhiều\s+lần)|lỗi\s+(?:kỷ\s+luật|nề\s+nếp)|vi\s+phạm\s+(?:nề\s+nếp|nội\s+quy|kỷ\s+luật))/i;
 
 const MEMORY_HOME_PRACTICE_FREQ_RE =
   /^\s*(?:\/\s*(?:tuần|ngày|tháng)|mỗi\s+(?:tuần|ngày|tháng)|trong\s+(?:tuần|ngày)|một\s+(?:tuần|ngày))/i;
+
+const MEMORY_COUNT_MATCH_RE = /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/gi;
+
+const MEMORY_CLAUSE_CONJUNCTION_RE =
+  /(?:,|;|\s+(?:và|đồng\s+thời|cũng\s+như|nhưng|tuy\s+nhiên|ngoài\s+ra|bên\s+cạnh\s+đó|hơn\s+nữa)\s+)/gi;
+
+function classifyMemoryDisciplineCategories(text: string, unnegatedOnly: boolean): string[] {
+  const ids: string[] = [];
+  for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
+    const matched = unnegatedOnly
+      ? proseMentionsCategoryUnnegated(text, rule)
+      : rule.matchRegex.test(text);
+    if (matched) {
+      ids.push(rule.id);
+    }
+  }
+  return ids;
+}
+
+function findAssociatedCategoriesForCountMatch(
+  hardSeg: string,
+  matchStart: number,
+  matchEnd: number,
+  prevCountEnd: number,
+  nextCountStart: number,
+  unnegatedOnly: boolean
+): string[] {
+  const rawLeft = hardSeg.slice(prevCountEnd, matchStart);
+  let lastConjEnd = 0;
+  const leftConjRe = new RegExp(MEMORY_CLAUSE_CONJUNCTION_RE.source, MEMORY_CLAUSE_CONJUNCTION_RE.flags);
+  let cm: RegExpExecArray | null;
+  while ((cm = leftConjRe.exec(rawLeft)) !== null) {
+    lastConjEnd = cm.index + cm[0].length;
+  }
+  const leftAfterLastConj = rawLeft.slice(lastConjEnd);
+  const leftTightCats = classifyMemoryDisciplineCategories(leftAfterLastConj, unnegatedOnly);
+  if (leftTightCats.length > 0) {
+    return leftTightCats;
+  }
+
+  const rawRight = hardSeg.slice(matchEnd, nextCountStart);
+  const rightConjRe = new RegExp(MEMORY_CLAUSE_CONJUNCTION_RE.source, MEMORY_CLAUSE_CONJUNCTION_RE.flags);
+  const rightConjMatch = rightConjRe.exec(rawRight);
+  const rightBeforeFirstConj = rightConjMatch ? rawRight.slice(0, rightConjMatch.index) : rawRight;
+  const rightTightCats = classifyMemoryDisciplineCategories(rightBeforeFirstConj, unnegatedOnly);
+  if (rightTightCats.length > 0) {
+    return rightTightCats;
+  }
+
+  // Fallback for single-issue modifier phrase before count (e.g. "Mất tập trung, hay quay ngang (2 lần)")
+  // ONLY when rawLeft did not end right after a conjunction leading into a new clause
+  if (leftAfterLastConj.trim().length > 0) {
+    return classifyMemoryDisciplineCategories(rawLeft, unnegatedOnly);
+  }
+  return [];
+}
+
+function addCountToCategoryMap(map: Map<string, Set<number>>, cat: string, count: number): void {
+  let set = map.get(cat);
+  if (!set) {
+    set = new Set<number>();
+    map.set(cat, set);
+  }
+  set.add(count);
+}
+
+function collectExplicitCountsFromText(
+  text: string,
+  byCategory: Map<string, Set<number>>,
+  allCounts: Set<number>,
+  uncategorizedCounts: Set<number>,
+  unnegatedOnly: boolean
+): void {
+  const nfc = String(text || "").normalize("NFC");
+  if (!nfc.trim()) return;
+
+  for (const hardSeg of nfc.split(/[\n.!?]+/)) {
+    if (!hardSeg.trim()) continue;
+    const matches: Array<{ n: number; start: number; end: number }> = [];
+    const re = new RegExp(MEMORY_COUNT_MATCH_RE.source, MEMORY_COUNT_MATCH_RE.flags);
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(hardSeg)) !== null) {
+      const n = Number(m[1] ?? m[2]);
+      if (!Number.isInteger(n) || n < 1) continue;
+      const afterSlice = hardSeg.slice(m.index + m[0].length, m.index + m[0].length + 28);
+      if (MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) continue;
+      matches.push({ n, start: m.index, end: m.index + m[0].length });
+    }
+    for (let idx = 0; idx < matches.length; idx++) {
+      const cur = matches[idx];
+      const prevEnd = idx > 0 ? matches[idx - 1].end : 0;
+      const nextStart = idx + 1 < matches.length ? matches[idx + 1].start : hardSeg.length;
+      const cats = findAssociatedCategoriesForCountMatch(
+        hardSeg,
+        cur.start,
+        cur.end,
+        prevEnd,
+        nextStart,
+        unnegatedOnly
+      );
+      allCounts.add(cur.n);
+      if (cats.length > 0) {
+        for (const cat of cats) {
+          addCountToCategoryMap(byCategory, cat, cur.n);
+        }
+      } else {
+        uncategorizedCounts.add(cur.n);
+      }
+    }
+  }
+}
 
 /**
  * Deterministic pre-save output guard for Optional AI Memory (`usePriorMemory = true`).
  * Enforced across batch generation, single-student regenerate, and quick_fix BEFORE saving/returning.
  *
  * Blocks:
- * 1. Repeating prior-session disciplinary issues (e.g. "mất tập trung 2 lần" from Session 5) as today's issues
- *    when today's observation has 0 such issues.
- * 2. Leaking old numeric fault counts (`2 lần` / `(2 lần)`) not backed by today's recorded issues/notes.
+ * 1. Repeating prior-session disciplinary issues (e.g. "mất tập trung 2 lần", "chưa tập trung", "không tập trung",
+ *    "chưa chú ý", or past-discipline recall clauses) when today's observation has 0 such issues.
+ * 2. Leaking old numeric fault counts (`2 lần` / `(2 lần)`) OR swapping counts across categories
+ *    (e.g. today: mất tập trung 1 lần + nói chuyện riêng 2 lần -> AI writes mất tập trung 2 lần + nói chuyện riêng 1 lần).
  * 3. Overclaiming resolution ("đã khắc phục hoàn toàn", "không còn mất tập trung"...) without explicit today evidence.
  * 4. Inventing `+ ` disciplinary bullets not present in today's recorded issues.
  */
@@ -1958,31 +2101,85 @@ export function validateMemoryCommentAgainstTodayEvidence(
   const priorMemoryExcerpt = String(params.priorMemoryExcerpt || "").normalize("NFC");
 
   const todayAllowedCategories = new Set<string>();
+  const todayEvidenceCategoriesFromIssuesOrNote = new Set<string>();
   for (const issue of todayRecordedIssues) {
-    for (const cat of classifyAllIssueCategories(issue)) {
+    const issueCats = Array.from(
+      new Set([
+        ...classifyAllIssueCategories(issue),
+        ...classifyMemoryDisciplineCategories(issue, false),
+      ])
+    );
+    for (const cat of issueCats) {
       todayAllowedCategories.add(cat);
+      todayEvidenceCategoriesFromIssuesOrNote.add(cat);
     }
   }
   for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
     if (proseMentionsCategoryUnnegated(todayTeacherNote, rule)) {
       todayAllowedCategories.add(rule.id);
+      todayEvidenceCategoriesFromIssuesOrNote.add(rule.id);
     }
   }
   for (const tag of todayQuickTags) {
     const tagLower = tag.toLowerCase();
-    if (/mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)/i.test(tagLower)) {
+    if (
+      /mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|chưa\s*(?:thực\s*sự\s+|thật\s*sự\s+)?(?:tập\s*trung|chú\s*ý)|không\s*(?:tập\s*trung|chú\s*ý)|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|phân\s*tâm/i.test(
+        tagLower
+      )
+    ) {
       todayAllowedCategories.add("khong_chu_y");
     }
   }
 
-  const todayAllowedCounts = new Set<number>();
+  // Per-category count tracking (+ uncategorized fallback) so swapped counts between categories are strictly caught
+  const todayAllowedCountsByCategory = new Map<string, Set<number>>();
+  const todayAllAllowedCounts = new Set<number>();
+  const todayUncategorizedAllowedCounts = new Set<number>();
+
+  // Pass 1: collect all EXPLICIT numeric counts tied to their exact categories from today's recorded issues & teacher note
   for (const issue of todayRecordedIssues) {
-    for (const c of extractAllIssueCounts(issue)) {
-      todayAllowedCounts.add(c);
+    const issueCats = classifyMemoryDisciplineCategories(issue, false);
+    const issueCounts = extractAllIssueCounts(issue);
+    if (issueCats.length === 1 && issueCounts.length > 0) {
+      for (const c of issueCounts) {
+        addCountToCategoryMap(todayAllowedCountsByCategory, issueCats[0], c);
+        todayAllAllowedCounts.add(c);
+      }
+    } else if (issueCounts.length > 0) {
+      collectExplicitCountsFromText(
+        issue,
+        todayAllowedCountsByCategory,
+        todayAllAllowedCounts,
+        todayUncategorizedAllowedCounts,
+        false
+      );
     }
   }
-  for (const c of extractAllIssueCounts(todayTeacherNote)) {
-    todayAllowedCounts.add(c);
+  collectExplicitCountsFromText(
+    todayTeacherNote,
+    todayAllowedCountsByCategory,
+    todayAllAllowedCounts,
+    todayUncategorizedAllowedCounts,
+    true
+  );
+
+  // Pass 2: for categories observed in today's recordedIssues/teacherNote WITHOUT any explicit numeric count,
+  // allow implicit single occurrence `{1}` (so mentioning "1 lần" is accepted while inflating to "2 lần" is rejected).
+  for (const cat of todayEvidenceCategoriesFromIssuesOrNote) {
+    const existing = todayAllowedCountsByCategory.get(cat);
+    if (!existing || existing.size === 0) {
+      addCountToCategoryMap(todayAllowedCountsByCategory, cat, 1);
+      todayAllAllowedCounts.add(1);
+    }
+  }
+  // Uncategorized custom recorded issues without explicit numeric count also allow implicit single occurrence `{1}`
+  for (const issue of todayRecordedIssues) {
+    const issueCats = classifyMemoryDisciplineCategories(issue, false);
+    const issueCounts = extractAllIssueCounts(issue);
+    if (issueCats.length === 0 && issueCounts.length === 0) {
+      todayUncategorizedAllowedCounts.add(1);
+      todayAllAllowedCounts.add(1);
+    }
   }
 
   const priorCategories = new Set<string>();
@@ -2017,6 +2214,8 @@ export function validateMemoryCommentAgainstTodayEvidence(
   const parsed = parseThreeBulletComment(commentNfc);
   const bodyWithoutHeader = stripExistingCheckpointHeaderLine(commentNfc);
   const fullBodyPlain = stripMarkdownBold(bodyWithoutHeader);
+  const hasAnySectionHeader =
+    parsed.hasStrengthsHeader || parsed.hasImprovementsHeader || parsed.hasActionPlanHeader;
   const improvementsPlain = stripMarkdownBold(parsed.improvements || "");
   const strengthsPlain = stripMarkdownBold(parsed.strengths || "");
   const actionPlanPlain = stripMarkdownBold(parsed.actionPlan || "");
@@ -2032,7 +2231,12 @@ export function validateMemoryCommentAgainstTodayEvidence(
       );
       break;
     }
-    const lineCats = classifyAllIssueCategories(line.plainLabel);
+    const lineCats = Array.from(
+      new Set([
+        ...classifyAllIssueCategories(line.plainLabel),
+        ...classifyMemoryDisciplineCategories(line.plainLabel, false),
+      ])
+    );
     const unbackedCat = lineCats.find((c) => !todayAllowedCategories.has(c));
     if (unbackedCat) {
       addReject(
@@ -2042,88 +2246,159 @@ export function validateMemoryCommentAgainstTodayEvidence(
     }
   }
 
-  // 2. Check prose in Improvements (and unnegated / past-recall mentions across full body) for unbacked disciplinary issues
+  // 2. Check prose in all 3 sections (plus unheadered fallback) for unbacked disciplinary issues & past-discipline recall
   for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
     if (todayAllowedCategories.has(rule.id)) continue;
 
-    if (proseMentionsCategoryUnnegated(improvementsPlain, rule)) {
-      addReject(
-        "MEMORY_PRIOR_DISCIPLINE_BLEED",
-        `Phần Điểm cần cải thiện nêu lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
-      );
-      continue;
-    }
-
-    if (proseMentionsCategoryUnnegated(strengthsPlain, rule)) {
-      addReject(
-        "MEMORY_PRIOR_DISCIPLINE_BLEED",
-        `Phần Điểm mạnh nhắc lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không có trong buổi học hôm nay.`
-      );
-      continue;
-    }
-
-    if (proseMentionsCategoryUnnegated(actionPlanPlain, rule)) {
-      addReject(
-        "MEMORY_PRIOR_DISCIPLINE_BLEED",
-        `Phần Lời khuyên nhắc khắc phục lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
-      );
-      continue;
-    }
-
-    // Even if framed as past recall (e.g., "so với lỗi mất tập trung ở buổi trước"), block old disciplinary recall
-    if (priorCategories.has(rule.id)) {
-      const clauses = fullBodyPlain.split(/[\n.!?]+/);
-      for (const clause of clauses) {
-        if (rule.matchRegex.test(clause) && MEMORY_PRIOR_RECALL_MARKER_RE.test(clause)) {
-          addReject(
-            "MEMORY_PRIOR_DISCIPLINE_BLEED",
-            `Nhận xét nhắc lại lỗi kỷ luật '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' của buổi học trước khi buổi hôm nay không có dữ liệu liên quan.`
-          );
-          break;
-        }
-      }
-    }
-  }
-
-  // 3. Check numeric fault counts (`2 lần` / `(2 lần)`) not backed by today's evidence
-  const countRe = /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/gi;
-  const checkSectionCounts = (sectionText: string, isImprovementsSection: boolean) => {
-    let m: RegExpExecArray | null;
-    const re = new RegExp(countRe.source, countRe.flags);
-    while ((m = re.exec(sectionText)) !== null) {
-      const n = Number(m[1] ?? m[2]);
-      if (!Number.isInteger(n) || n < 1) continue;
-      if (todayAllowedCounts.has(n)) continue;
-
-      const afterSlice = sectionText.slice(m.index + m[0].length, m.index + m[0].length + 28);
-      if (!isImprovementsSection && MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) {
+    if (hasAnySectionHeader) {
+      if (proseMentionsCategoryUnnegated(improvementsPlain, rule)) {
+        addReject(
+          "MEMORY_PRIOR_DISCIPLINE_BLEED",
+          `Phần Điểm cần cải thiện nêu lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
+        );
         continue;
       }
 
-      const windowStart = Math.max(0, m.index - 60);
-      const windowEnd = Math.min(sectionText.length, m.index + m[0].length + 40);
-      const surrounding = sectionText.slice(windowStart, windowEnd);
-      const looksDisciplinaryOrPrior =
-        isImprovementsSection ||
-        priorCounts.has(n) ||
-        MEMORY_DISCIPLINE_BLEED_RULES.some((r) => r.matchRegex.test(surrounding)) ||
-        /vi\s*phạm|nhắc\s*nhở|lỗi|buổi\s*trước/i.test(surrounding);
-
-      if (looksDisciplinaryOrPrior) {
+      if (proseMentionsCategoryUnnegated(strengthsPlain, rule)) {
         addReject(
-          "MEMORY_PRIOR_COUNT_LEAK",
-          `Nhận xét nêu số lần '${n} lần' không có trong dữ liệu quan sát buổi học hôm nay.`
+          "MEMORY_PRIOR_DISCIPLINE_BLEED",
+          `Phần Điểm mạnh nhắc lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không có trong buổi học hôm nay.`
         );
-        return;
+        continue;
+      }
+
+      if (proseMentionsCategoryUnnegated(actionPlanPlain, rule)) {
+        addReject(
+          "MEMORY_PRIOR_DISCIPLINE_BLEED",
+          `Phần Lời khuyên nhắc khắc phục lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
+        );
+        continue;
+      }
+    } else if (proseMentionsCategoryUnnegated(fullBodyPlain, rule)) {
+      addReject(
+        "MEMORY_PRIOR_DISCIPLINE_BLEED",
+        `Nhận xét nêu lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' không được ghi nhận trong buổi học hôm nay.`
+      );
+      continue;
+    }
+
+    // Even if framed as past recall (e.g., "so với lỗi chưa tập trung ở buổi trước"), block old disciplinary recall
+    const clauses = fullBodyPlain.split(/[\n.!?]+/);
+    for (const clause of clauses) {
+      if (rule.matchRegex.test(clause) && MEMORY_PRIOR_RECALL_MARKER_RE.test(clause)) {
+        addReject(
+          "MEMORY_PRIOR_DISCIPLINE_BLEED",
+          `Nhận xét nhắc lại lỗi kỷ luật '${MEMORY_DISCIPLINE_CATEGORY_LABELS[rule.id] || rule.id}' của buổi học trước khi buổi hôm nay không có dữ liệu liên quan.`
+        );
+        break;
+      }
+    }
+  }
+
+  // 2b. Generic past-discipline recall clauses when today has 0 discipline issues (e.g. "ở buổi trước con từng bị nhắc/mắc lỗi")
+  if (
+    !codes.includes("MEMORY_PRIOR_DISCIPLINE_BLEED") &&
+    todayRecordedIssues.length === 0 &&
+    todayAllowedCategories.size === 0 &&
+    !MEMORY_PRIOR_RECALL_MARKER_RE.test(todayTeacherNote)
+  ) {
+    const clauses = fullBodyPlain.split(/[\n.!?]+/);
+    for (const clause of clauses) {
+      if (
+        MEMORY_PRIOR_RECALL_MARKER_RE.test(clause) &&
+        MEMORY_GENERIC_PAST_DISCIPLINE_RE.test(clause)
+      ) {
+        addReject(
+          "MEMORY_PRIOR_DISCIPLINE_BLEED",
+          "Nhận xét nhắc lại lỗi/nhắc nhở kỷ luật của buổi học trước dù buổi học hôm nay không ghi nhận lỗi nào."
+        );
+        break;
+      }
+    }
+  }
+
+  // 3. Check numeric fault counts (`2 lần` / `(2 lần)`) strictly PER CATEGORY across all 3 sections
+  const checkSectionCounts = (sectionText: string, isImprovementsSection: boolean) => {
+    const nfcSeg = String(sectionText || "").normalize("NFC");
+    if (!nfcSeg.trim()) return;
+
+    for (const hardSeg of nfcSeg.split(/[\n.!?]+/)) {
+      if (!hardSeg.trim()) continue;
+      const matches: Array<{ n: number; start: number; end: number }> = [];
+      const re = new RegExp(MEMORY_COUNT_MATCH_RE.source, MEMORY_COUNT_MATCH_RE.flags);
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(hardSeg)) !== null) {
+        const n = Number(m[1] ?? m[2]);
+        if (!Number.isInteger(n) || n < 1) continue;
+        const afterSlice = hardSeg.slice(m.index + m[0].length, m.index + m[0].length + 28);
+        if (!isImprovementsSection && MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) {
+          continue;
+        }
+        matches.push({ n, start: m.index, end: m.index + m[0].length });
+      }
+
+      for (let idx = 0; idx < matches.length; idx++) {
+        const cur = matches[idx];
+        const prevEnd = idx > 0 ? matches[idx - 1].end : 0;
+        const nextStart = idx + 1 < matches.length ? matches[idx + 1].start : hardSeg.length;
+        const associatedCats = findAssociatedCategoriesForCountMatch(
+          hardSeg,
+          cur.start,
+          cur.end,
+          prevEnd,
+          nextStart,
+          false
+        );
+
+        if (associatedCats.length > 0) {
+          for (const cat of associatedCats) {
+            const allowedForCat = todayAllowedCountsByCategory.get(cat);
+            if (!allowedForCat || !allowedForCat.has(cur.n)) {
+              addReject(
+                "MEMORY_PRIOR_COUNT_LEAK",
+                `Nhận xét nêu số lần '${cur.n} lần' cho lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[cat] || cat}' không khớp với dữ liệu quan sát buổi học hôm nay.`
+              );
+              return;
+            }
+          }
+          continue;
+        }
+
+        // Uncategorized count fallback: allow if present in today's counts; reject if disciplinary/prior
+        if (todayAllAllowedCounts.has(cur.n) || todayUncategorizedAllowedCounts.has(cur.n)) {
+          continue;
+        }
+
+        const windowStart = Math.max(0, cur.start - 60);
+        const windowEnd = Math.min(hardSeg.length, cur.end + 40);
+        const surrounding = hardSeg.slice(windowStart, windowEnd);
+        const looksDisciplinaryOrPrior =
+          isImprovementsSection ||
+          priorCounts.has(cur.n) ||
+          MEMORY_DISCIPLINE_BLEED_RULES.some((r) => r.matchRegex.test(surrounding)) ||
+          /vi\s*phạm|nhắc\s*nhở|bị\s*nhắc|lỗi|buổi\s*trước/i.test(surrounding);
+
+        if (looksDisciplinaryOrPrior) {
+          addReject(
+            "MEMORY_PRIOR_COUNT_LEAK",
+            `Nhận xét nêu số lần '${cur.n} lần' không có trong dữ liệu quan sát buổi học hôm nay.`
+          );
+          return;
+        }
       }
     }
   };
-  checkSectionCounts(improvementsPlain, true);
-  if (!codes.includes("MEMORY_PRIOR_COUNT_LEAK")) {
-    checkSectionCounts(strengthsPlain, false);
-  }
-  if (!codes.includes("MEMORY_PRIOR_COUNT_LEAK")) {
-    checkSectionCounts(actionPlanPlain, false);
+
+  if (hasAnySectionHeader) {
+    checkSectionCounts(improvementsPlain, true);
+    if (!codes.includes("MEMORY_PRIOR_COUNT_LEAK")) {
+      checkSectionCounts(strengthsPlain, false);
+    }
+    if (!codes.includes("MEMORY_PRIOR_COUNT_LEAK")) {
+      checkSectionCounts(actionPlanPlain, false);
+    }
+  } else {
+    checkSectionCounts(fullBodyPlain, true);
   }
 
   // 4. Check overclaiming resolution without explicit today evidence

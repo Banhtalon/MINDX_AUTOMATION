@@ -19,6 +19,7 @@ import { resolveKnownLmsClassIdsMap } from "@/lib/lms/lms-class-id-store";
 import {
   getSubstituteClassesMap,
   isClassExcludedFromActiveDirectory,
+  isClassOwnershipUnverifiedForActiveAccount,
   type TeacherClassRole,
 } from "@/lib/classes/substitute-classes";
 
@@ -245,6 +246,19 @@ export function queryClassDirectory(options?: ListClassesOptions): {
     const isSynth = isSyntheticClassCode(code);
     if (isSynth && !includeSynthetic) {
       continue;
+    }
+
+    // P1-3: Never leak another account's / unverified SQLite class into Directory, Dashboard,
+    // or Demo Day after switching teacher accounts or refreshing 0 LMS classes.
+    // (Legacy unowned entries remain visible with their substitute safety shield intact.)
+    if (typeof isClassOwnershipUnverifiedForActiveAccount === "function") {
+      const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(code);
+      if (
+        ownershipCheck.unverified &&
+        ownershipCheck.reason === "UNVERIFIED_ACCOUNT_SCOPE"
+      ) {
+        continue;
+      }
     }
 
     const cachedItem = cachedRunningMap.get(code);

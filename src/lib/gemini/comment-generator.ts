@@ -3135,7 +3135,7 @@ export class CommentGenerator {
     const priorMemoryPromptNotice = usePriorMemory
       ? `\n5. **QUY TẮC BỘ NHỚ CÁC BUỔI TRƯỚC (\`priorMemoryContext\` — CHỈ LÀ NGỮ CẢNH LIỀN MẠCH):**
    - CHỈ dùng \`priorMemoryContext\` như ngữ cảnh nền nhẹ nhàng để giữ mạch liền mạch về tiến độ học tập.
-   - **TUYỆT ĐỐI CẤM** lặp lại lỗi kỷ luật/chuyên cần hoặc số lần vi phạm (\`2 lần\`...) của buổi trước như lỗi của buổi hôm nay nếu buổi hôm nay (\`recordedIssues\`, \`teacherNote\`) không ghi nhận.
+   - **TUYỆT ĐỐI CẤM** lặp lại lỗi kỷ luật/chuyên cần buổi trước (kể cả cách diễn đạt nhẹ như *"chưa tập trung"*, *"chưa chú ý"*, *"từng bị nhắc ở buổi trước"*) hoặc số lần vi phạm (\`2 lần\`...) của buổi trước sang buổi hôm nay nếu hôm nay không ghi nhận, và KHÔNG đảo số lần giữa các lỗi khác nhau của buổi hôm nay.
    - **TUYỆT ĐỐI CẤM** khẳng định quá mức như *"đã khắc phục hoàn toàn"*, *"không còn mất tập trung"*, *"cải thiện triệt để"* nếu ghi chú buổi hôm nay không có bằng chứng xác nhận trực tiếp.`
       : "";
 
@@ -3433,10 +3433,11 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
         }
 
         // Strip any leading **[Tên học sinh]** line or AI-hallucinated `📊 Kết quả Checkpoint` header before normalizing
-        fullComment = safeStripCheckpointHeaderCg(fullComment).replace(
+        const rawFormattedFullClean = safeStripCheckpointHeaderCg(fullComment).replace(
           /^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i,
           ""
         );
+        fullComment = rawFormattedFullClean;
 
         const parsedFullComment = parseThreeBulletComment(fullComment);
         const fullCommentHasRawQuickTagLabel =
@@ -3510,12 +3511,22 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
             ...memoryGuardBase,
             commentText: preNormalizedAssembled,
           });
-          const finalMemoryCheck = preNormCheck.valid
+          const postNormCheck = preNormCheck.valid
             ? validateMemoryCommentAgainstTodayEvidence({
                 ...memoryGuardBase,
                 commentText: fullComment,
               })
             : preNormCheck;
+          const finalMemoryCheck =
+            postNormCheck.valid &&
+            rawFormattedFullClean &&
+            rawFormattedFullClean !== fullComment &&
+            rawFormattedFullClean !== preNormalizedAssembled
+              ? validateMemoryCommentAgainstTodayEvidence({
+                  ...memoryGuardBase,
+                  commentText: rawFormattedFullClean,
+                })
+              : postNormCheck;
 
           if (!finalMemoryCheck.valid) {
             results.push({
@@ -4012,7 +4023,7 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
     };
 
     const quickFixPriorMemoryRule = usePriorMemory
-      ? `\n6. **QUY TẮC BỘ NHỚ BUỔI TRƯỚC (\`priorMemoryContext\`):**\n   - CHỈ dùng làm ngữ cảnh liền mạch nhẹ nhàng; TUYỆT ĐỐI KHÔNG lặp lại lỗi/số lần kỷ luật buổi trước sang buổi hôm nay nếu không có trong \`lockedIssues\`/\`teacherNote\`, và TUYỆT ĐỐI KHÔNG khẳng định quá mức như *"đã khắc phục hoàn toàn"* khi hôm nay không có bằng chứng.`
+      ? `\n6. **QUY TẮC BỘ NHỚ BUỔI TRƯỚC (\`priorMemoryContext\`):**\n   - CHỈ dùng làm ngữ cảnh liền mạch nhẹ nhàng; TUYỆT ĐỐI KHÔNG lặp lại lỗi/số lần kỷ luật buổi trước (kể cả cách diễn đạt *"chưa tập trung"*, *"chưa chú ý"*, *"từng bị nhắc ở buổi trước"*) sang buổi hôm nay nếu không có trong \`lockedIssues\`/\`teacherNote\`, KHÔNG đảo số lần giữa các lỗi hôm nay, và TUYỆT ĐỐI KHÔNG khẳng định quá mức như *"đã khắc phục hoàn toàn"* khi hôm nay không có bằng chứng.`
       : "";
 
     const quickFixPrompt = `

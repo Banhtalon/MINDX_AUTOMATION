@@ -42,6 +42,7 @@ tsconfig.tsbuildinfo
 /data/config/google-form-zalo-locks.json
 /data/config/lms_class_ids.json
 /data/config/substitute_classes.json
+/data/config/teacher_verified_classes.json
 /data/config/gxgames_auth.json
 /data/config/gxgames_guest_licence.plist
 /data/config/admin_auto_sync_schedule.json

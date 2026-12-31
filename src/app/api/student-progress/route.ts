@@ -126,33 +126,39 @@ export async function GET(req: Request) {
       profile.upToSessionNumber
     );
 
-    // Re-verify exact scope key + entity keys before exposing any cached AI summary
+    // Re-verify exact scope key, fingerprint, template version, and canAnalyzeAi before exposing any cached AI summary.
+    // NEVER return stale or out-of-scope AI summary text to the UI!
     let cachedAiSummary: CachedProgressAiSummaryDto | null = null;
     let cachedAiSummaryStale = false;
     if (
+      profile.canAnalyzeAi &&
       cachedRow &&
       cachedRow.teacherScopeKey === profile.scope.teacherScopeKey &&
       cachedRow.classId === classId &&
       cachedRow.studentId === studentId &&
       cachedRow.upToSessionNumber === profile.upToSessionNumber
     ) {
-      cachedAiSummary = parseCachedSummaryJsonSafe(cachedRow.summaryJson, {
-        updatedAt: cachedRow.updatedAt,
-        templateVersion: cachedRow.templateVersion,
-        historyFingerprint: cachedRow.historyFingerprint,
-        excerptHash: cachedRow.excerptHash,
-      });
-      if (cachedAiSummary) {
-        cachedAiSummaryStale =
-          cachedRow.historyFingerprint !== profile.historyFingerprint ||
-          cachedRow.templateVersion !== PROGRESS_AI_TEMPLATE_VERSION ||
-          cachedRow.excerptHash !== profile.previewExcerptHash;
+      const isFreshCache =
+        cachedRow.historyFingerprint === profile.historyFingerprint &&
+        cachedRow.templateVersion === PROGRESS_AI_TEMPLATE_VERSION;
+      if (isFreshCache) {
+        cachedAiSummary = parseCachedSummaryJsonSafe(cachedRow.summaryJson, {
+          updatedAt: cachedRow.updatedAt,
+          templateVersion: cachedRow.templateVersion,
+          historyFingerprint: cachedRow.historyFingerprint,
+          excerptHash: cachedRow.excerptHash,
+        });
+        cachedAiSummaryStale = false;
+      } else {
+        cachedAiSummary = null;
+        cachedAiSummaryStale = true;
       }
     }
 
     return NextResponse.json(
       {
         success: true,
+        classId: profile.classId,
         student: {
           studentId: profile.studentId,
           fullName: profile.studentName,
@@ -165,6 +171,9 @@ export async function GET(req: Request) {
         historyFingerprint: profile.historyFingerprint,
         previewExcerpt: profile.previewExcerpt,
         previewExcerptHash: profile.previewExcerptHash,
+        canAnalyzeAi: profile.canAnalyzeAi,
+        aiUnavailableCode: profile.aiUnavailableCode ?? null,
+        aiUnavailableReason: profile.aiUnavailableReason ?? null,
         cachedAiSummary,
         cachedAiSummaryStale,
       },
