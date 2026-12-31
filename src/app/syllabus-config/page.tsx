@@ -1099,7 +1099,7 @@ export default function SyllabusConfigPage() {
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex flex-wrap items-center gap-1.5">
-                                    <span className="px-2 py-0.5 rounded-md bg-[#0f172a] text-white dark:bg-[#38bdf8] dark:text-[#0f172a] text-xs font-black">
+                                    <span className="px-2 py-0.5 rounded-md bg-[#0f172a] text-white mindx-dark-keep dark:bg-[#38bdf8] dark:text-[#0f172a] text-xs font-black">
                                       Buổi {sess.sessionNumber}
                                     </span>
                                     {isCp && (
