@@ -16,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   CORE_ISOLATED_TEST_SUITES,
+  PROTECTED_REAL_FILES,
   auditApiRoutesAndClientSecrets,
   auditFixtureVault,
   compareProtectedHashSnapshots,
@@ -338,16 +339,54 @@ async function run() {
       false
     );
 
-    // P2-4: GATE-05 catches writes to mindx_bot.db-wal even when mindx_bot.db is untouched
+    // P2-4 + A07: GATE-05 tracks substitute/verified configs, reports present/absent counts, and catches modify/add/remove
+    assert.ok(
+      PROTECTED_REAL_FILES.includes("data/config/substitute_classes.json"),
+      "PROTECTED_REAL_FILES must include data/config/substitute_classes.json"
+    );
+    assert.ok(
+      PROTECTED_REAL_FILES.includes("data/config/teacher_verified_classes.json"),
+      "PROTECTED_REAL_FILES must include data/config/teacher_verified_classes.json"
+    );
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rg05-"));
     try {
       const { repoDir } = makeValidSandboxRepo(tmp);
       const before = snapshotProtectedHashes(repoDir);
+      const cleanPass = compareProtectedHashSnapshots(before, snapshotProtectedHashes(repoDir));
+      assert.equal(cleanPass.status, "PASS");
+      assert.ok(cleanPass.detail.includes("present unchanged"), cleanPass.detail);
+      assert.ok(cleanPass.detail.includes("absent at both checkpoints"), cleanPass.detail);
+
+      // Modify WAL + add new substitute config + add new playwright-auth json + delete db-shm
       fs.writeFileSync(path.join(repoDir, "data", "mindx_bot.db-wal"), "wal-v2-mutated", "utf8");
+      fs.mkdirSync(path.join(repoDir, "data", "config"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, "data", "config", "substitute_classes.json"),
+        "{}",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(repoDir, "playwright-auth", "extra_session.json"),
+        "{}",
+        "utf8"
+      );
+      fs.unlinkSync(path.join(repoDir, "data", "mindx_bot.db-shm"));
       const after = snapshotProtectedHashes(repoDir);
       const driftRes = compareProtectedHashSnapshots(before, after);
       assert.equal(driftRes.status, "FAIL");
-      assert.ok(driftRes.detail.includes("mindx_bot.db-wal"), `Expected WAL drift, got: ${driftRes.detail}`);
+      assert.ok(driftRes.detail.includes("changed (1):") && driftRes.detail.includes("mindx_bot.db-wal"), driftRes.detail);
+      assert.ok(
+        driftRes.detail.includes("added (2):") &&
+          driftRes.detail.includes("data/config/substitute_classes.json (MISSING ->") &&
+          driftRes.detail.includes("playwright-auth/extra_session.json (MISSING ->"),
+        driftRes.detail
+      );
+      assert.ok(
+        driftRes.detail.includes("removed (1):") &&
+          driftRes.detail.includes("data/mindx_bot.db-shm") &&
+          driftRes.detail.includes("-> MISSING)"),
+        driftRes.detail
+      );
 
       // P2-3: GATE-07 requires valid, fresh, untampered SHA-256 rule-loading evidence
       assert.equal(validateRuleLoadingEvidence(null).status, "HOLD");

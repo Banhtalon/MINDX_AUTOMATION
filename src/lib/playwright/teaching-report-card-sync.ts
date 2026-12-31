@@ -1,5 +1,9 @@
 import { config } from "../config";
 import {
+  getSubstituteClassMeta,
+  isClassOwnershipUnverifiedForActiveAccount,
+} from "../classes/substitute-classes";
+import {
   computeReportCardContentHash,
   isRoboticsClassCode,
   jobLogRepo,
@@ -594,6 +598,7 @@ function validateRemoteExerciseList(
 export interface SyncReportCardToTeachingResult {
   success: boolean;
   statusCode?: number;
+  code?: string;
   conflict?: boolean;
   stale?: boolean;
   staleness?: ReportCardStalenessInfo;
@@ -1132,6 +1137,47 @@ export class TeachingReportCardSyncService {
       };
     }
 
+    const checkTeachingWriteGuard = (): SyncReportCardToTeachingResult | null => {
+      const substituteMeta = getSubstituteClassMeta(classId);
+      if (substituteMeta?.isSubstitute || substituteMeta?.isTransferredOut) {
+        return {
+          success: false,
+          statusCode: 403,
+          code: substituteMeta?.isTransferredOut
+            ? "CLASS_TRANSFERRED_OUT"
+            : "SUBSTITUTE_CLASS_BLOCKED",
+          classId,
+          classCode: classId,
+          syncedScoreCount: 0,
+          declaredExerciseCount: 0,
+          error: substituteMeta?.isTransferredOut
+            ? `Lớp ${classId} đã chuyển giao sang giáo viên khác — khóa đồng bộ Phiếu điểm lên Teaching để tránh ghi đè dữ liệu của giáo viên mới.`
+            : "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Phiếu điểm Teaching của giáo viên chính.",
+        };
+      }
+      const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(classId);
+      if (ownershipCheck.unverified) {
+        return {
+          success: false,
+          statusCode: 403,
+          code: ownershipCheck.reason,
+          classId,
+          classCode: classId,
+          syncedScoreCount: 0,
+          declaredExerciseCount: 0,
+          error:
+            ownershipCheck.guidance ||
+            `Tài khoản hiện tại chưa được xác minh quyền phụ trách lớp ${classId} từ MindX LMS — khóa đồng bộ Phiếu điểm lên Teaching để tránh ghi đè dữ liệu của giáo viên khác.`,
+        };
+      }
+      return null;
+    };
+
+    const preGuardFailure = checkTeachingWriteGuard();
+    if (preGuardFailure) {
+      return preGuardFailure;
+    }
+
     const transport =
       options?.transport || new LiveTeachingReportCardHttpTransport();
     const jobId = `teaching_rc_sync_${classId}_${Date.now()}`;
@@ -1145,6 +1191,12 @@ export class TeachingReportCardSyncService {
         let enteredSaving = false;
         try {
           ensureQueueNotStopped();
+
+          // Re-check ownership/substitute write-guard inside the queue right before DB/Teaching writes (TOCTOU guard)
+          const queuedGuardFailure = checkTeachingWriteGuard();
+          if (queuedGuardFailure) {
+            return queuedGuardFailure;
+          }
 
           const current = reportCardRepo.findOne(classId);
           if (!current) {

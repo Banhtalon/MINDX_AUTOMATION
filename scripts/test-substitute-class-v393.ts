@@ -32,10 +32,14 @@ import { chromium } from "playwright";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-sub-v393-"));
 const tmpConfigDir = path.join(tmpRoot, "config");
+const tmpTokenDir = path.join(tmpRoot, "tokens");
+const tmpRoleStateDir = path.join(tmpRoot, "role-state");
 const tmpDbPath = path.join(tmpRoot, "mindx_sub_v393.db");
 const tmpRunningClassesPath = path.join(tmpRoot, "running_classes.json");
 const tmpClassIdsPath = path.join(tmpConfigDir, "lms_class_ids.json");
 fs.mkdirSync(tmpConfigDir, { recursive: true });
+fs.mkdirSync(tmpTokenDir, { recursive: true });
+fs.mkdirSync(tmpRoleStateDir, { recursive: true });
 
 // Copy read-only config fixtures (`courses_syllabus.json`, `quick_tags.json`) into temp config dir
 const realConfigDir = path.join(process.cwd(), "data", "config");
@@ -52,6 +56,8 @@ process.env.MINDX_DB_PATH = tmpDbPath;
 process.env.MINDX_CONFIG_DIR = tmpConfigDir;
 process.env.MINDX_RUNNING_CLASSES_PATH = tmpRunningClassesPath;
 process.env.MINDX_LMS_CLASS_IDS_PATH = tmpClassIdsPath;
+process.env.MINDX_LMS_TOKEN_DIR = tmpTokenDir;
+process.env.MINDX_ROLE_STATE_DIR = tmpRoleStateDir;
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -366,9 +372,21 @@ async function main() {
     fs.unlinkSync(subFile);
 
     // 8) Verify ClassSyncer.persistSyncedClassData auto-runs substitute detection safely
+    //    A08: Isolate MINDX_CONFIG_DIR into its own temp directory inside tmpRoot so
+    //    teacher_verified_classes.json written under quangda@mindx.net.vn NEVER leaks into SUB-04/SUB-05.
+    const sub01SyncConfigDir = path.join(tmpRoot, "sub01-sync-config");
+    fs.mkdirSync(sub01SyncConfigDir, { recursive: true });
     const prevEnvUser = process.env.LMS_USERNAME;
+    const prevTeachingUser = process.env.TEACHING_USERNAME;
+    const prevMindxUser = process.env.MINDX_USERNAME;
+    const prevConfigDir = process.env.MINDX_CONFIG_DIR;
+    const prevLmsClassIdsPath = process.env.MINDX_LMS_CLASS_IDS_PATH;
     try {
+      process.env.MINDX_CONFIG_DIR = sub01SyncConfigDir;
+      process.env.MINDX_LMS_CLASS_IDS_PATH = path.join(sub01SyncConfigDir, "lms_class_ids.json");
       process.env.LMS_USERNAME = "quangda@mindx.net.vn";
+      delete process.env.TEACHING_USERNAME;
+      delete process.env.MINDX_USERNAME;
       (ClassSyncer as any).persistSyncedClassData({
         jobId: "test_sub_sync_v393",
         classId: "VT-C4K-SYNCSUB",
@@ -405,9 +423,23 @@ async function main() {
       assert.ok(persisted && persisted.isSubstitute === true, "ClassSyncer must auto-persist substitute detection");
       assert.equal(persisted.mainTeacherName, "Nguyễn Văn Mơ");
       assert.deepEqual(persisted.substituteSessions, [14]);
+      assert.equal(
+        fs.existsSync(path.join(tmpConfigDir, "teacher_verified_classes.json")),
+        false,
+        "[A08] SUB-01 sync must NOT leak teacher_verified_classes.json into shared tmpConfigDir"
+      );
     } finally {
       if (prevEnvUser === undefined) delete process.env.LMS_USERNAME;
       else process.env.LMS_USERNAME = prevEnvUser;
+      if (prevTeachingUser === undefined) delete process.env.TEACHING_USERNAME;
+      else process.env.TEACHING_USERNAME = prevTeachingUser;
+      if (prevMindxUser === undefined) delete process.env.MINDX_USERNAME;
+      else process.env.MINDX_USERNAME = prevMindxUser;
+      if (prevConfigDir === undefined) delete process.env.MINDX_CONFIG_DIR;
+      else process.env.MINDX_CONFIG_DIR = prevConfigDir;
+      if (prevLmsClassIdsPath === undefined) delete process.env.MINDX_LMS_CLASS_IDS_PATH;
+      else process.env.MINDX_LMS_CLASS_IDS_PATH = prevLmsClassIdsPath;
+      fs.rmSync(sub01SyncConfigDir, { recursive: true, force: true });
     }
     if (fs.existsSync(subFile)) fs.unlinkSync(subFile);
   }
@@ -1365,6 +1397,11 @@ async function main() {
             MINDX_CONFIG_DIR: tmpConfigDir,
             MINDX_RUNNING_CLASSES_PATH: tmpRunningClassesPath,
             MINDX_LMS_CLASS_IDS_PATH: tmpClassIdsPath,
+            MINDX_LMS_TOKEN_DIR: tmpTokenDir,
+            MINDX_ROLE_STATE_DIR: tmpRoleStateDir,
+            LMS_USERNAME: process.env.LMS_USERNAME ?? "",
+            TEACHING_USERNAME: process.env.TEACHING_USERNAME ?? "",
+            MINDX_USERNAME: process.env.MINDX_USERNAME ?? "",
             NEXT_TELEMETRY_DISABLED: "1",
           },
           stdio: ["ignore", "pipe", "pipe"],

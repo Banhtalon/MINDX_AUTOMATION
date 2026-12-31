@@ -27,6 +27,8 @@ export interface SubstituteClassEntry {
   isSubstitute: boolean;
   isTransferredOut?: boolean;
   source: "AUTO" | "MANUAL";
+  verificationTier?: "STRONG_V2" | "LEGACY_AUTO";
+  ownershipRevoked?: boolean;
   mainTeacherName?: string;
   substituteSessions: number[];
   myScheduledSessions?: number[];
@@ -51,15 +53,22 @@ export interface SubstituteClassStoreInspection {
   legacyUnownedEntry: SubstituteClassEntry | null;
   hasOtherAccountEntryForClass: boolean;
   hasAnyOtherAccountInSubstituteStore: boolean;
+  isAmbiguousMatch: boolean;
 }
 
 export interface TeacherVerifiedClassesInspection {
   activeIdentity: ActiveTeacherAccountIdentity;
   matchedBucketOwnerKey: string | null;
   isVerifiedForActiveAccount: boolean;
+  isV2VerifiedForActiveAccount: boolean;
   activeHasLmsRefresh: boolean;
+  activeVerifiedSchemaVersion: number;
+  activeLmsTeacherIds: string[];
+  otherAccountLmsTeacherIds: string[];
   hasAnyOtherAccountInVerifiedStore: boolean;
   activeVerifiedClassCodes: string[];
+  activeV2VerifiedClassCodes: string[];
+  isAmbiguousMatch: boolean;
 }
 
 export interface SubstituteDetectionResult {
@@ -120,6 +129,127 @@ export function matchesTeacherIdentifierStrict(
   const candNorm = normalizeTeacherUsername(candRaw);
   const curNorm = normalizeTeacherUsername(curRaw);
   return Boolean(candNorm && curNorm && candNorm === curNorm);
+}
+
+export interface StrictTeacherRecordMatchParams {
+  /** LMS `teacher.id` on the candidate record (NEVER account/Firebase `userId`) */
+  candidateTeacherId?: string | null;
+  candidateEmail?: string | null;
+  candidateUsername?: string | null;
+  /** Active teacher's LMS `teacher.id` from `teacherByUserId` / schedule (NEVER `userId`) */
+  currentTeacherId?: string | null;
+  /** Known LMS `teacher.id`s previously confirmed for the active account */
+  currentTeacherIds?: readonly string[] | null;
+  currentEmail?: string | null;
+  currentUsername?: string | null;
+  /** Known LMS `teacher.id`s confirmed for OTHER accounts on this machine */
+  otherAccountTeacherIds?: ReadonlySet<string> | readonly string[] | null;
+  /** True on multi-account machines or when verifying an unverified/conflicting class */
+  hasMultiAccountOrConflictContext?: boolean;
+  /**
+   * Default `true`: rejects bare-username-only match when candidate carries a `candidateTeacherId`
+   * while `currentTeacherId`/`currentTeacherIds` is unknown or unmatched.
+   */
+  rejectBareUsernameWhenCandidateHasUnmatchedId?: boolean;
+}
+
+/**
+ * Shared strict teacher matcher used across `classTeachers`, `slots[].teachers`,
+ * `slots[].teacherAttendance`, `detectSubstituteFromLmsSlots`, and `sync-class.ts`.
+ *
+ * Strictly separates `teacher.id` (`lmsTeacherId`) from account `userId`.
+ * Evaluates strong conflicts FIRST (any conflict immediately returns `false`, with ZERO fallback
+ * to bare username), then strong positive matches (`teacher.id` or full `@` email), and only
+ * allows bare-username fallback in conflict-free single-teacher contexts.
+ */
+export function matchesActiveTeacherRecordStrict(
+  params: StrictTeacherRecordMatchParams
+): boolean {
+  const candId = String(params.candidateTeacherId ?? "").trim();
+  const candEmailRaw = String(params.candidateEmail ?? "").trim().toLowerCase();
+  const candUserRaw = String(params.candidateUsername ?? "").trim().toLowerCase();
+  const candFullEmail = candEmailRaw.includes("@")
+    ? candEmailRaw
+    : candUserRaw.includes("@")
+      ? candUserRaw
+      : "";
+  const candBare = normalizeTeacherUsername(candUserRaw || candEmailRaw);
+
+  const curIdSet = new Set<string>();
+  const singleCurId = String(params.currentTeacherId ?? "").trim();
+  if (singleCurId) curIdSet.add(singleCurId);
+  if (Array.isArray(params.currentTeacherIds)) {
+    for (const id of params.currentTeacherIds) {
+      const clean = String(id ?? "").trim();
+      if (clean) curIdSet.add(clean);
+    }
+  }
+
+  const otherIdSet = new Set<string>();
+  if (params.otherAccountTeacherIds instanceof Set) {
+    for (const id of params.otherAccountTeacherIds) {
+      const clean = String(id ?? "").trim();
+      if (clean) otherIdSet.add(clean);
+    }
+  } else if (Array.isArray(params.otherAccountTeacherIds)) {
+    for (const id of params.otherAccountTeacherIds) {
+      const clean = String(id ?? "").trim();
+      if (clean) otherIdSet.add(clean);
+    }
+  }
+
+  const curEmailRaw = String(params.currentEmail ?? "").trim().toLowerCase();
+  const curUserRaw = String(params.currentUsername ?? "").trim().toLowerCase();
+  const curFullEmail = curEmailRaw.includes("@")
+    ? curEmailRaw
+    : curUserRaw.includes("@")
+      ? curUserRaw
+      : "";
+  const curBare = normalizeTeacherUsername(curUserRaw || curEmailRaw);
+
+  // 1. Strong conflict checks FIRST (any conflict -> false immediately, NO fallback to bare username)
+  if (candId && curIdSet.size > 0 && !curIdSet.has(candId)) {
+    return false;
+  }
+  if (candId && otherIdSet.has(candId)) {
+    return false;
+  }
+  if (candFullEmail && curFullEmail && candFullEmail !== curFullEmail) {
+    return false;
+  }
+
+  // 2. Strong positive matches (guaranteed conflict-free by Step 1)
+  if (candId && curIdSet.has(candId)) {
+    return true;
+  }
+  if (candFullEmail && curFullEmail && candFullEmail === curFullEmail) {
+    return true;
+  }
+
+  // 3. Bare username fallback (no `@` match on both sides)
+  if (!candBare || !curBare || candBare !== curBare) {
+    return false;
+  }
+  if (params.hasMultiAccountOrConflictContext) {
+    return false;
+  }
+  const rejectUnmatchedId =
+    params.rejectBareUsernameWhenCandidateHasUnmatchedId !== false;
+  if (rejectUnmatchedId && candId) {
+    return false;
+  }
+  return true;
+}
+
+function matchesExpectedOwnerKey(
+  activeIdentity: ActiveTeacherAccountIdentity,
+  expectedOwnerKey?: string | null
+): boolean {
+  const clean = String(expectedOwnerKey ?? "").trim();
+  if (!clean) return true;
+  const normExpected = normalizeOwnerAlias(clean);
+  if (!normExpected) return true;
+  return doesAccountIdentityMatch(activeIdentity, normExpected, [normExpected]);
 }
 
 function normalizeOwnerAlias(raw: unknown): string {
@@ -554,6 +684,13 @@ function sanitizeStoredEntry(
   const code = normalizeClassCode(obj.classCode || fallbackCode);
   if (!isValidSubstituteClassCode(code)) return null;
   const source: "AUTO" | "MANUAL" = obj.source === "MANUAL" ? "MANUAL" : "AUTO";
+  const verificationTier: "STRONG_V2" | "LEGACY_AUTO" | undefined =
+    obj.verificationTier === "STRONG_V2"
+      ? "STRONG_V2"
+      : obj.verificationTier === "LEGACY_AUTO"
+        ? "LEGACY_AUTO"
+        : undefined;
+  const ownershipRevoked = Boolean(obj.ownershipRevoked);
   const rawRole =
     obj.role === "MAIN" ||
     obj.role === "SUBSTITUTE" ||
@@ -619,6 +756,8 @@ function sanitizeStoredEntry(
     isSubstitute,
     ...(isTransferredOut ? { isTransferredOut: true } : {}),
     source,
+    ...(verificationTier ? { verificationTier } : {}),
+    ...(ownershipRevoked ? { ownershipRevoked: true } : {}),
     ...(mainTeacherName ? { mainTeacherName } : {}),
     substituteSessions,
     ...(myScheduledSessions.length > 0 ? { myScheduledSessions } : {}),
@@ -768,38 +907,46 @@ function loadSubstituteStoreReadOnly(): ParsedSubstituteStore {
   }
 }
 
-function findMatchingBucketKey<T extends { ownerKey: string; accountAliases: string[] }>(
+function resolveMatchingBucket<T extends { ownerKey: string; accountAliases: string[] }>(
   accounts: Record<string, T>,
   activeIdentity: ActiveTeacherAccountIdentity
-): string | null {
-  if (
-    accounts[activeIdentity.ownerKey] &&
-    doesAccountIdentityMatch(
-      activeIdentity,
-      accounts[activeIdentity.ownerKey].ownerKey,
-      accounts[activeIdentity.ownerKey].accountAliases
-    )
-  ) {
-    return activeIdentity.ownerKey;
-  }
+): { matchedKey: string | null; isAmbiguous: boolean; collidingKeys: string[] } {
   const matchedKeys: string[] = [];
   for (const [key, bucket] of Object.entries(accounts)) {
     if (doesAccountIdentityMatch(activeIdentity, bucket.ownerKey, bucket.accountAliases)) {
       matchedKeys.push(key);
     }
   }
-  if (matchedKeys.length === 0) return null;
-  if (matchedKeys.length === 1) return matchedKeys[0];
+  if (matchedKeys.length === 0) {
+    return { matchedKey: null, isAmbiguous: false, collidingKeys: [] };
+  }
+  if (matchedKeys.length === 1) {
+    return { matchedKey: matchedKeys[0], isAmbiguous: false, collidingKeys: [] };
+  }
   // If multiple distinct stored buckets match a weak bare-username identity (ambiguous!),
-  // fail closed (return null) unless one matches the exact primary uid:/email: key.
-  const exactStrong = matchedKeys.find((k) => {
+  // fail closed (`matchedKey: null, isAmbiguous: true`) unless exactly ONE matches the primary uid:/email: key.
+  const exactStrongKeys = matchedKeys.filter((k) => {
     const b = accounts[k];
     return (
-      (activeIdentity.userId && b.accountAliases.includes(`uid:${activeIdentity.userId}`)) ||
-      (activeIdentity.email && b.accountAliases.includes(`email:${activeIdentity.email}`))
+      (Boolean(activeIdentity.userId) &&
+        (b.ownerKey === `uid:${activeIdentity.userId}` ||
+          b.accountAliases.includes(`uid:${activeIdentity.userId}`))) ||
+      (Boolean(activeIdentity.email) &&
+        (b.ownerKey === `email:${activeIdentity.email}` ||
+          b.accountAliases.includes(`email:${activeIdentity.email}`)))
     );
   });
-  return exactStrong ?? null;
+  if (exactStrongKeys.length === 1) {
+    return { matchedKey: exactStrongKeys[0], isAmbiguous: false, collidingKeys: [] };
+  }
+  return { matchedKey: null, isAmbiguous: true, collidingKeys: matchedKeys };
+}
+
+function findMatchingBucketKey<T extends { ownerKey: string; accountAliases: string[] }>(
+  accounts: Record<string, T>,
+  activeIdentity: ActiveTeacherAccountIdentity
+): string | null {
+  return resolveMatchingBucket(accounts, activeIdentity).matchedKey;
 }
 
 function commitEntryForActiveAccount(
@@ -892,7 +1039,10 @@ export function inspectSubstituteStoreForClass(
     options?.teacherAccountOverride
   );
   const store = loadSubstituteStoreReadOnly();
-  const matchedBucketKey = findMatchingBucketKey(store.accounts, activeIdentity);
+  const { matchedKey: matchedBucketKey, isAmbiguous } = resolveMatchingBucket(
+    store.accounts,
+    activeIdentity
+  );
   const activeBucket = matchedBucketKey ? store.accounts[matchedBucketKey] : undefined;
   const activeEntry =
     code && activeBucket?.classes[code] ? activeBucket.classes[code] : null;
@@ -902,10 +1052,15 @@ export function inspectSubstituteStoreForClass(
       : null;
 
   let hasOtherAccountEntryForClass = false;
-  let hasAnyOtherAccountInSubstituteStore = false;
+  let hasAnyOtherAccountInSubstituteStore = isAmbiguous;
   for (const [bucketKey, bucket] of Object.entries(store.accounts)) {
     if (bucketKey === matchedBucketKey) continue;
-    if (doesAccountIdentityMatch(activeIdentity, bucket.ownerKey, bucket.accountAliases)) {
+    // Only skip a bucket when the identity match is unambiguous; on an ambiguous multi-bucket
+    // collision (`isAmbiguous === true`), every bucket belongs to a potentially different account.
+    if (
+      !isAmbiguous &&
+      doesAccountIdentityMatch(activeIdentity, bucket.ownerKey, bucket.accountAliases)
+    ) {
       continue;
     }
     if (Object.keys(bucket.classes).length > 0) {
@@ -923,6 +1078,7 @@ export function inspectSubstituteStoreForClass(
     legacyUnownedEntry,
     hasOtherAccountEntryForClass,
     hasAnyOtherAccountInSubstituteStore,
+    isAmbiguousMatch: isAmbiguous,
   };
 }
 
@@ -931,6 +1087,9 @@ export function inspectSubstituteStoreForClass(
  * plus any legacy unowned entries (marked `isLegacyUnowned: true`, never auto-assigned on read)
  * so Teaching/Report Card write-blocking safety shields stay intact while entries belonging
  * to OTHER accounts are NEVER leaked to the active account.
+ * When `activeIdentity` ambiguously collides with >= 2 buckets (e.g. bare username after token
+ * expiry), fail-closed `SUBSTITUTE` / `TRANSFERRED_OUT` write-blocking shields from colliding
+ * buckets are preserved (read-only) so Teaching write-guards NEVER fail open.
  */
 export function getSubstituteClassesMap(options?: {
   teacherAccountOverride?: string;
@@ -939,7 +1098,11 @@ export function getSubstituteClassesMap(options?: {
   const activeIdentity = resolveActiveTeacherAccountIdentity(
     options?.teacherAccountOverride
   );
-  const matchedBucketKey = findMatchingBucketKey(store.accounts, activeIdentity);
+  const {
+    matchedKey: matchedBucketKey,
+    isAmbiguous,
+    collidingKeys,
+  } = resolveMatchingBucket(store.accounts, activeIdentity);
   const out: Record<string, SubstituteClassEntry> = {};
 
   // 1. Legacy unowned entries (read-only safety shield; never mutates disk)
@@ -953,6 +1116,30 @@ export function getSubstituteClassesMap(options?: {
       store.accounts[matchedBucketKey].classes
     )) {
       out[code] = stripRuntimeFlags(entry);
+    }
+  } else if (isAmbiguous && collidingKeys.length > 1) {
+    // Ambiguous bare-username collision across >= 2 accounts: NEVER drop SUBSTITUTE / TRANSFERRED_OUT
+    // write-block shields to null/MAIN; surface read-only fail-closed shields without leaking MAIN entries.
+    for (const k of collidingKeys) {
+      const bucket = store.accounts[k];
+      if (!bucket) continue;
+      for (const [code, entry] of Object.entries(bucket.classes)) {
+        if (
+          entry.isTransferredOut ||
+          entry.role === "TRANSFERRED_OUT" ||
+          entry.isSubstitute ||
+          entry.role === "SUBSTITUTE"
+        ) {
+          const existing = out[code];
+          const shouldOverwrite =
+            !existing ||
+            (!existing.isTransferredOut &&
+              (entry.isTransferredOut || entry.role === "TRANSFERRED_OUT"));
+          if (shouldOverwrite) {
+            out[code] = { ...stripRuntimeFlags(entry), isLegacyUnowned: true };
+          }
+        }
+      }
     }
   }
 
@@ -979,20 +1166,33 @@ interface TeacherVerifiedClassesAccountRecord {
   ownerKey: string;
   accountAliases: string[];
   verifiedClassCodes: string[];
+  v2VerifiedClassCodes?: string[];
+  lmsTeacherIds?: string[];
+  verifiedSchemaVersion?: number;
   lastLmsRefreshAt?: string | null;
   updatedAt: string;
 }
 
 interface TeacherVerifiedClassesStoreFile {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   lastActiveOwnerKey?: string;
   lastActiveAliases?: string[];
   accounts: Record<string, TeacherVerifiedClassesAccountRecord>;
 }
 
+function normalizeLmsTeacherIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const set = new Set<string>();
+  for (const item of raw) {
+    const clean = String(item ?? "").trim();
+    if (clean) set.add(clean);
+  }
+  return Array.from(set).sort();
+}
+
 function loadVerifiedClassesStoreReadOnly(): TeacherVerifiedClassesStoreFile {
   const empty: TeacherVerifiedClassesStoreFile = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     accounts: {},
   };
   try {
@@ -1004,6 +1204,7 @@ function loadVerifiedClassesStoreReadOnly(): TeacherVerifiedClassesStoreFile {
       return empty;
     }
     const obj = parsed as Record<string, unknown>;
+    const fileSchemaVersion: 1 | 2 = Number(obj.schemaVersion) >= 2 ? 2 : 1;
     const accounts: Record<string, TeacherVerifiedClassesAccountRecord> = {};
     if (obj.accounts && typeof obj.accounts === "object" && !Array.isArray(obj.accounts)) {
       for (const [rawKey, rawRec] of Object.entries(
@@ -1022,10 +1223,32 @@ function loadVerifiedClassesStoreReadOnly(): TeacherVerifiedClassesStoreFile {
               )
             ).sort()
           : [];
+        const lmsTeacherIds = normalizeLmsTeacherIds(r.lmsTeacherIds);
+        const rawRecSchema = Number(r.verifiedSchemaVersion);
+        const verifiedSchemaVersion =
+          Number.isInteger(rawRecSchema) && rawRecSchema >= 1
+            ? rawRecSchema
+            : 1;
+        // Track v2 confirmation strictly per class code so `mode: "merge"` on a single legitimate
+        // class NEVER promotes pre-upgrade v1 `verifiedClassCodes` on a multi-account machine.
+        const v2VerifiedClassCodes = Array.isArray(r.v2VerifiedClassCodes)
+          ? Array.from(
+              new Set(
+                r.v2VerifiedClassCodes
+                  .map((c) => normalizeClassCode(c))
+                  .filter((c) => isValidSubstituteClassCode(c))
+              )
+            ).sort()
+          : verifiedSchemaVersion >= 2
+            ? [...verifiedClassCodes]
+            : [];
         accounts[ownerKey] = {
           ownerKey,
           accountAliases: normalizeOwnerAliases(r.accountAliases, ownerKey),
           verifiedClassCodes,
+          v2VerifiedClassCodes,
+          ...(lmsTeacherIds.length > 0 ? { lmsTeacherIds } : {}),
+          verifiedSchemaVersion,
           lastLmsRefreshAt:
             typeof r.lastLmsRefreshAt === "string" && r.lastLmsRefreshAt.trim()
               ? r.lastLmsRefreshAt.trim()
@@ -1038,7 +1261,7 @@ function loadVerifiedClassesStoreReadOnly(): TeacherVerifiedClassesStoreFile {
       }
     }
     return {
-      schemaVersion: 1,
+      schemaVersion: fileSchemaVersion,
       ...(typeof obj.lastActiveOwnerKey === "string" && obj.lastActiveOwnerKey.trim()
         ? { lastActiveOwnerKey: normalizeOwnerAlias(obj.lastActiveOwnerKey) }
         : {}),
@@ -1056,8 +1279,72 @@ function loadVerifiedClassesStoreReadOnly(): TeacherVerifiedClassesStoreFile {
 }
 
 /**
+ * Persists an LMS `teacher.id` (from `teacherByUserId`, schedule, or strong full-email match)
+ * strictly under the active account's bucket in `teacher_verified_classes.json`.
+ * NEVER accepts or stores account/Firebase `userId` here.
+ */
+export function recordLmsTeacherIdForActiveAccount(
+  lmsTeacherId: string,
+  options?: {
+    teacherAccountOverride?: string;
+    expectedOwnerKey?: string;
+  }
+): string[] {
+  const cleanTeacherId = String(lmsTeacherId ?? "").trim();
+  if (!cleanTeacherId) return [];
+
+  const activeIdentity = resolveActiveTeacherAccountIdentity(
+    options?.teacherAccountOverride
+  );
+  if (!matchesExpectedOwnerKey(activeIdentity, options?.expectedOwnerKey)) {
+    return [];
+  }
+
+  const store = loadVerifiedClassesStoreReadOnly();
+  const existingKey = findMatchingBucketKey(store.accounts, activeIdentity);
+  const existingRec = existingKey ? store.accounts[existingKey] : undefined;
+
+  const targetOwnerKey = activeIdentity.ownerKey.startsWith("uid:")
+    ? activeIdentity.ownerKey
+    : existingRec?.ownerKey || activeIdentity.ownerKey;
+  const mergedAliases = normalizeOwnerAliases(
+    [...(existingRec?.accountAliases || []), ...activeIdentity.aliases],
+    targetOwnerKey
+  );
+  const nextTeacherIds = Array.from(
+    new Set([...(existingRec?.lmsTeacherIds || []), cleanTeacherId])
+  ).sort();
+
+  const nowIso = new Date().toISOString();
+  if (existingKey && existingKey !== targetOwnerKey) {
+    delete store.accounts[existingKey];
+  }
+
+  store.schemaVersion = 2;
+  store.accounts[targetOwnerKey] = {
+    ownerKey: targetOwnerKey,
+    accountAliases: mergedAliases,
+    verifiedClassCodes: existingRec?.verifiedClassCodes || [],
+    v2VerifiedClassCodes: existingRec?.v2VerifiedClassCodes || [],
+    lmsTeacherIds: nextTeacherIds,
+    verifiedSchemaVersion: existingRec?.verifiedSchemaVersion ?? 1,
+    lastLmsRefreshAt: existingRec?.lastLmsRefreshAt ?? null,
+    updatedAt: nowIso,
+  };
+  store.lastActiveOwnerKey = targetOwnerKey;
+  store.lastActiveAliases = mergedAliases;
+
+  const filePath = resolveVerifiedClassesFilePathWritable();
+  writeJsonAtomic(filePath, store);
+  return nextTeacherIds;
+}
+
+/**
  * Records ONLY class codes confirmed directly by MindX LMS for the active teacher account.
  * - `mode: "replace"`: used after full LMS class-list refresh (raw LMS response BEFORE SQLite merge).
+ *   Also reconciles the active account's `substitute_classes.json` `AUTO` entries: preserves `MANUAL`
+ *   and `STRONG_V2` `SUBSTITUTE`/`TRANSFERRED_OUT` entries, upgrades confirmed classes, and revokes
+ *   stale legacy `AUTO` or absent `MAIN` entries.
  * - `mode: "merge"`: used when single-class `syncClass` confirms teacher is scheduled/listed on LMS.
  */
 export function recordLmsVerifiedClassesForActiveAccount(
@@ -1065,6 +1352,7 @@ export function recordLmsVerifiedClassesForActiveAccount(
   options?: {
     mode?: "replace" | "merge";
     teacherAccountOverride?: string;
+    expectedOwnerKey?: string;
   }
 ): string[] {
   const mode = options?.mode ?? "merge";
@@ -1076,10 +1364,14 @@ export function recordLmsVerifiedClassesForActiveAccount(
     )
   ).sort();
 
-  const store = loadVerifiedClassesStoreReadOnly();
   const activeIdentity = resolveActiveTeacherAccountIdentity(
     options?.teacherAccountOverride
   );
+  if (!matchesExpectedOwnerKey(activeIdentity, options?.expectedOwnerKey)) {
+    return [];
+  }
+
+  const store = loadVerifiedClassesStoreReadOnly();
   const existingKey = findMatchingBucketKey(store.accounts, activeIdentity);
   const existingRec = existingKey ? store.accounts[existingKey] : undefined;
 
@@ -1097,16 +1389,29 @@ export function recordLmsVerifiedClassesForActiveAccount(
       : Array.from(
           new Set([...(existingRec?.verifiedClassCodes || []), ...cleanCodes])
         ).sort();
+  const nextV2Codes =
+    mode === "replace"
+      ? cleanCodes
+      : Array.from(
+          new Set([...(existingRec?.v2VerifiedClassCodes || []), ...cleanCodes])
+        ).sort();
 
   const nowIso = new Date().toISOString();
   if (existingKey && existingKey !== targetOwnerKey) {
     delete store.accounts[existingKey];
   }
 
+  const preservedLmsTeacherIds = normalizeLmsTeacherIds(existingRec?.lmsTeacherIds);
+  store.schemaVersion = 2;
   store.accounts[targetOwnerKey] = {
     ownerKey: targetOwnerKey,
     accountAliases: mergedAliases,
     verifiedClassCodes: nextCodes,
+    v2VerifiedClassCodes: nextV2Codes,
+    ...(preservedLmsTeacherIds.length > 0
+      ? { lmsTeacherIds: preservedLmsTeacherIds }
+      : {}),
+    verifiedSchemaVersion: 2,
     lastLmsRefreshAt:
       mode === "replace" ? nowIso : existingRec?.lastLmsRefreshAt ?? null,
     updatedAt: nowIso,
@@ -1116,7 +1421,155 @@ export function recordLmsVerifiedClassesForActiveAccount(
 
   const filePath = resolveVerifiedClassesFilePathWritable();
   writeJsonAtomic(filePath, store);
+
+  if (mode === "replace") {
+    const subStore = loadSubstituteStoreReadOnly();
+    const subBucketKey = findMatchingBucketKey(subStore.accounts, activeIdentity);
+    if (subBucketKey && subStore.accounts[subBucketKey]) {
+      const bucket = subStore.accounts[subBucketKey];
+      const nextCodeSet = new Set(nextCodes);
+      let subDirty = false;
+      for (const [code, entry] of Object.entries(bucket.classes)) {
+        if (entry.source === "MANUAL") continue;
+        if (nextCodeSet.has(code)) {
+          if (entry.ownershipRevoked || entry.verificationTier !== "STRONG_V2") {
+            const nextEntry: SubstituteClassEntry = {
+              ...stripRuntimeFlags(entry),
+              verificationTier: "STRONG_V2",
+              updatedAt: nowIso,
+            };
+            delete nextEntry.ownershipRevoked;
+            bucket.classes[code] = nextEntry;
+            if (
+              subStore.topLevelMirrors[code] &&
+              doesAccountIdentityMatch(
+                activeIdentity,
+                subStore.topLevelMirrors[code].ownerAccountKey || "",
+                subStore.topLevelMirrors[code].accountAliases
+              )
+            ) {
+              subStore.topLevelMirrors[code] = nextEntry;
+            }
+            subDirty = true;
+          }
+        } else {
+          // Preserve STRONG_V2 SUBSTITUTE / TRANSFERRED_OUT history even when no longer Running
+          const preserveStrongHistory =
+            entry.verificationTier === "STRONG_V2" &&
+            (entry.role === "SUBSTITUTE" ||
+              entry.isSubstitute ||
+              entry.role === "TRANSFERRED_OUT" ||
+              entry.isTransferredOut);
+          if (!preserveStrongHistory && !entry.ownershipRevoked) {
+            const revokedEntry: SubstituteClassEntry = {
+              ...stripRuntimeFlags(entry),
+              ownershipRevoked: true,
+              updatedAt: nowIso,
+            };
+            bucket.classes[code] = revokedEntry;
+            if (
+              subStore.topLevelMirrors[code] &&
+              doesAccountIdentityMatch(
+                activeIdentity,
+                subStore.topLevelMirrors[code].ownerAccountKey || "",
+                subStore.topLevelMirrors[code].accountAliases
+              )
+            ) {
+              subStore.topLevelMirrors[code] = revokedEntry;
+            }
+            subDirty = true;
+          }
+        }
+      }
+      if (subDirty) {
+        bucket.updatedAt = nowIso;
+        saveSubstituteStore(subStore);
+      }
+    }
+  }
+
   return nextCodes;
+}
+
+/**
+ * Revokes auto-verified ownership of `classCode` for the active account when an explicit
+ * LMS single-class sync returns real teacher/slot data contradicting or failing to confirm
+ * the active teacher (NEVER called on network errors).
+ * - Removes `classCode` from the active account's `verifiedClassCodes`.
+ * - Marks any `AUTO` entry for `classCode` in the active account's `substitute_classes.json`
+ *   bucket as `ownershipRevoked: true` (preserving Teaching write-guard flags and NEVER deleting
+ *   or altering `MANUAL` entries).
+ */
+export function revokeAutoVerifiedOwnershipForActiveAccount(
+  classCode: string,
+  options?: {
+    teacherAccountOverride?: string;
+    expectedOwnerKey?: string;
+  }
+): { removedFromVerified: boolean; revokedSubstituteEntry: boolean } {
+  const code = normalizeClassCode(classCode);
+  if (!isValidSubstituteClassCode(code)) {
+    return { removedFromVerified: false, revokedSubstituteEntry: false };
+  }
+
+  const activeIdentity = resolveActiveTeacherAccountIdentity(
+    options?.teacherAccountOverride
+  );
+  if (!matchesExpectedOwnerKey(activeIdentity, options?.expectedOwnerKey)) {
+    return { removedFromVerified: false, revokedSubstituteEntry: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  let removedFromVerified = false;
+  let revokedSubstituteEntry = false;
+
+  const verifiedStore = loadVerifiedClassesStoreReadOnly();
+  const verifiedKey = findMatchingBucketKey(verifiedStore.accounts, activeIdentity);
+  if (verifiedKey && verifiedStore.accounts[verifiedKey]) {
+    const rec = verifiedStore.accounts[verifiedKey];
+    const inVerified = rec.verifiedClassCodes.includes(code);
+    const existingV2 = rec.v2VerifiedClassCodes || [];
+    const inV2Verified = existingV2.includes(code);
+    if (inVerified || inV2Verified) {
+      rec.verifiedClassCodes = rec.verifiedClassCodes.filter((c) => c !== code);
+      rec.v2VerifiedClassCodes = existingV2.filter((c) => c !== code);
+      rec.updatedAt = nowIso;
+      verifiedStore.schemaVersion = 2;
+      const filePath = resolveVerifiedClassesFilePathWritable();
+      writeJsonAtomic(filePath, verifiedStore);
+      removedFromVerified = true;
+    }
+  }
+
+  const subStore = loadSubstituteStoreReadOnly();
+  const subKey = findMatchingBucketKey(subStore.accounts, activeIdentity);
+  if (subKey && subStore.accounts[subKey]) {
+    const bucket = subStore.accounts[subKey];
+    const existing = bucket.classes[code];
+    if (existing && existing.source === "AUTO" && !existing.ownershipRevoked) {
+      const revokedEntry: SubstituteClassEntry = {
+        ...stripRuntimeFlags(existing),
+        ownershipRevoked: true,
+        updatedAt: nowIso,
+      };
+      bucket.classes[code] = revokedEntry;
+      bucket.updatedAt = nowIso;
+      if (
+        subStore.topLevelMirrors[code] &&
+        doesAccountIdentityMatch(
+          activeIdentity,
+          subStore.topLevelMirrors[code].ownerAccountKey || "",
+          subStore.topLevelMirrors[code].accountAliases
+        )
+      ) {
+        subStore.topLevelMirrors[code] = revokedEntry;
+      }
+      saveSubstituteStore(subStore);
+      revokedSubstituteEntry = true;
+    }
+  }
+
+  return { removedFromVerified, revokedSubstituteEntry };
 }
 
 /**
@@ -1131,17 +1584,28 @@ export function inspectTeacherVerifiedClassesForClass(
     options?.teacherAccountOverride
   );
   const store = loadVerifiedClassesStoreReadOnly();
-  const matchedKey = findMatchingBucketKey(store.accounts, activeIdentity);
+  const { matchedKey, isAmbiguous } = resolveMatchingBucket(
+    store.accounts,
+    activeIdentity
+  );
   const activeRec = matchedKey ? store.accounts[matchedKey] : undefined;
 
-  let hasAnyOtherAccountInVerifiedStore = false;
+  let hasAnyOtherAccountInVerifiedStore = isAmbiguous;
+  const otherLmsTeacherIdSet = new Set<string>();
   for (const [key, rec] of Object.entries(store.accounts)) {
     if (key === matchedKey) continue;
-    if (doesAccountIdentityMatch(activeIdentity, rec.ownerKey, rec.accountAliases)) {
+    // Never skip colliding buckets when `isAmbiguous === true` (e.g. bare `user:teacher` after token expiry)
+    if (
+      !isAmbiguous &&
+      doesAccountIdentityMatch(activeIdentity, rec.ownerKey, rec.accountAliases)
+    ) {
       continue;
     }
     hasAnyOtherAccountInVerifiedStore = true;
-    break;
+    for (const tid of rec.lmsTeacherIds || []) {
+      const clean = String(tid || "").trim();
+      if (clean) otherLmsTeacherIdSet.add(clean);
+    }
   }
   if (
     !hasAnyOtherAccountInVerifiedStore &&
@@ -1156,23 +1620,39 @@ export function inspectTeacherVerifiedClassesForClass(
   }
 
   const activeVerifiedClassCodes = activeRec?.verifiedClassCodes || [];
+  const activeV2VerifiedClassCodes = activeRec?.v2VerifiedClassCodes || [];
+  const activeLmsTeacherIds = normalizeLmsTeacherIds(activeRec?.lmsTeacherIds);
+  const activeVerifiedSchemaVersion = activeRec
+    ? activeRec.verifiedSchemaVersion ?? 1
+    : 0;
   const isVerifiedForActiveAccount = Boolean(
     code && activeVerifiedClassCodes.includes(code)
+  );
+  const isV2VerifiedForActiveAccount = Boolean(
+    code && activeV2VerifiedClassCodes.includes(code)
   );
 
   return {
     activeIdentity,
     matchedBucketOwnerKey: activeRec?.ownerKey ?? null,
     isVerifiedForActiveAccount,
+    isV2VerifiedForActiveAccount,
     activeHasLmsRefresh: Boolean(activeRec?.lastLmsRefreshAt),
+    activeVerifiedSchemaVersion,
+    activeLmsTeacherIds,
+    otherAccountLmsTeacherIds: Array.from(otherLmsTeacherIdSet).sort(),
     hasAnyOtherAccountInVerifiedStore,
     activeVerifiedClassCodes,
+    activeV2VerifiedClassCodes,
+    isAmbiguousMatch: isAmbiguous,
   };
 }
 
 /**
  * Checks whether `classCode` fails ownership verification for the active teacher account
- * (legacy unowned substitute record OR account switch / unverified class after LMS refresh).
+ * (legacy unowned substitute record, revoked auto entry, pre-upgrade unverified auto record
+ * on a multi-account machine, ambiguous bare-username collision across >= 2 accounts,
+ * OR account switch / unverified class after LMS refresh).
  */
 export function isClassOwnershipUnverifiedForActiveAccount(
   classCode: string,
@@ -1184,9 +1664,51 @@ export function isClassOwnershipUnverifiedForActiveAccount(
 } {
   const subInfo = inspectSubstituteStoreForClass(classCode, options);
   const verifiedInfo = inspectTeacherVerifiedClassesForClass(classCode, options);
+  const unverifiedGuidance =
+    "Tài khoản giáo viên hiện tại chưa được xác minh quyền phụ trách lớp này từ MindX LMS. Vui lòng đồng bộ danh sách lớp từ LMS trước khi xem hồ sơ tiến độ.";
+
+  // Fail closed immediately on ambiguous multi-account bare-username collision (e.g. token expired)
+  if (subInfo.isAmbiguousMatch || verifiedInfo.isAmbiguousMatch) {
+    return {
+      unverified: true,
+      reason: "UNVERIFIED_ACCOUNT_SCOPE",
+      guidance: unverifiedGuidance,
+    };
+  }
+
+  const isMultiAccountMachine =
+    subInfo.hasOtherAccountEntryForClass ||
+    subInfo.hasAnyOtherAccountInSubstituteStore ||
+    verifiedInfo.hasAnyOtherAccountInVerifiedStore;
 
   if (subInfo.activeEntry) {
-    return { unverified: false };
+    if (subInfo.activeEntry.ownershipRevoked === true) {
+      return {
+        unverified: true,
+        reason: "UNVERIFIED_ACCOUNT_SCOPE",
+        guidance: unverifiedGuidance,
+      };
+    }
+    if (subInfo.activeEntry.source === "MANUAL") {
+      return { unverified: false };
+    }
+    if (subInfo.activeEntry.verificationTier === "STRONG_V2") {
+      return { unverified: false };
+    }
+    // Pre-upgrade AUTO entry without STRONG_V2 (`LEGACY_AUTO`):
+    // - Single-teacher machine: preserve backward compatibility.
+    // - Multi-account machine: require per-class v2 LMS confirmation (do NOT blindly trust legacy AUTO!).
+    if (!isMultiAccountMachine) {
+      return { unverified: false };
+    }
+    if (verifiedInfo.isV2VerifiedForActiveAccount) {
+      return { unverified: false };
+    }
+    return {
+      unverified: true,
+      reason: "UNVERIFIED_ACCOUNT_SCOPE",
+      guidance: unverifiedGuidance,
+    };
   }
   if (subInfo.legacyUnownedEntry) {
     return {
@@ -1197,19 +1719,22 @@ export function isClassOwnershipUnverifiedForActiveAccount(
     };
   }
   if (verifiedInfo.isVerifiedForActiveAccount) {
+    // Pre-upgrade v1 verified entry on a multi-account machine may have been granted by
+    // bare-username collision before v3.9.77 -> require per-class v2 LMS confirmation!
+    if (isMultiAccountMachine && !verifiedInfo.isV2VerifiedForActiveAccount) {
+      return {
+        unverified: true,
+        reason: "UNVERIFIED_ACCOUNT_SCOPE",
+        guidance: unverifiedGuidance,
+      };
+    }
     return { unverified: false };
   }
-  if (
-    subInfo.hasOtherAccountEntryForClass ||
-    subInfo.hasAnyOtherAccountInSubstituteStore ||
-    verifiedInfo.hasAnyOtherAccountInVerifiedStore ||
-    verifiedInfo.activeHasLmsRefresh
-  ) {
+  if (isMultiAccountMachine || verifiedInfo.activeHasLmsRefresh) {
     return {
       unverified: true,
       reason: "UNVERIFIED_ACCOUNT_SCOPE",
-      guidance:
-        "Tài khoản giáo viên hiện tại chưa được xác minh quyền phụ trách lớp này từ MindX LMS. Vui lòng đồng bộ danh sách lớp từ LMS trước khi xem hồ sơ tiến độ.",
+      guidance: unverifiedGuidance,
     };
   }
   return { unverified: false };
@@ -1217,6 +1742,7 @@ export function isClassOwnershipUnverifiedForActiveAccount(
 
 interface ExtractedSlotTeacher {
   key: string;
+  teacherId: string;
   usernameNorm: string;
   fullName: string;
   isCurrent: boolean;
@@ -1224,11 +1750,20 @@ interface ExtractedSlotTeacher {
   hasExplicitRole: boolean;
 }
 
+interface ExtractTeacherMatchContext {
+  currentTeacherId?: string | null;
+  currentTeacherIds?: readonly string[] | null;
+  currentEmail?: string | null;
+  currentUsername?: string | null;
+  otherAccountTeacherIds?: ReadonlySet<string> | readonly string[] | null;
+  hasMultiAccountOrConflictContext?: boolean;
+  rejectBareUsernameWhenCandidateHasUnmatchedId?: boolean;
+}
+
 function extractTeacherRecord(
   rawEntry: any,
-  currentUsernameNorm: string,
   checkIsActive: boolean,
-  currentTeacherRaw?: string
+  matchCtx: ExtractTeacherMatchContext
 ): ExtractedSlotTeacher | null {
   if (!rawEntry || typeof rawEntry !== "object") return null;
   if (checkIsActive && rawEntry.isActive === false) return null;
@@ -1238,13 +1773,16 @@ function extractTeacherRecord(
       ? rawEntry.teacher
       : rawEntry;
 
+  const teacherId = String(
+    teacherObj?.id ?? teacherObj?._id ?? rawEntry?.teacherId ?? ""
+  ).trim();
   const usernameRaw = teacherObj?.username ?? rawEntry?.username ?? "";
   const emailRaw = teacherObj?.email ?? rawEntry?.email ?? "";
   const fullNameRaw = teacherObj?.fullName ?? rawEntry?.fullName ?? "";
   const usernameNorm = normalizeTeacherUsername(usernameRaw || emailRaw);
   const fullName = String(fullNameRaw || "").trim();
 
-  if (!usernameNorm && !fullName) {
+  if (!usernameNorm && !fullName && !teacherId) {
     return null;
   }
 
@@ -1254,14 +1792,28 @@ function extractTeacherRecord(
     (typeof rawEntry?.role === "string" ? rawEntry.role : "");
   const hasExplicitRole = Boolean(String(roleRaw || "").trim());
   const isAssistant = hasExplicitRole ? isAssistantRoleName(roleRaw) : false;
-  const isCurrent = currentTeacherRaw
-    ? matchesTeacherIdentifierStrict(emailRaw, currentTeacherRaw) ||
-      matchesTeacherIdentifierStrict(usernameRaw, currentTeacherRaw)
-    : Boolean(usernameNorm && usernameNorm === currentUsernameNorm);
-  const key = usernameNorm ? `u:${usernameNorm}` : `n:${fullName.toLowerCase()}`;
+  const isCurrent = matchesActiveTeacherRecordStrict({
+    candidateTeacherId: teacherId,
+    candidateEmail: emailRaw,
+    candidateUsername: usernameRaw,
+    currentTeacherId: matchCtx.currentTeacherId,
+    currentTeacherIds: matchCtx.currentTeacherIds,
+    currentEmail: matchCtx.currentEmail,
+    currentUsername: matchCtx.currentUsername,
+    otherAccountTeacherIds: matchCtx.otherAccountTeacherIds,
+    hasMultiAccountOrConflictContext: matchCtx.hasMultiAccountOrConflictContext,
+    rejectBareUsernameWhenCandidateHasUnmatchedId:
+      matchCtx.rejectBareUsernameWhenCandidateHasUnmatchedId,
+  });
+  const key = usernameNorm
+    ? `u:${usernameNorm}`
+    : teacherId
+      ? `id:${teacherId}`
+      : `n:${fullName.toLowerCase()}`;
 
   return {
     key,
+    teacherId,
     usernameNorm,
     fullName,
     isCurrent,
@@ -1326,6 +1878,12 @@ export function detectSubstituteFromLmsSlots(params: {
   slots?: any[] | null;
   classTeachers?: any[] | null;
   currentTeacherUsername?: string | null;
+  currentTeacherEmail?: string | null;
+  currentTeacherId?: string | null;
+  currentTeacherIds?: readonly string[] | null;
+  otherAccountTeacherIds?: ReadonlySet<string> | readonly string[] | null;
+  hasMultiAccountOrConflictContext?: boolean;
+  strictTeacherIdMatch?: boolean;
   myScheduledSlotIds?: Set<string> | string[] | null;
   myScheduledSessions?: number[] | null;
   classStatus?: string | null;
@@ -1351,10 +1909,50 @@ export function detectSubstituteFromLmsSlots(params: {
   };
 
   const currentTeacherRaw = String(params?.currentTeacherUsername ?? "").trim().toLowerCase();
-  const currentUsernameNorm = normalizeTeacherUsername(currentTeacherRaw);
-  if (!currentUsernameNorm) {
+  const currentTeacherEmailRaw = String(params?.currentTeacherEmail ?? "").trim().toLowerCase();
+  const currentEmail = currentTeacherEmailRaw.includes("@")
+    ? currentTeacherEmailRaw
+    : currentTeacherRaw.includes("@")
+      ? currentTeacherRaw
+      : "";
+  const currentUsernameNorm = normalizeTeacherUsername(
+    currentTeacherRaw || currentEmail
+  );
+  const currentTeacherId = String(params?.currentTeacherId ?? "").trim();
+  const currentTeacherIds = Array.isArray(params?.currentTeacherIds)
+    ? params.currentTeacherIds
+    : [];
+  if (!currentUsernameNorm && !currentTeacherId && currentTeacherIds.length === 0) {
     return emptyResult;
   }
+
+  const hasMultiAccountOrConflictContext = Boolean(
+    params?.hasMultiAccountOrConflictContext
+  );
+  const hasAnyOtherTeacherIds =
+    params?.otherAccountTeacherIds instanceof Set
+      ? params.otherAccountTeacherIds.size > 0
+      : Array.isArray(params?.otherAccountTeacherIds)
+        ? params.otherAccountTeacherIds.length > 0
+        : false;
+  const defaultStrictTeacherIdMatch =
+    params?.strictTeacherIdMatch !== undefined
+      ? Boolean(params.strictTeacherIdMatch)
+      : hasMultiAccountOrConflictContext ||
+        Boolean(currentEmail) ||
+        Boolean(currentTeacherId) ||
+        currentTeacherIds.length > 0 ||
+        hasAnyOtherTeacherIds;
+
+  const baseMatchCtx: ExtractTeacherMatchContext = {
+    currentTeacherId: currentTeacherId || undefined,
+    currentTeacherIds,
+    currentEmail: currentEmail || undefined,
+    currentUsername: currentTeacherRaw || currentUsernameNorm || undefined,
+    otherAccountTeacherIds: params?.otherAccountTeacherIds,
+    hasMultiAccountOrConflictContext,
+    rejectBareUsernameWhenCandidateHasUnmatchedId: defaultStrictTeacherIdMatch,
+  };
 
   const slots = Array.isArray(params?.slots) ? params.slots : [];
   const classTeachers = Array.isArray(params?.classTeachers)
@@ -1405,7 +2003,7 @@ export function detectSubstituteFromLmsSlots(params: {
   };
 
   for (const ct of classTeachers) {
-    const rec = extractTeacherRecord(ct, currentUsernameNorm, true, currentTeacherRaw);
+    const rec = extractTeacherRecord(ct, true, baseMatchCtx);
     if (rec) registerTeacherMeta(rec);
   }
 
@@ -1435,6 +2033,10 @@ export function detectSubstituteFromLmsSlots(params: {
         : idx + 1;
 
     const slotObjectId = String(slot._id || slot.id || "").trim();
+    const isSlotExplicitlyScheduledForMe = Boolean(
+      (slotObjectId && scheduledSlotIdSet.has(slotObjectId)) ||
+        scheduledSessionInputSet.has(sessionNumber)
+    );
     if (slotObjectId && scheduledSlotIdSet.has(slotObjectId)) {
       myScheduledSet.add(sessionNumber);
     }
@@ -1449,16 +2051,27 @@ export function detectSubstituteFromLmsSlots(params: {
       hasMarkedStudentAttendance: hasStuAtt,
     });
 
+    // When LMS schedule explicitly assigns this slot to the active teacher on a single-teacher
+    // machine (0 conflicts), bare username on this scheduled slot still matches while keeping
+    // all 3 strong conflict checks (teacherId mismatch, otherAccountTeacherIds, email mismatch) active.
+    const slotMatchCtx: ExtractTeacherMatchContext =
+      isSlotExplicitlyScheduledForMe && !hasMultiAccountOrConflictContext
+        ? {
+            ...baseMatchCtx,
+            rejectBareUsernameWhenCandidateHasUnmatchedId: false,
+          }
+        : baseMatchCtx;
+
     const slotTeachers: ExtractedSlotTeacher[] = [];
     if (Array.isArray(slot.teacherAttendance)) {
       for (const ta of slot.teacherAttendance) {
-        const rec = extractTeacherRecord(ta, currentUsernameNorm, true, currentTeacherRaw);
+        const rec = extractTeacherRecord(ta, true, slotMatchCtx);
         if (rec) slotTeachers.push(rec);
       }
     }
     if (Array.isArray(slot.teachers)) {
       for (const st of slot.teachers) {
-        const rec = extractTeacherRecord(st, currentUsernameNorm, true, currentTeacherRaw);
+        const rec = extractTeacherRecord(st, true, slotMatchCtx);
         if (rec) slotTeachers.push(rec);
       }
     }
@@ -1604,7 +2217,7 @@ export function detectSubstituteFromLmsSlots(params: {
     dominantOtherTeacher = rankedOthers[0].displayName;
   } else if (classTeachers.length > 0) {
     for (const ct of classTeachers) {
-      const rec = extractTeacherRecord(ct, currentUsernameNorm, true, currentTeacherRaw);
+      const rec = extractTeacherRecord(ct, true, baseMatchCtx);
       if (
         rec &&
         !rec.isCurrent &&
@@ -1823,13 +2436,26 @@ function areStringMapsEqual(
 export function upsertAutoDetectedSubstituteClass(
   classCode: string,
   detection: SubstituteDetectionResult,
-  options?: { teacherAccountOverride?: string }
+  options?: {
+    teacherAccountOverride?: string;
+    expectedOwnerKey?: string;
+    verificationTier?: "STRONG_V2" | "LEGACY_AUTO";
+  }
 ): SubstituteClassEntry | null {
   const code = normalizeClassCode(classCode);
   if (!isValidSubstituteClassCode(code)) {
     return null;
   }
 
+  const activeIdentity = resolveActiveTeacherAccountIdentity(
+    options?.teacherAccountOverride
+  );
+  if (!matchesExpectedOwnerKey(activeIdentity, options?.expectedOwnerKey)) {
+    return null;
+  }
+
+  const targetVerificationTier: "STRONG_V2" | "LEGACY_AUTO" =
+    options?.verificationTier ?? "STRONG_V2";
   const inspection = inspectSubstituteStoreForClass(code, options);
   const existing =
     inspection.activeEntry ??
@@ -1879,6 +2505,7 @@ export function upsertAutoDetectedSubstituteClass(
       isSubstitute: detectedRole === "SUBSTITUTE",
       ...(detectedRole === "TRANSFERRED_OUT" ? { isTransferredOut: true } : {}),
       source: "AUTO",
+      verificationTier: targetVerificationTier,
       ...(detectedMainTeacher ? { mainTeacherName: detectedMainTeacher } : {}),
       substituteSessions: detectedRole === "SUBSTITUTE" ? detectedSessions : [],
       ...(detectedMyScheduled.length > 0
@@ -1958,12 +2585,25 @@ export function upsertAutoDetectedSubstituteClass(
   }
 
   // Existing source === "AUTO"
+  const needsVerificationRefresh =
+    Boolean(existing.ownershipRevoked) ||
+    (targetVerificationTier === "STRONG_V2" &&
+      existing.verificationTier !== "STRONG_V2");
   if (
     !detection.hasScheduleContext &&
     detection.totalTeacherAnnotatedSessions === 0 &&
     Object.keys(detectedOtherTeachers).length === 0
   ) {
-    return existing;
+    if (!needsVerificationRefresh) {
+      return existing;
+    }
+    const refreshed: SubstituteClassEntry = {
+      ...stripRuntimeFlags(existing),
+      verificationTier: targetVerificationTier,
+      updatedAt: nowIso,
+    };
+    delete refreshed.ownershipRevoked;
+    return commitEntryForActiveAccount(code, refreshed, options);
   }
 
   const prevMaxSession =
@@ -2032,6 +2672,7 @@ export function upsertAutoDetectedSubstituteClass(
     isSubstitute: detectedRole === "SUBSTITUTE",
     ...(detectedRole === "TRANSFERRED_OUT" ? { isTransferredOut: true } : {}),
     source: "AUTO",
+    verificationTier: targetVerificationTier,
     ...(nextMainTeacher ? { mainTeacherName: nextMainTeacher } : {}),
     substituteSessions: nextSessions,
     ...(nextAutoScheduled.length > 0

@@ -18,7 +18,11 @@ import {
   getDashboardTodayTodoCards,
   getDismissedSubstituteClasses,
 } from "@/lib/dashboard/today-tasks";
-import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
+import {
+  doesAccountIdentityMatch,
+  getSubstituteClassMeta,
+  resolveActiveTeacherAccountIdentity,
+} from "@/lib/classes/substitute-classes";
 import { lmsHttpClient } from "@/lib/lms/lms-http-client";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
@@ -56,8 +60,10 @@ export async function POST(req: Request) {
       description: "Quét công việc tuần này từ LMS & Teaching cho các lớp đang dạy",
       execute: async () => {
         ensureQueueNotStopped();
+        const startedOwnerKey = resolveActiveTeacherAccountIdentity().ownerKey;
         const fetchRes = await ClassSyncer.fetchRunningClasses({
           persistToConfig: true,
+          expectedOwnerAccountKey: startedOwnerKey,
         });
         ensureQueueNotStopped();
 
@@ -142,10 +148,22 @@ export async function POST(req: Request) {
 
         for (const code of candidateCodes) {
           ensureQueueNotStopped();
+          const activeIdentityNow = resolveActiveTeacherAccountIdentity();
+          if (
+            !doesAccountIdentityMatch(activeIdentityNow, startedOwnerKey, [
+              startedOwnerKey,
+            ])
+          ) {
+            break;
+          }
           const syncRes = await ClassSyncer.syncClass(code, {
             forceFreshDrawer: true,
             syncLmsCompletionStatus: true,
             preferLmsVerified: true,
+            expectedOwnerAccountKey: startedOwnerKey,
+            ...(scheduleMap?.teacherId
+              ? { currentTeacherId: scheduleMap.teacherId }
+              : {}),
             ...(scheduleMap
               ? {
                   myScheduledSlotIds:

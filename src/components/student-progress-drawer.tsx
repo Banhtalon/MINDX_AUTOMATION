@@ -286,6 +286,12 @@ export function StudentProgressDrawer({
   const aiReqSeqRef = useRef(0);
   const getAbortRef = useRef<AbortController | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
+  const excerptDraftRef = useRef("");
+
+  const updateExcerptDraft = useCallback((nextValue: string) => {
+    excerptDraftRef.current = nextValue;
+    setExcerptDraft(nextValue);
+  }, []);
 
   const abortAllRequests = useCallback(() => {
     if (getAbortRef.current) {
@@ -303,7 +309,7 @@ export function StudentProgressDrawer({
     setLoadedTarget(null);
     setIsLoading(false);
     setLoadError(null);
-    setExcerptDraft("");
+    updateExcerptDraft("");
     setAiSummary(null);
     setAiSummaryStale(false);
     setAiWasCached(false);
@@ -312,7 +318,7 @@ export function StudentProgressDrawer({
     setAiStaleConflict(false);
     setCopiedAi(false);
     setFilter("all");
-  }, []);
+  }, [updateExcerptDraft]);
 
   const loadProfile = useCallback(
     async (
@@ -384,7 +390,7 @@ export function StudentProgressDrawer({
           );
           setProfile(null);
           setLoadedTarget(null);
-          setExcerptDraft("");
+          updateExcerptDraft("");
           setAiSummary(null);
           setAiSummaryStale(false);
           setAiWasCached(false);
@@ -418,7 +424,7 @@ export function StudentProgressDrawer({
           studentId: reqStudentId,
           upToSessionNumber: Number.isFinite(dtoUpTo) ? dtoUpTo : reqUpTo,
         });
-        setExcerptDraft(resolvedCanAnalyze ? dto.previewExcerpt || "" : "");
+        updateExcerptDraft(resolvedCanAnalyze ? dto.previewExcerpt || "" : "");
         setAiSummary(resolvedCanAnalyze ? dto.cachedAiSummary || null : null);
         setAiSummaryStale(Boolean(dto.cachedAiSummaryStale));
         setAiWasCached(Boolean(resolvedCanAnalyze && dto.cachedAiSummary));
@@ -433,7 +439,7 @@ export function StudentProgressDrawer({
         setLoadError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
         setProfile(null);
         setLoadedTarget(null);
-        setExcerptDraft("");
+        updateExcerptDraft("");
         setAiSummary(null);
         setAiSummaryStale(false);
         setAiWasCached(false);
@@ -446,7 +452,13 @@ export function StudentProgressDrawer({
         }
       }
     },
-    [normalizedClassId, normalizedStudentId, normalizedUpToSession, upToSessionNumber]
+    [
+      normalizedClassId,
+      normalizedStudentId,
+      normalizedUpToSession,
+      upToSessionNumber,
+      updateExcerptDraft,
+    ]
   );
 
   // Immediately wipe all stale state & cancel in-flight requests on open/close or ANY target change
@@ -597,15 +609,19 @@ export function StudentProgressDrawer({
 
       const summary = parsed.data.summary as ProgressAiSummaryDto | undefined;
       if (summary) {
+        const draftChangedInFlight = excerptDraftRef.current !== submittedExcerpt;
         setAiSummary({
           ...summary,
           updatedAt:
             typeof parsed.data.updatedAt === "string" ? parsed.data.updatedAt : undefined,
         });
         setAiWasCached(parsed.data.cached === true);
-        setAiSummaryStale(false);
-        if (typeof parsed.data.anonymizedExcerpt === "string") {
-          setExcerptDraft(parsed.data.anonymizedExcerpt);
+        setAiSummaryStale(draftChangedInFlight);
+        if (
+          !draftChangedInFlight &&
+          typeof parsed.data.anonymizedExcerpt === "string"
+        ) {
+          updateExcerptDraft(parsed.data.anonymizedExcerpt);
         }
       }
     } catch (err: unknown) {
@@ -990,7 +1006,7 @@ export function StudentProgressDrawer({
                       <button
                         type="button"
                         disabled={!canAnalyzeAi || isLoading || isAnalyzingAi}
-                        onClick={() => setExcerptDraft(profile.previewExcerpt || "")}
+                        onClick={() => updateExcerptDraft(profile.previewExcerpt || "")}
                         className="neo-btn-neutral px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer disabled:opacity-50"
                       >
                         Khôi phục gốc
@@ -1000,9 +1016,9 @@ export function StudentProgressDrawer({
                       id="student-progress-excerpt-textarea"
                       data-testid="student-progress-excerpt-textarea"
                       rows={5}
-                      disabled={!canAnalyzeAi || isLoading}
+                      disabled={!canAnalyzeAi || isLoading || isAnalyzingAi}
                       value={excerptDraft}
-                      onChange={(e) => setExcerptDraft(e.target.value)}
+                      onChange={(e) => updateExcerptDraft(e.target.value)}
                       className="cm-select w-full p-2.5 text-xs leading-relaxed resize-y disabled:opacity-60"
                     />
                   </div>

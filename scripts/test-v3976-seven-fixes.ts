@@ -17,6 +17,7 @@ import vm from "node:vm";
 import { NextRequest } from "next/server";
 import { chromium, type Browser, type Page } from "playwright";
 import {
+  PROTECTED_REAL_FILES,
   compareProtectedHashSnapshots,
   snapshotProtectedHashes,
 } from "./release-gate-verify";
@@ -406,10 +407,17 @@ interface GroupResult {
 async function main() {
   const repoRoot = process.cwd();
   const beforeHashes = snapshotProtectedHashes(repoRoot);
-  assert.equal(
-    beforeHashes.size,
-    11,
-    `Expected exactly 11 protected real-data files (matching release-gate-verify.ts), got ${beforeHashes.size}`
+  assert.ok(
+    beforeHashes.size >= PROTECTED_REAL_FILES.length,
+    `Expected at least ${PROTECTED_REAL_FILES.length} tracked protected paths, got ${beforeHashes.size}`
+  );
+  assert.ok(
+    beforeHashes.has("data/config/substitute_classes.json"),
+    "Protected snapshot must track data/config/substitute_classes.json"
+  );
+  assert.ok(
+    beforeHashes.has("data/config/teacher_verified_classes.json"),
+    "Protected snapshot must track data/config/teacher_verified_classes.json"
   );
 
   // 100% hermetic temp directories
@@ -2069,6 +2077,111 @@ async function main() {
             }
           }
         );
+
+        await sub(
+          "FIX-04.8",
+          "A06: Reminder/old-homework lines with single-word roster names blocked (same-line & split-line) while Vietnamese prose controls pass",
+          () => {
+            const a06Roster = {
+              classRosterNames: [
+                "Nguyễn Minh Anh",
+                "Trần Gia Huy",
+                "Phạm Bình An",
+                "Lê Đức Minh",
+                "Lê Minh Quý",
+              ],
+            };
+
+            const mustBlockCases: Array<[string, string]> = [
+              [
+                "same-line Nhắc Anh và Huy",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Làm đủ các bài.",
+                  "Nhắc Anh và Huy hoàn thành nốt phần tuần trước.",
+                ].join("\n"),
+              ],
+              [
+                "split-line Nhắc Anh và Huy / hoàn thành nốt phần tuần trước",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Làm đủ các bài.",
+                  "Nhắc Anh và Huy",
+                  "hoàn thành nốt phần tuần trước.",
+                ].join("\n"),
+              ],
+              [
+                "split-line Anh và Huy without Nhắc",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Làm đủ các bài.",
+                  "Anh và Huy",
+                  "hoàn thành nốt phần tuần trước.",
+                ].join("\n"),
+              ],
+              [
+                "single name after Nhắc riêng",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Làm đủ các bài.",
+                  "Nhắc riêng Huy nộp bù bài buổi trước.",
+                ].join("\n"),
+              ],
+              [
+                "comma-separated names with old-homework cue",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Làm đủ các bài.",
+                  "Anh, Huy bổ sung bài cũ trước buổi sau.",
+                ].join("\n"),
+              ],
+            ];
+
+            for (const [label, text] of mustBlockCases) {
+              const r = zaloRichMod.extractZaloNewHomeworkOnly(text, a06Roster);
+              assert.equal(r.ok, false, `[A06] Expected block for '${label}', got ok=true (${r.text})`);
+              assert.equal(r.ambiguous, true, `[A06] Expected ambiguous=true for '${label}'`);
+              assert.equal(r.text, "", `[A06] Blocked '${label}' must return empty extracted text`);
+            }
+
+            const mustAllowControls: Array<[string, string]> = [
+              [
+                "common words hình minh họa / an toàn / bài học / hoàn thành bài tập",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Xem kỹ hình minh họa trong bài học, đảm bảo an toàn thiết bị và hoàn thành bài tập đúng yêu cầu.",
+                  "⏰ Hạn nộp: Thứ Bảy, ngày 21/03/2026",
+                ].join("\n"),
+              ],
+              [
+                "generic parent reminder with common lowercase prose",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Ôn tập bài học và hoàn thành bài tập mới.",
+                  "Nhắc ba mẹ cho con xem hình minh họa để đảm bảo an toàn khi thực hành.",
+                ].join("\n"),
+              ],
+              [
+                "Nhắc Quý phụ huynh salutation control",
+                [
+                  "📝 NHIỆM VỤ KHI VỀ NHÀ:",
+                  "+ Làm đủ các bài tập mới.",
+                  "Nhắc Quý phụ huynh xem lại bài học tuần trước cùng con.",
+                ].join("\n"),
+              ],
+            ];
+
+            for (const [label, text] of mustAllowControls) {
+              const r = zaloRichMod.extractZaloNewHomeworkOnly(text, a06Roster);
+              assert.equal(
+                r.ok,
+                true,
+                `[A06] False positive on control '${label}': ${JSON.stringify(r)}`
+              );
+              assert.equal(r.ambiguous, false, `[A06] Control '${label}' must have ambiguous=false`);
+            }
+          }
+        );
       }
     );
 
@@ -2809,6 +2922,432 @@ async function main() {
                 priorIssueCounts: { khong_chu_y: 2, chua_btvn: 1 },
               });
               assert.equal(res.valid, true, `Positive control falsely blocked ('${phrase}'): ${res.reasons.join("; ")}`);
+            }
+          }
+        );
+
+        await sub(
+          "FIX-06.6",
+          "A03: Inserted-verb & 'phân tán' phrasing variants blocked across 3 bullets & ALL 3 generation paths + overclaim check + praise/negation/today-fault controls",
+          async () => {
+            const memCls = "VT-MEM06A03";
+            const s5Id = `${memCls}_SESS_5`;
+            const s6Id = `${memCls}_SESS_6`;
+            studentRepo.upsert({ studentId: "M6A3_S1", classId: memCls, fullName: "Trần Minh Khang", isActive: 1 });
+            classSessionRepo.upsert({ classId: memCls, className: memCls, sessionId: s5Id, sessionNumber: 5, topic: "Vòng lặp", date: "05/03/2026" });
+            classSessionRepo.upsert({ classId: memCls, className: memCls, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", date: "12/03/2026" });
+            sessionFeedbackRepo.upsert({
+              classId: memCls,
+              sessionId: s5Id,
+              studentId: "M6A3_S1",
+              attendanceStatus: "PRESENT",
+              teacherNote: "Mất tập trung (2 lần)",
+              finalText:
+                "- **Điểm mạnh của học viên:** Con hiểu ý tưởng bài tập.\n\n- **Điểm cần cải thiện:** Trong buổi học con còn **mất tập trung 2 lần**.\n\n- **Lời khuyên:** Ba mẹ nhắc con tập trung hơn.",
+              status: "VERIFIED",
+            });
+
+            const a03Variants: Array<[string, string]> = [
+              ["chưa thể tập trung", "Hôm nay con vẫn chưa thể tập trung nghe giảng."],
+              ["chưa duy trì được sự tập trung", "Con chưa duy trì được sự tập trung trong giờ học."],
+              ["chưa giữ được sự tập trung", "Hôm nay con chưa giữ được sự tập trung khi thực hành."],
+              ["bị phân tán", "Con bị phân tán khi nghe giảng."],
+            ];
+
+            // 1. Unit check across all 3 bullets
+            for (const [label, sentence] of a03Variants) {
+              const bullets = [
+                `- **Điểm mạnh của học viên:** Con hoàn thành bài tốt. ${sentence}\n\n- **Điểm cần cải thiện:** Rèn thêm tốc độ gõ phím.\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con.`,
+                `- **Điểm mạnh của học viên:** Con hoàn thành bài tốt.\n\n- **Điểm cần cải thiện:** ${sentence}\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con.`,
+                `- **Điểm mạnh của học viên:** Con hoàn thành bài tốt.\n\n- **Điểm cần cải thiện:** Rèn thêm tốc độ gõ phím.\n\n- **Lời khuyên:** Ba mẹ lưu ý nhé, ${sentence}`,
+              ];
+              for (const txt of bullets) {
+                const res = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+                  commentText: txt,
+                  todayRecordedIssues: [],
+                  todayQuickTags: ["✅ Tiếp thu tốt"],
+                  todayTeacherNote: "Con hoàn thành bài tập đúng yêu cầu.",
+                  priorIssueCategories: ["khong_chu_y"],
+                  priorIssueCounts: { khong_chu_y: 2 },
+                });
+                assert.equal(res.valid, false, `[A03] Unit failed to block '${label}': ${txt}`);
+              }
+            }
+
+            // Overclaim resolution variants must also be blocked when today has no explicit improvement note
+            for (const overclaim of [
+              "Con không còn bị phân tán khi nghe giảng.",
+              "Con đã khắc phục tình trạng chưa duy trì được sự tập trung.",
+            ]) {
+              const res = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+                commentText: `- **Điểm mạnh của học viên:** ${overclaim}\n\n- **Điểm cần cải thiện:** Rèn thêm kỹ năng kiểm tra kết quả.\n\n- **Lời khuyên:** Ba mẹ động viên con.`,
+                todayRecordedIssues: [],
+                todayQuickTags: ["✅ Tiếp thu tốt"],
+                todayTeacherNote: "Con hoàn thành bài tập đúng yêu cầu.",
+                priorIssueCategories: ["khong_chu_y"],
+                priorIssueCounts: { khong_chu_y: 2 },
+              });
+              assert.equal(res.valid, false, `[A03] Overclaim not blocked: ${overclaim}`);
+              assert.ok(res.codes.includes("MEMORY_OVERCLAIM_RESOLVED"), JSON.stringify(res));
+            }
+
+            // Positive praise, negated phrasing, and genuine today issue controls MUST remain ACCEPTED
+            for (const controlText of [
+              "- **Điểm mạnh của học viên:** Con đã tập trung rất tốt và hoàn thành bài đúng hạn.\n\n- **Điểm cần cải thiện:** Cần rèn thêm tốc độ viết lệnh.\n\n- **Lời khuyên:** Ba mẹ động viên con phát huy.",
+              "- **Điểm mạnh của học viên:** Con tập trung cao độ, không bị phân tán khi nghe giảng và luôn chú ý lắng nghe.\n\n- **Điểm cần cải thiện:** Cần kiểm tra lại cú pháp trước khi chạy.\n\n- **Lời khuyên:** Ba mẹ nhắc con ôn bài đều đặn.",
+            ]) {
+              const res = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+                commentText: controlText,
+                todayRecordedIssues: [],
+                todayQuickTags: ["✅ Tiếp thu tốt"],
+                todayTeacherNote: "Con học tốt, hoàn thành bài đầy đủ.",
+                priorIssueCategories: ["khong_chu_y"],
+                priorIssueCounts: { khong_chu_y: 2 },
+              });
+              assert.equal(res.valid, true, `[A03] Control falsely blocked: ${JSON.stringify(res)}`);
+            }
+
+            const genuineToday = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+              commentText:
+                "- **Điểm mạnh của học viên:** Con nắm được ý chính bài học.\n\n- **Điểm cần cải thiện:** Con chưa duy trì được sự tập trung trong giờ học và đôi lúc bị phân tán khi nghe giảng.\n\n- **Lời khuyên:** Ba mẹ nhắc con giữ tập trung hơn ở buổi sau.",
+              todayRecordedIssues: ["Mất tập trung"],
+              todayQuickTags: ["👀 Mất tập trung"],
+              todayTeacherNote: "Hôm nay con bị phân tán khi nghe giảng.",
+              priorIssueCategories: ["khong_chu_y"],
+              priorIssueCounts: { khong_chu_y: 2 },
+            });
+            assert.equal(genuineToday.valid, true, `[A03] Genuine today issue falsely blocked: ${JSON.stringify(genuineToday)}`);
+
+            // 2. End-to-end ALL 3 generation paths (Batch, Single, quick_fix)
+            const baselineDraft =
+              "- **Điểm mạnh của học viên:** Con hoàn thành bài tập Python tốt.\n\n- **Điểm cần cải thiện:** Cần đặt tên biến rõ hơn.\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con ôn bài.";
+            const seedDraft = (text = baselineDraft) => {
+              sessionFeedbackRepo.upsert({
+                classId: memCls,
+                sessionId: s6Id,
+                studentId: "M6A3_S1",
+                attendanceStatus: "PRESENT",
+                quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+                teacherNote: "Con hoàn thành bài tập Python đúng yêu cầu, tiếp thu tốt.",
+                finalText: text,
+                status: "DRAFT",
+              });
+            };
+
+            for (const [label, badSentence] of a03Variants) {
+              const badPayload = {
+                anonymousId: "STUDENT_01",
+                strengths: "Con hoàn thành bài tập Python đúng yêu cầu.",
+                improvements: badSentence,
+                actionPlan: "Ba mẹ đồng hành cùng con ôn bài.",
+                formattedFullComment: `- **Điểm mạnh của học viên:** Con hoàn thành bài tập Python đúng yêu cầu.\n\n- **Điểm cần cải thiện:** ${badSentence}\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con ôn bài.`,
+              };
+
+              // Batch
+              seedDraft();
+              nextGeminiResponder = () => JSON.stringify({ feedbacks: [badPayload] });
+              const bRes = await commentGenMod.CommentGenerator.generateBatchComments(
+                { classId: memCls, classCode: memCls, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", usePriorMemory: true },
+                [{ studentId: "M6A3_S1", fullName: "Trần Minh Khang", isActive: true, attendanceStatus: "PRESENT", quickTags: ["✅ Tiếp thu tốt"], quickTagsConfirmedToday: true, teacherNote: "Con hoàn thành bài tập Python đúng yêu cầu, tiếp thu tốt." }]
+              );
+              assert.equal(bRes[0].status, "FAILED", `[A03] BATCH did not reject '${label}'`);
+              assert.equal(bRes[0].memoryGuardRejected, true);
+              assert.equal(sessionFeedbackRepo.findOne(memCls, s6Id, "M6A3_S1")?.finalText, baselineDraft);
+
+              // Single regenerate
+              seedDraft();
+              nextGeminiResponder = () => JSON.stringify({ feedbacks: [badPayload] });
+              const sRes = await (
+                await generateAiPOST(
+                  makeLocalRequest("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      usePriorMemory: true,
+                      session: { classId: memCls, classCode: memCls, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", usePriorMemory: true },
+                      students: [{ studentId: "M6A3_S1", fullName: "Trần Minh Khang", isActive: true, attendanceStatus: "PRESENT", quickTags: ["✅ Tiếp thu tốt"], quickTagsConfirmedToday: true, teacherNote: "Con hoàn thành bài tập Python đúng yêu cầu, tiếp thu tốt." }],
+                    }),
+                  })
+                )
+              ).json();
+              assert.equal(sRes.data?.[0]?.status, "FAILED", `[A03] SINGLE did not reject '${label}'`);
+              assert.equal(sRes.data?.[0]?.memoryGuardRejected, true);
+              assert.equal(sessionFeedbackRepo.findOne(memCls, s6Id, "M6A3_S1")?.finalText, baselineDraft);
+
+              // quick_fix
+              const draftBeforeQf =
+                "- **Điểm mạnh của học viên:** Con hoàn thành bài tập Python đúng yêu cầu.\n\n- **Điểm cần cải thiện:** Cần ôn thêm hàm.";
+              seedDraft(draftBeforeQf);
+              const dbRow = sessionFeedbackRepo.findOne(memCls, s6Id, "M6A3_S1")!;
+              const rowVer = (() => {
+                try {
+                  return JSON.parse(dbRow.versionMetaJson || "{}").rowVer ?? 0;
+                } catch {
+                  return 0;
+                }
+              })();
+              nextGeminiResponder = () =>
+                JSON.stringify({
+                  strengths: badPayload.strengths,
+                  improvements: badPayload.improvements,
+                  actionPlan: badPayload.actionPlan,
+                  formattedFullComment: badPayload.formattedFullComment,
+                });
+              const qfRaw = await generateAiPOST(
+                makeLocalRequest("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    mode: "quick_fix",
+                    usePriorMemory: true,
+                    session: { classId: memCls, classCode: memCls, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", usePriorMemory: true },
+                    student: {
+                      studentId: "M6A3_S1",
+                      fullName: "Trần Minh Khang",
+                      isActive: true,
+                      attendanceStatus: "PRESENT",
+                      quickTags: ["✅ Tiếp thu tốt"],
+                      teacherNote: "Con hoàn thành bài tập Python đúng yêu cầu, tiếp thu tốt.",
+                      currentCommentText: draftBeforeQf,
+                      expectedRowVer: rowVer,
+                      status: "DRAFT",
+                    },
+                  }),
+                })
+              );
+              const qfJson = await qfRaw.json();
+              assert.equal(qfRaw.status, 422, `[A03] QUICK_FIX did not return 422 for '${label}'`);
+              assert.equal(qfJson.rejected, true);
+              assert.equal(sessionFeedbackRepo.findOne(memCls, s6Id, "M6A3_S1")?.finalText, draftBeforeQf);
+            }
+          }
+        );
+
+        await sub(
+          "FIX-06.7",
+          "A03: Shared Vietnamese count parser ('hai lần/một lần', '2 lượt/1 lượt', '**hai** lần', '(2 lượt)', 'mười hai lần'=12) across BOTH ends & ALL 3 generation paths + home-practice controls",
+          async () => {
+            // 1. Direct shared parser checks
+            assert.equal(qcGuardMod.parseVietnameseCountToken("1"), 1);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("**2**"), 2);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("(2)"), 2);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("một"), 1);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("hai"), 2);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("mười"), 10);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("mười hai"), 12);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("mười lăm"), 15);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("hai mươi mốt"), 21);
+            assert.equal(qcGuardMod.parseVietnameseCountToken("hai mươi chín"), 29);
+
+            // 2. Unit swaps: Vietnamese word numbers, bold, parens, and `lượt`
+            const swappedCases: Array<[string, string]> = [
+              [
+                "hai lần / một lần",
+                "- **Điểm mạnh của học viên:** Con hoàn thành phần cơ bản.\n\n- **Điểm cần cải thiện:** Trong buổi học hôm nay con còn cần chú ý thêm:\n  + Con **mất tập trung hai lần** khi nghe hướng dẫn.\n  + Con **nói chuyện riêng một lần** trong giờ thực hành.\n\n- **Lời khuyên:** Ba mẹ nhắc con giữ tập trung tốt hơn ở buổi sau.",
+              ],
+              [
+                "**hai** lần / **một** lần",
+                "- **Điểm mạnh của học viên:** Con hoàn thành phần cơ bản.\n\n- **Điểm cần cải thiện:** Trong buổi học hôm nay con còn cần chú ý thêm:\n  + Con mất tập trung **hai** lần khi nghe hướng dẫn.\n  + Con nói chuyện riêng **một** lần trong giờ thực hành.\n\n- **Lời khuyên:** Ba mẹ nhắc con giữ tập trung tốt hơn ở buổi sau.",
+              ],
+              [
+                "2 lượt / 1 lượt",
+                "- **Điểm mạnh của học viên:** Con hoàn thành phần cơ bản.\n\n- **Điểm cần cải thiện:** Trong buổi học hôm nay con còn cần chú ý thêm:\n  + Con **mất tập trung 2 lượt** khi nghe hướng dẫn.\n  + Con **nói chuyện riêng 1 lượt** trong giờ thực hành.\n\n- **Lời khuyên:** Ba mẹ nhắc con giữ tập trung tốt hơn ở buổi sau.",
+              ],
+              [
+                "(2 lượt) / (1 lượt)",
+                "- **Điểm mạnh của học viên:** Con hoàn thành phần cơ bản.\n\n- **Điểm cần cải thiện:** Trong buổi học hôm nay con còn cần chú ý thêm:\n  + Mất tập trung (2 lượt).\n  + Nói chuyện riêng (1 lượt).\n\n- **Lời khuyên:** Ba mẹ nhắc con giữ tập trung tốt hơn ở buổi sau.",
+              ],
+            ];
+            for (const [label, commentText] of swappedCases) {
+              const res = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+                commentText,
+                todayRecordedIssues: ["Mất tập trung (1 lần)", "Nói chuyện riêng (2 lần)"],
+                todayQuickTags: ["👀 Mất tập trung"],
+                todayTeacherNote: "Con mất tập trung 1 lần và nói chuyện riêng 2 lần trong giờ.",
+                priorIssueCategories: ["khong_chu_y"],
+                priorIssueCounts: { khong_chu_y: 2 },
+              });
+              assert.equal(res.valid, false, `[A03] Swapped count '${label}' MUST be rejected`);
+              assert.ok(res.codes.includes("MEMORY_PRIOR_COUNT_LEAK"), JSON.stringify(res));
+            }
+
+            // 3. Compound number boundary: "mười hai lần" MUST parse as 12 (NEVER 2!)
+            const twelveVsTwo = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+              commentText:
+                "- **Điểm mạnh của học viên:** Con hoàn thành bài cơ bản.\n\n- **Điểm cần cải thiện:** Hôm nay con mất tập trung mười hai lần trong giờ học.\n\n- **Lời khuyên:** Ba mẹ nhắc con tập trung hơn.",
+              todayRecordedIssues: ["Mất tập trung (2 lần)"],
+              todayQuickTags: ["👀 Mất tập trung"],
+              todayTeacherNote: "Con mất tập trung 2 lần.",
+            });
+            assert.equal(twelveVsTwo.valid, false, "[A03] 'mười hai lần' must parse as 12, NOT 2!");
+            assert.ok(twelveVsTwo.codes.includes("MEMORY_PRIOR_COUNT_LEAK"));
+
+            const twelveMatchesTwelve = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+              commentText:
+                "- **Điểm mạnh của học viên:** Con hoàn thành bài cơ bản.\n\n- **Điểm cần cải thiện:** Hôm nay con mất tập trung mười hai lần trong giờ học.\n\n- **Lời khuyên:** Ba mẹ nhắc con tập trung hơn.",
+              todayRecordedIssues: ["Mất tập trung (12 lần)"],
+              todayQuickTags: ["👀 Mất tập trung"],
+              todayTeacherNote: "Con mất tập trung 12 lần.",
+            });
+            assert.equal(
+              twelveMatchesTwelve.valid,
+              true,
+              `[A03] Matching 'mười hai lần' vs 12 lần must pass: ${JSON.stringify(twelveMatchesTwelve)}`
+            );
+
+            // 4. Evidence-reader symmetry (Vietnamese words & `lượt` inside teacherNote / recordedIssues)
+            const evidenceWordsValid = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+              commentText:
+                "- **Điểm mạnh của học viên:** Con chủ động ôn tập tại nhà **hai lần** mỗi tuần nên nhớ bài tốt.\n\n- **Điểm cần cải thiện:** Trong buổi học con còn mất tập trung 1 lượt và nói chuyện riêng hai lần.\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con luyện tập thêm 2 lượt/tuần và đọc lại bài 2 lần mỗi ngày nhé.",
+              todayRecordedIssues: ["Mất tập trung (một lần)", "Nói chuyện riêng (2 lượt)"],
+              todayQuickTags: ["👀 Mất tập trung"],
+              todayTeacherNote: "Con mất tập trung một lần và nói chuyện riêng hai lượt trong giờ.",
+            });
+            assert.equal(
+              evidenceWordsValid.valid,
+              true,
+              `[A03] Symmetric word/lượt evidence + home-practice frequency control falsely rejected: ${JSON.stringify(evidenceWordsValid)}`
+            );
+
+            const evidenceWordsSwapped = qcGuardMod.validateMemoryCommentAgainstTodayEvidence({
+              commentText:
+                "- **Điểm mạnh của học viên:** Con hoàn thành bài cơ bản.\n\n- **Điểm cần cải thiện:** Trong buổi học con mất tập trung 2 lượt và nói chuyện riêng 1 lần.\n\n- **Lời khuyên:** Ba mẹ nhắc con chú ý hơn.",
+              todayRecordedIssues: ["Mất tập trung (một lần)", "Nói chuyện riêng (hai lượt)"],
+              todayQuickTags: ["👀 Mất tập trung"],
+              todayTeacherNote: "Con mất tập trung một lần và nói chuyện riêng hai lượt.",
+            });
+            assert.equal(
+              evidenceWordsSwapped.valid,
+              false,
+              "[A03] Swapped output against word/lượt evidence MUST be rejected"
+            );
+
+            // 5. End-to-end ALL 3 generation paths (Batch, Single, quick_fix) for swapped word counts & `lượt`
+            const memCls2 = "VT-MEM06CNT";
+            const s5Id = `${memCls2}_SESS_5`;
+            const s6Id = `${memCls2}_SESS_6`;
+            studentRepo.upsert({ studentId: "M6C_S1", classId: memCls2, fullName: "Lê Quốc Anh", isActive: 1 });
+            classSessionRepo.upsert({ classId: memCls2, className: memCls2, sessionId: s5Id, sessionNumber: 5, topic: "Vòng lặp", date: "05/03/2026" });
+            classSessionRepo.upsert({ classId: memCls2, className: memCls2, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", date: "12/03/2026" });
+            sessionFeedbackRepo.upsert({
+              classId: memCls2,
+              sessionId: s5Id,
+              studentId: "M6C_S1",
+              attendanceStatus: "PRESENT",
+              teacherNote: "Mất tập trung (2 lần)",
+              finalText:
+                "- **Điểm mạnh của học viên:** Con hoàn thành phần cơ bản.\n\n- **Điểm cần cải thiện:** Buổi trước con mất tập trung 2 lần.\n\n- **Lời khuyên:** Ba mẹ nhắc con tập trung hơn.",
+              status: "VERIFIED",
+            });
+
+            const todayNoteCnt = "Mất tập trung (1 lần), nói chuyện riêng (2 lần).";
+            const baselineCntDraft =
+              "- **Điểm mạnh của học viên:** Con hoàn thành bài cơ bản.\n\n- **Điểm cần cải thiện:** Trong buổi học con còn cần chú ý:\n  + Mất tập trung (1 lần).\n  + Nói chuyện riêng (2 lần).\n\n- **Lời khuyên:** Ba mẹ nhắc con giữ tập trung hơn.";
+            const seedCntDraft = () => {
+              sessionFeedbackRepo.upsert({
+                classId: memCls2,
+                sessionId: s6Id,
+                studentId: "M6C_S1",
+                attendanceStatus: "PRESENT",
+                quickTagsJson: JSON.stringify(["👀 Mất tập trung"]),
+                teacherNote: todayNoteCnt,
+                finalText: baselineCntDraft,
+                status: "DRAFT",
+              });
+            };
+
+            for (const [label, badImp] of [
+              [
+                "hai lần / một lần",
+                "Trong buổi học con còn cần chú ý:\n  + Con **mất tập trung hai lần** khi nghe giảng.\n  + Con **nói chuyện riêng một lần** trong giờ.",
+              ],
+              [
+                "2 lượt / 1 lượt",
+                "Trong buổi học con còn cần chú ý:\n  + Con **mất tập trung 2 lượt** khi nghe giảng.\n  + Con **nói chuyện riêng 1 lượt** trong giờ.",
+              ],
+            ] as const) {
+              const badPayload = {
+                anonymousId: "STUDENT_01",
+                strengths: "Con hoàn thành phần cơ bản.",
+                improvements: badImp,
+                actionPlan: "Ba mẹ nhắc con luyện tập hai lần mỗi tuần.",
+                formattedFullComment: `- **Điểm mạnh của học viên:** Con hoàn thành phần cơ bản.\n\n- **Điểm cần cải thiện:** ${badImp}\n\n- **Lời khuyên:** Ba mẹ nhắc con luyện tập hai lần mỗi tuần.`,
+              };
+
+              // Batch
+              seedCntDraft();
+              nextGeminiResponder = () => JSON.stringify({ feedbacks: [badPayload] });
+              const bRes = await commentGenMod.CommentGenerator.generateBatchComments(
+                { classId: memCls2, classCode: memCls2, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", usePriorMemory: true },
+                [{ studentId: "M6C_S1", fullName: "Lê Quốc Anh", isActive: true, attendanceStatus: "PRESENT", quickTags: ["👀 Mất tập trung"], quickTagsConfirmedToday: true, teacherNote: todayNoteCnt }]
+              );
+              assert.equal(bRes[0].status, "FAILED", `[A03] BATCH did not reject count swap '${label}'`);
+              assert.equal(bRes[0].memoryGuardRejected, true);
+              assert.equal(sessionFeedbackRepo.findOne(memCls2, s6Id, "M6C_S1")?.finalText, baselineCntDraft);
+
+              // Single regenerate
+              seedCntDraft();
+              nextGeminiResponder = () => JSON.stringify({ feedbacks: [badPayload] });
+              const sRes = await (
+                await generateAiPOST(
+                  makeLocalRequest("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      usePriorMemory: true,
+                      session: { classId: memCls2, classCode: memCls2, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", usePriorMemory: true },
+                      students: [{ studentId: "M6C_S1", fullName: "Lê Quốc Anh", isActive: true, attendanceStatus: "PRESENT", quickTags: ["👀 Mất tập trung"], quickTagsConfirmedToday: true, teacherNote: todayNoteCnt }],
+                    }),
+                  })
+                )
+              ).json();
+              assert.equal(sRes.data?.[0]?.status, "FAILED", `[A03] SINGLE did not reject count swap '${label}'`);
+              assert.equal(sRes.data?.[0]?.memoryGuardRejected, true);
+              assert.equal(sessionFeedbackRepo.findOne(memCls2, s6Id, "M6C_S1")?.finalText, baselineCntDraft);
+
+              // quick_fix
+              seedCntDraft();
+              const dbRow = sessionFeedbackRepo.findOne(memCls2, s6Id, "M6C_S1")!;
+              const rowVer = (() => {
+                try {
+                  return JSON.parse(dbRow.versionMetaJson || "{}").rowVer ?? 0;
+                } catch {
+                  return 0;
+                }
+              })();
+              nextGeminiResponder = () =>
+                JSON.stringify({
+                  strengths: badPayload.strengths,
+                  improvements: badPayload.improvements,
+                  actionPlan: badPayload.actionPlan,
+                  formattedFullComment: badPayload.formattedFullComment,
+                });
+              const qfRaw = await generateAiPOST(
+                makeLocalRequest("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    mode: "quick_fix",
+                    usePriorMemory: true,
+                    session: { classId: memCls2, classCode: memCls2, sessionId: s6Id, sessionNumber: 6, topic: "Hàm Python", usePriorMemory: true },
+                    student: {
+                      studentId: "M6C_S1",
+                      fullName: "Lê Quốc Anh",
+                      isActive: true,
+                      attendanceStatus: "PRESENT",
+                      quickTags: ["👀 Mất tập trung"],
+                      teacherNote: todayNoteCnt,
+                      currentCommentText: baselineCntDraft,
+                      expectedRowVer: rowVer,
+                      status: "DRAFT",
+                    },
+                  }),
+                })
+              );
+              const qfJson = await qfRaw.json();
+              assert.equal(qfRaw.status, 422, `[A03] QUICK_FIX did not reject count swap '${label}' (HTTP ${qfRaw.status})`);
+              assert.equal(qfJson.rejected, true);
+              assert.equal(sessionFeedbackRepo.findOne(memCls2, s6Id, "M6C_S1")?.finalText, baselineCntDraft);
             }
           }
         );
@@ -3614,6 +4153,88 @@ async function main() {
               subClassMod.matchesTeacherIdentifierStrict("quang@branch-b.mindx.edu.vn", "quang@branch-b.mindx.edu.vn"),
               true
             );
+          }
+        );
+      }
+    );
+
+    // =========================================================================
+    // [A07] Clean-clone snapshot & isolated temp-dir drift detection self-check
+    // =========================================================================
+    await runFixGroup(
+      "A07",
+      "Clean-clone protected snapshot (0..N playwright-auth/*.json + substitute/verified configs) & isolated temp-dir drift detection (modify/add/remove)",
+      async (sub) => {
+        await sub(
+          "A07.1",
+          "Clean clone (0 playwright-auth/*.json) & variable session-file counts pass cleanly with present/absent breakdown",
+          () => {
+            const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-a07-clean-"));
+            try {
+              fs.mkdirSync(path.join(sandbox, ".agents", "skills", "ponytail"), { recursive: true });
+              fs.writeFileSync(path.join(sandbox, ".agents", "skills", "ponytail", "SKILL.md"), "# skill\n", "utf8");
+              const snap0 = snapshotProtectedHashes(sandbox);
+              assert.equal(snap0.size, PROTECTED_REAL_FILES.length);
+              assert.equal(snap0.get("data/config/substitute_classes.json"), null);
+              assert.equal(snap0.get("data/config/teacher_verified_classes.json"), null);
+              const res0 = compareProtectedHashSnapshots(snap0, snapshotProtectedHashes(sandbox));
+              assert.equal(res0.status, "PASS", res0.detail);
+              assert.ok(res0.detail.includes("1 present unchanged"), res0.detail);
+              assert.ok(res0.detail.includes(`${PROTECTED_REAL_FILES.length - 1} absent at both checkpoints`), res0.detail);
+
+              // Add 2 dynamic playwright-auth/*.json files (1 new + 1 overlapping with PROTECTED_REAL_FILES)
+              fs.mkdirSync(path.join(sandbox, "playwright-auth"), { recursive: true });
+              fs.writeFileSync(path.join(sandbox, "playwright-auth", "lms_token_admin.json"), '{"role":"ADMIN"}', "utf8");
+              fs.writeFileSync(path.join(sandbox, "playwright-auth", "lms_token_teacher.json"), '{"role":"TEACHER"}', "utf8");
+              const snap2 = snapshotProtectedHashes(sandbox);
+              assert.equal(snap2.size, PROTECTED_REAL_FILES.length + 1);
+              const res2 = compareProtectedHashSnapshots(snap2, snapshotProtectedHashes(sandbox));
+              assert.equal(res2.status, "PASS", res2.detail);
+              assert.ok(res2.detail.includes("3 present unchanged"), res2.detail);
+            } finally {
+              fs.rmSync(sandbox, { recursive: true, force: true });
+            }
+          }
+        );
+
+        await sub(
+          "A07.2",
+          "Isolated temp-dir drift detection catches modify (hashA -> hashB), add (MISSING -> hash), and remove (hash -> MISSING)",
+          () => {
+            const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-a07-drift-"));
+            try {
+              fs.mkdirSync(path.join(sandbox, "data", "config"), { recursive: true });
+              fs.mkdirSync(path.join(sandbox, "playwright-auth"), { recursive: true });
+              fs.writeFileSync(path.join(sandbox, "data", "config", "substitute_classes.json"), '{"v":1}', "utf8");
+              fs.writeFileSync(path.join(sandbox, "data", "config", "teacher_verified_classes.json"), '{"v":1}', "utf8");
+
+              const before = snapshotProtectedHashes(sandbox);
+
+              // Modify teacher_verified_classes.json, remove substitute_classes.json, add new playwright-auth session JSON
+              fs.writeFileSync(path.join(sandbox, "data", "config", "teacher_verified_classes.json"), '{"v":2}', "utf8");
+              fs.unlinkSync(path.join(sandbox, "data", "config", "substitute_classes.json"));
+              fs.writeFileSync(path.join(sandbox, "playwright-auth", "leaked_session.json"), '{"leaked":true}', "utf8");
+
+              const after = snapshotProtectedHashes(sandbox);
+              const res = compareProtectedHashSnapshots(before, after);
+              assert.equal(res.status, "FAIL", `Expected drift FAIL, got ${res.status}: ${res.detail}`);
+              assert.ok(
+                res.detail.includes("changed (1):") && res.detail.includes("data/config/teacher_verified_classes.json"),
+                res.detail
+              );
+              assert.ok(
+                res.detail.includes("added (1):") && res.detail.includes("playwright-auth/leaked_session.json (MISSING ->"),
+                res.detail
+              );
+              assert.ok(
+                res.detail.includes("removed (1):") &&
+                  res.detail.includes("data/config/substitute_classes.json") &&
+                  res.detail.includes("-> MISSING)"),
+                res.detail
+              );
+            } finally {
+              fs.rmSync(sandbox, { recursive: true, force: true });
+            }
           }
         );
       }

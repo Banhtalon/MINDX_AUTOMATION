@@ -1,4 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  getSubstituteClassMeta,
+  isClassOwnershipUnverifiedForActiveAccount,
+} from "@/lib/classes/substitute-classes";
 import { parseStrictPositiveIntInput } from "@/lib/playwright/teaching-project-service";
 import { TeachingReportCardSyncService } from "@/lib/playwright/teaching-report-card-sync";
 import { validateLocalRequest } from "@/lib/security/local-guard";
@@ -70,6 +74,37 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const substituteMeta = getSubstituteClassMeta(classId);
+    if (substituteMeta?.isSubstitute || substituteMeta?.isTransferredOut) {
+      return NextResponse.json(
+        {
+          success: false,
+          classId,
+          classCode: rawClassCode || classId,
+          error: substituteMeta?.isTransferredOut
+            ? `Lớp ${classId} đã chuyển giao sang giáo viên khác — khóa đồng bộ Phiếu điểm lên Teaching để tránh ghi đè dữ liệu của giáo viên mới.`
+            : "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Phiếu điểm Teaching của giáo viên chính.",
+        },
+        { status: 403 }
+      );
+    }
+
+    const ownershipCheck = isClassOwnershipUnverifiedForActiveAccount(classId);
+    if (ownershipCheck.unverified) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: ownershipCheck.reason,
+          classId,
+          classCode: rawClassCode || classId,
+          error:
+            ownershipCheck.guidance ||
+            `Tài khoản hiện tại chưa được xác minh quyền phụ trách lớp ${classId} từ MindX LMS — khóa đồng bộ Phiếu điểm lên Teaching để tránh ghi đè dữ liệu của giáo viên khác.`,
+        },
+        { status: 403 }
+      );
+    }
+
     const syncRes = await TeachingReportCardSyncService.syncReportCardToTeaching(
       classId,
       {
@@ -84,6 +119,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           success: false,
+          ...(syncRes.code ? { code: syncRes.code } : {}),
           conflict: syncRes.conflict,
           ...(syncRes.stale ? { stale: true } : {}),
           ...(syncRes.staleness ? { staleness: syncRes.staleness } : {}),

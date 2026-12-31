@@ -355,11 +355,20 @@ function hasCapitalizedPhraseMatch(text: string, phrase: string): boolean {
   return false;
 }
 
+const OLD_HOMEWORK_OR_PERSONAL_REMINDER_CUE_REGEX =
+  /(?:(?<![\p{L}\p{N}])(?:nhắc(?:\s+nhở|\s+riêng|\s+lại|\s+thêm)?|nhờ\s+(?:ba\s+mẹ|phụ\s+huynh|gia\s+đình))(?![\p{L}\p{N}])|hoàn\s+thành\s+nốt|làm\s+nốt|bổ\s+sung\s+bài|nộp\s+bù|phần\s+tuần\s+trước|tuần\s+trước|buổi\s+trước|bài\s+cũ|chưa\s+nộp|thiếu\s+bài)/iu;
+
+const REMINDER_SALUTATION_EXCLUSION_REGEX =
+  /^(?:quý\s+phụ\s+huynh|ba\s+mẹ|phụ\s+huynh|gia\s+đình|thầy\b|cô\b)/iu;
+
+const WEEKDAY_BEFORE_NAME_REGEX = /(?<![\p{L}\p{N}])(?:chủ|thứ)\s+$/iu;
+
 function detectLeakedRosterNameInLines(lines: string[], classRosterNames?: string[]): string | null {
   if (!Array.isArray(classRosterNames) || classRosterNames.length === 0) return null;
   const bodyLines = lines.slice(1);
   if (bodyLines.length === 0) return null;
   const joinedBody = bodyLines.join("\n").normalize("NFC");
+  const rosterGivenNameMap = new Map<string, string>();
 
   for (const rawName of classRosterNames) {
     const cleanFull = String(rawName || "").normalize("NFC").trim().replace(/\s+/g, " ");
@@ -404,6 +413,10 @@ function detectLeakedRosterNameInLines(lines: string[], classRosterNames?: strin
     const givenName = parts[parts.length - 1];
     const givenPattern = escapeRegexLiteral(givenName);
     if (givenName.length >= 2) {
+      const lowerGivenKey = givenName.toLocaleLowerCase("vi-VN");
+      if (!rosterGivenNameMap.has(lowerGivenKey)) {
+        rosterGivenNameMap.set(lowerGivenKey, cleanFull);
+      }
       const refGivenRe = new RegExp(
         `(?:^|[\\s,(;:\\-•+])(?:bạn|các\\s+bạn|em|bé|hs|học\\s+sinh|học\\s+viên)\\s+(${givenPattern})(?=$|[\\s,.;:)!?])`,
         "giu"
@@ -445,6 +458,91 @@ function detectLeakedRosterNameInLines(lines: string[], classRosterNames?: strin
         ) {
           return cleanFull;
         }
+      }
+    }
+  }
+
+  // 4. Reminder / old-homework single-line OR adjacent-line pair containing capitalized single-word roster given names:
+  //    (a) right after reminder/address cues (`Nhắc`/`Nhắc lại`/`Nhắc riêng`/`Nhắc nhở`/`Nhắc thêm`,
+  //        `Nhắc/Nhờ ba mẹ/phụ huynh [bạn/em]? <Name>`, `Lưu ý [riêng]? <Name>`, `Riêng <Name>`, `Còn <Name>`)
+  //    (b) >= 2 capitalized roster given names connected by `và` / `,` / `&` / `cùng` / `với` (same or adjacent line)
+  //    (c) `<CapitalizedGivenName>` directly preceding personal old-homework predicates (`chưa nộp`, `thiếu bài`,
+  //        `nộp bù`, `bổ sung bài`, `làm nốt`, `hoàn thành nốt`)
+  //    Strictly skips common lowercase Vietnamese prose ("hình minh họa", "an toàn", "bài học", "hoàn thành bài tập")
+  //    and Vietnamese weekdays ("Chủ Nhật", "Thứ Hai"...).
+  if (rosterGivenNameMap.size > 0) {
+    const windows: string[] = [];
+    for (let i = 0; i < bodyLines.length; i++) {
+      const cur = bodyLines[i].normalize("NFC");
+      windows.push(cur);
+      if (i + 1 < bodyLines.length) {
+        windows.push(`${cur}\n${bodyLines[i + 1].normalize("NFC")}`);
+      }
+    }
+
+    const sortedGivenPatterns = Array.from(rosterGivenNameMap.keys())
+      .sort((a, b) => b.length - a.length)
+      .map(escapeRegexLiteral);
+    const givenUnion = sortedGivenPatterns.join("|");
+
+    const afterCueRe = new RegExp(
+      `(?:^|[\\s,(;:\\-•+])(?:nhắc(?:\\s+nhở|\\s+riêng|\\s+lại|\\s+thêm)?(?:\\s+(?:ba\\s+mẹ|phụ\\s+huynh|gia\\s+đình))?|nhờ\\s+(?:ba\\s+mẹ|phụ\\s+huynh|gia\\s+đình)|lưu\\s+ý(?:\\s+riêng)?|riêng|còn)\\s*:?\\s+(?:(?:bạn|các\\s+bạn|em|bé|con)\\s+)?(${givenUnion})(?=$|[\\s,.;:)!?])`,
+      "giu"
+    );
+    const pairedGivenNamesRe = new RegExp(
+      `(?<![\\p{L}\\p{N}])(${givenUnion})\\s*(?:,\\s*|\\s+và\\s+|\\s*&\\s*|\\s+cùng\\s+|\\s+với\\s+)(?:(?:bạn|em|bé)\\s+)?(${givenUnion})(?![\\p{L}\\p{N}])`,
+      "giu"
+    );
+    const beforeOldHwPredicateRe = new RegExp(
+      `(?<![\\p{L}\\p{N}])(${givenUnion})(?:\\s+(?:cần|vui\\s+lòng|nhớ|sớm|hãy|cố\\s+gắng))?\\s+(?:chưa\\s+nộp|thiếu\\s+bài|nộp\\s+bù|bổ\\s+sung\\s+bài|làm\\s+nốt|hoàn\\s+thành\\s+nốt)(?![\\p{L}\\p{N}])`,
+      "giu"
+    );
+
+    const isWeekdayTokenAt = (src: string, tokenStart: number): boolean => {
+      const before = src.slice(Math.max(0, tokenStart - 8), tokenStart);
+      return WEEKDAY_BEFORE_NAME_REGEX.test(before);
+    };
+
+    for (const win of windows) {
+      if (!OLD_HOMEWORK_OR_PERSONAL_REMINDER_CUE_REGEX.test(win)) continue;
+
+      afterCueRe.lastIndex = 0;
+      let mA: RegExpExecArray | null;
+      while ((mA = afterCueRe.exec(win)) !== null) {
+        const matchedWord = mA[1];
+        if (!isWordCapitalizedVi(matchedWord)) continue;
+        const tokenStart = mA.index + mA[0].length - matchedWord.length;
+        if (isWeekdayTokenAt(win, tokenStart)) continue;
+        const fromNameSlice = win.slice(tokenStart);
+        if (REMINDER_SALUTATION_EXCLUSION_REGEX.test(fromNameSlice)) continue;
+        const ownerFull = rosterGivenNameMap.get(matchedWord.toLocaleLowerCase("vi-VN"));
+        if (ownerFull) return ownerFull;
+      }
+
+      pairedGivenNamesRe.lastIndex = 0;
+      let mB: RegExpExecArray | null;
+      while ((mB = pairedGivenNamesRe.exec(win)) !== null) {
+        const firstWord = mB[1];
+        const secondWord = mB[2];
+        if (!isWordCapitalizedVi(firstWord) || !isWordCapitalizedVi(secondWord)) continue;
+        if (isWeekdayTokenAt(win, mB.index)) continue;
+        const firstLower = firstWord.toLocaleLowerCase("vi-VN");
+        const secondLower = secondWord.toLocaleLowerCase("vi-VN");
+        if (firstLower === secondLower) continue;
+        const ownerFull = rosterGivenNameMap.get(firstLower);
+        if (ownerFull) return ownerFull;
+      }
+
+      beforeOldHwPredicateRe.lastIndex = 0;
+      let mC: RegExpExecArray | null;
+      while ((mC = beforeOldHwPredicateRe.exec(win)) !== null) {
+        const matchedWord = mC[1];
+        if (!isWordCapitalizedVi(matchedWord)) continue;
+        if (isWeekdayTokenAt(win, mC.index)) continue;
+        const fromNameSlice = win.slice(mC.index);
+        if (REMINDER_SALUTATION_EXCLUSION_REGEX.test(fromNameSlice)) continue;
+        const ownerFull = rosterGivenNameMap.get(matchedWord.toLocaleLowerCase("vi-VN"));
+        if (ownerFull) return ownerFull;
       }
     }
   }

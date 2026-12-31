@@ -69,6 +69,7 @@ import {
   stripExistingCheckpointHeaderLine,
   type CheckpointStudentData,
 } from "../checkpoint/checkpoint-competency";
+import { getCheckpointStageFromSessionNumber } from "../checkpoint/checkpoint-column-resolver";
 import { extractCheckpointSubmissionScoresForClass } from "../checkpoint/checkpoint-history-loader";
 import {
   CLASSROOM_ISSUE_ITEMS,
@@ -83,7 +84,11 @@ import {
   extractRecordedIssuesForPrompt,
   scrubPeerNamesAndContacts,
 } from "../gemini/comment-generator";
-import { parseThreeBulletComment } from "./comment-qc-guard";
+import {
+  MEMORY_DISCIPLINE_BLEED_RULES,
+  extractAllIssueCounts,
+  parseThreeBulletComment,
+} from "./comment-qc-guard";
 import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
 
 export const PROGRESS_AI_TEMPLATE_VERSION = "v1";
@@ -638,9 +643,9 @@ function normalizeExplicitAttendance(
 }
 
 function parseIssueCountFromText(raw: string): number {
-  const m = String(raw || "").match(/(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/i);
-  if (!m) return 1;
-  const n = Number(m[1] ?? m[2]);
+  const counts = extractAllIssueCounts(String(raw || ""));
+  if (counts.length === 0) return 1;
+  const n = counts[0];
   return Number.isInteger(n) && n >= 1 ? Math.min(99, n) : 1;
 }
 
@@ -648,8 +653,8 @@ function classifyCanonicalIssueKey(rawIssueText: string): { key: string; label: 
   const cleaned = String(rawIssueText || "")
     .normalize("NFC")
     .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/\(\s*\d+\s*lần\s*\)/gi, "")
-    .replace(/(?<![\d.,])\b\d+\s*lần\b/gi, "")
+    .replace(/\(\s*\d+\s*(?:lần|lượt)\s*\)/gi, "")
+    .replace(/(?<![\d.,])\b\d+\s*(?:lần|lượt)\b/gi, "")
     .replace(/^\s*[+•-]\s*/, "")
     .replace(/[:.\s]+$/, "")
     .trim();
@@ -659,6 +664,14 @@ function classifyCanonicalIssueKey(rawIssueText: string): { key: string; label: 
       return {
         key: rule.key,
         label: CANONICAL_ISSUE_LABELS[rule.key] || cleaned,
+      };
+    }
+  }
+  for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
+    if (rule.matchRegex.test(cleaned)) {
+      return {
+        key: rule.id,
+        label: CANONICAL_ISSUE_LABELS[rule.id] || cleaned,
       };
     }
   }
@@ -856,6 +869,11 @@ function extractScopedCodingBtvn(params: {
   }> = [];
 
   const excludedSubmissionIds = new Set<string>();
+  const cpColIds = new Set<string>();
+  const cpLessonIds = new Set<string>();
+  const allMatrixLessonIds = new Set<string>();
+  const btvnColLessonByColId = new Map<string, string>();
+  const btvnLessonCountBySession = new Map<number, Map<string, number>>();
   const matrixBtvnColCountBySession = new Map<number, number>();
   const matrixCheckpointSessions = new Set<number>();
   const unresolvedMatrixColsBySession = new Map<
@@ -881,9 +899,10 @@ function extractScopedCodingBtvn(params: {
         );
       });
 
-      const cpColIds = new Set<string>();
       for (const col of matrix.columns) {
         const colId = String(col?.columnId || "").trim();
+        const colLessonId = String(col?.lessonId || "").trim();
+        if (colLessonId) allMatrixLessonIds.add(colLessonId);
         const isCpCol =
           isDedicatedCheckpointLessonPure({
             title: col?.title,
@@ -896,6 +915,7 @@ function extractScopedCodingBtvn(params: {
           }) !== null;
         if (isCpCol) {
           if (colId) cpColIds.add(colId);
+          if (colLessonId) cpLessonIds.add(colLessonId);
           const cpSess = Math.trunc(Number(col?.sessionNumber || 0));
           if (cpSess >= 1 && cpSess <= 14) matrixCheckpointSessions.add(cpSess);
         }
@@ -917,6 +937,16 @@ function extractScopedCodingBtvn(params: {
 
         const sNum = Math.trunc(Number(col?.sessionNumber || 0));
         if (!scopedSessionSet.has(sNum)) continue;
+
+        const colLessonId =
+          typeof col?.lessonId === "string" ? col.lessonId.trim() : "";
+        btvnColLessonByColId.set(colId, colLessonId);
+        if (colLessonId) {
+          const sessLessonMap =
+            btvnLessonCountBySession.get(sNum) || new Map<string, number>();
+          sessLessonMap.set(colLessonId, (sessLessonMap.get(colLessonId) || 0) + 1);
+          btvnLessonCountBySession.set(sNum, sessLessonMap);
+        }
 
         matrixBtvnColCountBySession.set(
           sNum,
@@ -940,8 +970,7 @@ function extractScopedCodingBtvn(params: {
           list.push({
             columnId: colId,
             title: colTitle,
-            lessonId:
-              typeof col?.lessonId === "string" ? col.lessonId.trim() : undefined,
+            lessonId: colLessonId || undefined,
           });
           unresolvedMatrixColsBySession.set(sNum, list);
           continue;
@@ -990,10 +1019,18 @@ function extractScopedCodingBtvn(params: {
     // ignore stripped env
   }
 
-  // 2. Load Fallback source A: homework_submissions (filtered against excluded/checkpoint submissionIds)
+  // Covers BOTH missing-row AND missing-entire-matrix on Checkpoint sessions (e.g. Coding B5/B9)
+  const isPotentialCheckpointSession = (sNum: number): boolean =>
+    matrixCheckpointSessions.has(sNum) ||
+    getCheckpointStageFromSessionNumber(classId, sNum) !== null;
+
+  // 2. Load Fallback source A: homework_submissions (filtered against excluded/checkpoint submissions)
   interface HwFallbackRow {
     submissionId: string;
     sessionNumber: number;
+    lmsColumnId: string | null;
+    lmsLessonId: string | null;
+    lessonKind: "CHECKPOINT" | "HOMEWORK" | null;
     status: ProgressBtvnStatus;
     score: number | null;
     maxScore: number;
@@ -1005,7 +1042,7 @@ function extractScopedCodingBtvn(params: {
       const altId = lmsStudentId && lmsStudentId !== studentId ? lmsStudentId : "";
       const hwRows = (db as any)
         .prepare(
-          `SELECT submissionId, sessionId, originalFileName, decision, calculatedScore, teacherOverrideScore, status, lmsSubmissionStatus
+          `SELECT submissionId, sessionId, originalFileName, decision, calculatedScore, teacherOverrideScore, status, lmsSubmissionStatus, lmsColumnId, lmsLessonId, lessonKind
            FROM homework_submissions
            WHERE classId = ? AND (studentId = ? OR (? <> '' AND studentId = ?))
            ORDER BY id DESC`
@@ -1019,6 +1056,9 @@ function extractScopedCodingBtvn(params: {
         teacherOverrideScore?: number | null;
         status?: string;
         lmsSubmissionStatus?: string | null;
+        lmsColumnId?: string | null;
+        lmsLessonId?: string | null;
+        lessonKind?: string | null;
       }>;
 
       for (const row of hwRows) {
@@ -1028,18 +1068,35 @@ function extractScopedCodingBtvn(params: {
         const subId = String(row.submissionId || "").trim();
         if (subId && excludedSubmissionIds.has(subId)) continue;
 
-        // Exclude submissions clearly tied to Checkpoint lessons
+        const rowColId = String(row.lmsColumnId || "").trim() || null;
+        const rowLessonId = String(row.lmsLessonId || "").trim() || null;
+        const rawKindUpper = String(row.lessonKind || "").trim().toUpperCase();
+        const rowLessonKind: "CHECKPOINT" | "HOMEWORK" | null =
+          rawKindUpper === "CHECKPOINT"
+            ? "CHECKPOINT"
+            : rawKindUpper === "HOMEWORK"
+              ? "HOMEWORK"
+              : null;
+
+        // Strictly reject any Checkpoint-linked row by kind, columnId, lessonId, or filename/submissionId.
+        // Only allow a row whose `lmsLessonId` collides with a CP `lessonId` if it ALSO carries an
+        // exact known BTVN `lmsColumnId` whose own matrix `lessonId` matches (shared lessonId edge case).
+        if (rowLessonKind === "CHECKPOINT") continue;
+        if (rowColId && cpColIds.has(rowColId)) continue;
+        if (rowLessonId && cpLessonIds.has(rowLessonId)) {
+          const matchesKnownBtvnColWithSharedLesson = Boolean(
+            rowColId &&
+              btvnColLessonByColId.has(rowColId) &&
+              btvnColLessonByColId.get(rowColId) === rowLessonId
+          );
+          if (!matchesKnownBtvnColWithSharedLesson) continue;
+        }
+
+        // Exclude submissions clearly tied to Checkpoint lessons by filename or submissionId
         const fileName = String(row.originalFileName || "").trim();
         if (
           isDedicatedCheckpointLessonPure({ title: fileName || subId }) ||
           resolveCheckpointColumnStagePure({ id: subId, title: fileName }) !== null
-        ) {
-          continue;
-        }
-        // If matrix has ONLY a Checkpoint column on this session (0 BTVN columns), skip BTVN fallback
-        if (
-          matrixCheckpointSessions.has(sNum) &&
-          !matrixBtvnColCountBySession.has(sNum)
         ) {
           continue;
         }
@@ -1076,6 +1133,9 @@ function extractScopedCodingBtvn(params: {
         list.push({
           submissionId: subId,
           sessionNumber: sNum,
+          lmsColumnId: rowColId,
+          lmsLessonId: rowLessonId,
+          lessonKind: rowLessonKind,
           status,
           score,
           maxScore: 100,
@@ -1268,69 +1328,155 @@ function extractScopedCodingBtvn(params: {
     // ignore malformed snapshot
   }
 
-  // 4. Resolve missing-row / missing-cell matrix columns safely via fallback or UNKNOWN
+  // 4. Resolve missing-row / missing-cell matrix columns safely via prioritized linkage or UNKNOWN
   const usedRcIndicesBySession = new Map<number, Set<number>>();
+  const hasNoColLessonConflict = (
+    row: HwFallbackRow,
+    col: { columnId: string; lessonId?: string }
+  ): boolean => {
+    if (row.lmsColumnId && row.lmsColumnId !== col.columnId) return false;
+    if (row.lmsLessonId && col.lessonId && row.lmsLessonId !== col.lessonId) return false;
+    if (row.lmsLessonId && !col.lessonId && allMatrixLessonIds.has(row.lmsLessonId)) return false;
+    return true;
+  };
+
   for (const [sNum, unresolvedCols] of unresolvedMatrixColsBySession.entries()) {
     const totalMatrixCols = matrixBtvnColCountBySession.get(sNum) || unresolvedCols.length;
     const hwList = hwCandidatesBySession.get(sNum) || [];
     const rcList = rcCandidatesBySession.get(sNum) || [];
+    const usedHw = new Set<number>();
     const usedRc = usedRcIndicesBySession.get(sNum) || new Set<number>();
     usedRcIndicesBySession.set(sNum, usedRc);
+    const sessLessonCounts = btvnLessonCountBySession.get(sNum) || new Map<string, number>();
 
-    if (totalMatrixCols === 1 && unresolvedCols.length === 1) {
-      const col = unresolvedCols[0];
-      if (hwList.length > 0) {
-        const picked = hwList[0];
-        items.push({
-          sessionNumber: sNum,
+    const resolvedByColIdx = new Map<
+      number,
+      {
+        status: ProgressBtvnStatus;
+        score: number | null;
+        maxScore: number;
+        title?: string;
+      }
+    >();
+
+    // Priority 1: Exact `lmsColumnId === col.columnId` (with no conflicting `lmsLessonId`)
+    for (let cIdx = 0; cIdx < unresolvedCols.length; cIdx++) {
+      const col = unresolvedCols[cIdx];
+      const hwIdx = hwList.findIndex(
+        (row, idx) =>
+          !usedHw.has(idx) &&
+          row.lmsColumnId === col.columnId &&
+          hasNoColLessonConflict(row, col)
+      );
+      if (hwIdx >= 0) {
+        usedHw.add(hwIdx);
+        const picked = hwList[hwIdx];
+        resolvedByColIdx.set(cIdx, {
           status: picked.status,
           score: picked.score,
           maxScore: picked.maxScore,
           title: col.title,
         });
-        continue;
       }
-      if (rcList.length === 1) {
-        const picked = rcList[0];
-        usedRc.add(0);
-        items.push({
-          sessionNumber: sNum,
-          status: picked.status,
-          score: picked.score,
-          maxScore: picked.maxScore,
-          title: col.title || picked.title,
-        });
-        continue;
-      }
-      // No fallback available -> explicitly mark UNKNOWN (NEVER NOT_SUBMITTED!)
-      items.push({
-        sessionNumber: sNum,
-        status: "UNKNOWN",
-        score: null,
-        maxScore: 100,
-        title: col.title,
-      });
-      continue;
     }
 
-    // Multiple BTVN columns (>= 2) in the same session:
-    // NEVER duplicate a score across columns! Only match by exact columnId in report card snapshot;
-    // any column that cannot be unambiguously mapped MUST be marked UNKNOWN.
-    for (const col of unresolvedCols) {
-      const rcIdx = rcList.findIndex(
-        (r, idx) => !usedRc.has(idx) && r.columnId && r.columnId === col.columnId
+    // Priority 2: Unique `lmsLessonId === col.lessonId` (no conflicting `lmsColumnId`,
+    // exactly 1 BTVN col in this session owns `col.lessonId`, and `col.lessonId` is not a CP lesson)
+    for (let cIdx = 0; cIdx < unresolvedCols.length; cIdx++) {
+      if (resolvedByColIdx.has(cIdx)) continue;
+      const col = unresolvedCols[cIdx];
+      if (
+        !col.lessonId ||
+        cpLessonIds.has(col.lessonId) ||
+        (sessLessonCounts.get(col.lessonId) || 0) !== 1
+      ) {
+        continue;
+      }
+      const hwIdx = hwList.findIndex(
+        (row, idx) =>
+          !usedHw.has(idx) &&
+          !row.lmsColumnId &&
+          row.lmsLessonId === col.lessonId &&
+          row.lessonKind !== "CHECKPOINT"
       );
-      if (rcIdx >= 0) {
-        usedRc.add(rcIdx);
-        const picked = rcList[rcIdx];
-        items.push({
-          sessionNumber: sNum,
+      if (hwIdx >= 0) {
+        usedHw.add(hwIdx);
+        const picked = hwList[hwIdx];
+        resolvedByColIdx.set(cIdx, {
           status: picked.status,
           score: picked.score,
           maxScore: picked.maxScore,
-          title: col.title || picked.title,
+          title: col.title,
+        });
+      }
+    }
+
+    // Priority 3: Single-BTVN-column fallback & Report Card snapshot fallback
+    if (totalMatrixCols === 1 && unresolvedCols.length === 1) {
+      if (!resolvedByColIdx.has(0)) {
+        const col = unresolvedCols[0];
+        const potentialCp = isPotentialCheckpointSession(sNum);
+        const hwIdx = hwList.findIndex(
+          (row, idx) =>
+            !usedHw.has(idx) &&
+            hasNoColLessonConflict(row, col) &&
+            (!potentialCp || row.lessonKind === "HOMEWORK")
+        );
+        if (hwIdx >= 0) {
+          usedHw.add(hwIdx);
+          const picked = hwList[hwIdx];
+          resolvedByColIdx.set(0, {
+            status: picked.status,
+            score: picked.score,
+            maxScore: picked.maxScore,
+            title: col.title,
+          });
+        } else if (rcList.length === 1 && !usedRc.has(0)) {
+          usedRc.add(0);
+          const picked = rcList[0];
+          resolvedByColIdx.set(0, {
+            status: picked.status,
+            score: picked.score,
+            maxScore: picked.maxScore,
+            title: col.title || picked.title,
+          });
+        }
+      }
+    } else {
+      // Multiple BTVN columns (>= 2) in the same session: never duplicate a score across columns;
+      // remaining unresolved columns may still match exact `columnId` in report card snapshot.
+      for (let cIdx = 0; cIdx < unresolvedCols.length; cIdx++) {
+        if (resolvedByColIdx.has(cIdx)) continue;
+        const col = unresolvedCols[cIdx];
+        const rcIdx = rcList.findIndex(
+          (r, idx) => !usedRc.has(idx) && r.columnId && r.columnId === col.columnId
+        );
+        if (rcIdx >= 0) {
+          usedRc.add(rcIdx);
+          const picked = rcList[rcIdx];
+          resolvedByColIdx.set(cIdx, {
+            status: picked.status,
+            score: picked.score,
+            maxScore: picked.maxScore,
+            title: col.title || picked.title,
+          });
+        }
+      }
+    }
+
+    for (let cIdx = 0; cIdx < unresolvedCols.length; cIdx++) {
+      const col = unresolvedCols[cIdx];
+      const resolved = resolvedByColIdx.get(cIdx);
+      if (resolved) {
+        items.push({
+          sessionNumber: sNum,
+          status: resolved.status,
+          score: resolved.score,
+          maxScore: resolved.maxScore,
+          title: resolved.title,
         });
       } else {
+        // Unmapped column -> explicitly mark UNKNOWN (NEVER NOT_SUBMITTED and NEVER guess CP!)
         items.push({
           sessionNumber: sNum,
           status: "UNKNOWN",
@@ -1342,12 +1488,23 @@ function extractScopedCodingBtvn(params: {
     }
   }
 
-  // 5. Sessions with NO BTVN columns in score_matrix_cache: fallback to homework_submissions / class_report_cards
+  // 5. Sessions with NO BTVN columns in score_matrix_cache (including missing entire matrix):
+  // On potential Checkpoint sessions (e.g. Coding B5/B9), ONLY accept rows explicitly labeled
+  // `lessonKind === "HOMEWORK"` — never guess unlabeled legacy rows and never fabricate BTVN
+  // for a checkpoint-only session.
   for (const sNum of scopedSessionSet) {
     if (matrixBtvnColCountBySession.has(sNum)) continue;
-    const hwList = hwCandidatesBySession.get(sNum);
-    if (hwList && hwList.length > 0) {
-      const picked = hwList[0];
+    const hwList = hwCandidatesBySession.get(sNum) || [];
+    const eligibleHw = isPotentialCheckpointSession(sNum)
+      ? hwList.filter(
+          (row) =>
+            row.lessonKind === "HOMEWORK" &&
+            !(row.lmsColumnId && cpColIds.has(row.lmsColumnId)) &&
+            !(row.lmsLessonId && cpLessonIds.has(row.lmsLessonId))
+        )
+      : hwList;
+    if (eligibleHw.length > 0) {
+      const picked = eligibleHw[0];
       items.push({
         sessionNumber: sNum,
         status: picked.status,
@@ -1781,16 +1938,20 @@ export function buildStudentProgressProfile(
   const allClassFeedbacks = sessionFeedbackRepo.findByClass(classId) || [];
   const studentFeedbackByNum = new Map<number, SessionFeedbackRecord>();
   const sessionsWithClassFeedbackActivity = new Set<number>();
+  const sessionsWithConfirmedFeedbackActivity = new Set<number>();
 
   for (const fb of allClassFeedbacks) {
     const num = parseSessionNumberSafe(fb.sessionId, sessNumBySessionId.get(fb.sessionId));
     if (num < 1 || num > 14) continue;
-    if (
-      normalizeExplicitAttendance(fb.attendanceStatus) !== null ||
+    const hasExplicitFbAtt = normalizeExplicitAttendance(fb.attendanceStatus) !== null;
+    const hasFbText =
       String(fb.finalText || "").trim() !== "" ||
-      String(fb.teacherNote || "").trim() !== ""
-    ) {
+      String(fb.teacherNote || "").trim() !== "";
+    if (hasExplicitFbAtt || hasFbText) {
       sessionsWithClassFeedbackActivity.add(num);
+    }
+    if (hasExplicitFbAtt || (isVerifiedOrApprovedStatus(fb.status) && hasFbText)) {
+      sessionsWithConfirmedFeedbackActivity.add(num);
     }
     if (fb.studentId === studentId && scopedSessionSet.has(num)) {
       studentFeedbackByNum.set(num, fb);
@@ -1868,6 +2029,7 @@ export function buildStudentProgressProfile(
 
   const timeline: StudentProgressTimelineItem[] = [];
   const verifiedCommentBySession = new Map<number, string>();
+  const startedDateSessions = new Set<number>();
 
   let presentCount = 0;
   let lateCount = 0;
@@ -1926,6 +2088,16 @@ export function buildStudentProgressProfile(
     const dateStr = String(dbSess?.date || dbSess?.scheduledDate || "").trim();
     const dateMs = parseDateEndOfDayMsSafe(dbSess?.date || "");
     const scheduledMs = parseDateEndOfDayMsSafe(dbSess?.scheduledDate || "");
+    const isExplicitlyFutureSession =
+      (dateMs !== null && dateMs > todayEndMs) ||
+      (dateMs === null && scheduledMs !== null && scheduledMs > todayEndMs);
+    const hasStartedDate =
+      isClassFinished ||
+      (dateMs !== null && dateMs <= todayEndMs) ||
+      (dateMs === null && scheduledMs !== null && scheduledMs <= todayEndMs);
+    if (hasStartedDate) {
+      startedDateSessions.add(sNum);
+    }
 
     // Determine honest 5-state attendance
     const logAtt = normalizeExplicitAttendance(log?.attendanceStatus);
@@ -1945,15 +2117,22 @@ export function buildStudentProgressProfile(
     } else if (fbAtt) {
       attendanceStatus = fbAtt;
     } else {
+      // Unapproved DRAFT/WAITING_APPROVAL feedback without explicit attendance MUST NOT
+      // flip an explicitly future-dated session (> todayEndMs) from NOT_STARTED to UNKNOWN.
+      const isFbConfirmed = isVerifiedOrApprovedStatus(fb?.status);
       const hasStudentActivity =
-        Boolean(String(fb?.finalText || "").trim()) ||
-        Boolean(String(fb?.teacherNote || "").trim()) ||
+        ((!isExplicitlyFutureSession || isFbConfirmed) &&
+          (Boolean(String(fb?.finalText || "").trim()) ||
+            Boolean(String(fb?.teacherNote || "").trim()))) ||
         (sNum === 14 && Boolean(session14Eval));
+      const hasClassFeedbackActivity = isExplicitlyFutureSession
+        ? sessionsWithConfirmedFeedbackActivity.has(sNum)
+        : sessionsWithClassFeedbackActivity.has(sNum);
       const hasSessionStarted =
         isClassFinished ||
         hasStudentActivity ||
         sessionsWithClassLogActivity.has(sNum) ||
-        sessionsWithClassFeedbackActivity.has(sNum) ||
+        hasClassFeedbackActivity ||
         (Boolean(String(dbSess?.date || "").trim()) &&
           (dateMs === null || dateMs <= todayEndMs)) ||
         (scheduledMs !== null && scheduledMs <= todayEndMs);
@@ -2149,7 +2328,25 @@ export function buildStudentProgressProfile(
     }
     if (item.stars > 0 || item.medals > 0) return true;
     if (item.issues.length > 0) return true;
-    if (item.btvn && item.btvn.status !== "UNKNOWN") return true;
+    if (item.btvn) {
+      if (
+        item.btvn.status === "GRADED" ||
+        item.btvn.status === "SUBMITTED_UNGRADED" ||
+        item.btvn.status === "REDO"
+      ) {
+        return true;
+      }
+      // Count NOT_SUBMITTED as real learning evidence ONLY when the session has confirmed
+      // attendance (already returned true above) or an explicitly started (<= todayEndMs) date
+      // — NEVER on future/unstarted UNKNOWN or NOT_STARTED sessions.
+      if (
+        item.btvn.status === "NOT_SUBMITTED" &&
+        item.attendanceStatus !== "NOT_STARTED" &&
+        startedDateSessions.has(item.sessionNumber)
+      ) {
+        return true;
+      }
+    }
     if (
       item.checkpoint &&
       (item.checkpoint.theoryScore !== null ||
@@ -2358,23 +2555,30 @@ export function buildPriorMemoryForSessionAi(
 
       for (const clause of clauses) {
         if (NEGATED_OR_PRAISE_CLAUSE_RE.test(clause)) continue;
-        const clauseNoScheduleFreq = clause.replace(
-          /\b\d+\s*lần\s*(?:\/|mỗi\s+|trên\s+)(?:tuần|ngày|tháng|buổi)\b/gi,
-          ""
-        );
-        const matchedRules = ISSUE_CLASSIFY_RULES.filter((rule) =>
-          rule.re.test(clauseNoScheduleFreq)
-        );
-        for (const rule of matchedRules) {
+        const matchedRuleEntries: Array<{ key: string; re: RegExp }> = [];
+        const seenMatchedKeys = new Set<string>();
+        for (const rule of ISSUE_CLASSIFY_RULES) {
+          if (rule.re.test(clause) && !seenMatchedKeys.has(rule.key)) {
+            seenMatchedKeys.add(rule.key);
+            matchedRuleEntries.push(rule);
+          }
+        }
+        for (const rule of MEMORY_DISCIPLINE_BLEED_RULES) {
+          if (rule.matchRegex.test(clause) && !seenMatchedKeys.has(rule.id)) {
+            seenMatchedKeys.add(rule.id);
+            matchedRuleEntries.push({ key: rule.id, re: rule.matchRegex });
+          }
+        }
+        for (const rule of matchedRuleEntries) {
           let parsedCnt = 1;
-          if (matchedRules.length === 1) {
-            parsedCnt = parseIssueCountFromText(clauseNoScheduleFreq);
+          if (matchedRuleEntries.length === 1) {
+            parsedCnt = parseIssueCountFromText(clause);
           } else {
-            const matchObj = rule.re.exec(clauseNoScheduleFreq);
+            const matchObj = rule.re.exec(clause);
             if (matchObj && typeof matchObj.index === "number") {
-              const localWindow = clauseNoScheduleFreq.slice(
+              const localWindow = clause.slice(
                 Math.max(0, matchObj.index - 12),
-                Math.min(clauseNoScheduleFreq.length, matchObj.index + matchObj[0].length + 28)
+                Math.min(clause.length, matchObj.index + matchObj[0].length + 32)
               );
               parsedCnt = parseIssueCountFromText(localWindow);
             }

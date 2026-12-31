@@ -80,6 +80,8 @@ export const PROTECTED_REAL_FILES = [
   "data/running_classes.json",
   "data/config/lms_class_ids.json",
   "data/config/grading_rubrics.json",
+  "data/config/substitute_classes.json",
+  "data/config/teacher_verified_classes.json",
   "playwright-auth/lms_token_admin.json",
   ".agents/skills/ponytail/SKILL.md",
 ];
@@ -636,25 +638,55 @@ export function compareProtectedHashSnapshots(
   beforeHashes: Map<string, string | null>,
   afterHashes: Map<string, string | null>
 ): GateCheckResult {
-  const allTrackedRel = new Set<string>([...beforeHashes.keys(), ...afterHashes.keys()]);
-  const drifted: string[] = [];
+  const allTrackedRel = Array.from(
+    new Set<string>([...beforeHashes.keys(), ...afterHashes.keys()])
+  ).sort();
+  let presentCount = 0;
+  let absentCount = 0;
+  const added: string[] = [];
+  const removed: string[] = [];
+  const changed: string[] = [];
+
   for (const rel of allTrackedRel) {
     const before = beforeHashes.get(rel) ?? null;
     const after = afterHashes.get(rel) ?? null;
-    if (before !== after) {
-      drifted.push(
-        `${rel} (${before?.slice(0, 10) || "MISSING"} -> ${after?.slice(0, 10) || "MISSING"})`
-      );
+    if (before === null && after === null) {
+      absentCount++;
+      continue;
+    }
+    if (before !== null && after !== null && before === after) {
+      presentCount++;
+      continue;
+    }
+    if (before === null && after !== null) {
+      added.push(`${rel} (MISSING -> ${after.slice(0, 10)})`);
+    } else if (before !== null && after === null) {
+      removed.push(`${rel} (${before.slice(0, 10)} -> MISSING)`);
+    } else {
+      changed.push(`${rel} (${before!.slice(0, 10)} -> ${after!.slice(0, 10)})`);
     }
   }
+
+  const totalDrifted = added.length + removed.length + changed.length;
+  if (totalDrifted === 0) {
+    return {
+      id: "GATE-05",
+      name: "Protected Real-Data SHA-256 Integrity",
+      status: "PASS",
+      detail: `100% SHA-256 preserved across ${allTrackedRel.length} tracked protected paths (${presentCount} present unchanged, ${absentCount} absent at both checkpoints; includes SQLite -wal/-shm, substitute/verified configs, and playwright-auth/*.json).`,
+    };
+  }
+
+  const driftParts: string[] = [];
+  if (changed.length > 0) driftParts.push(`changed (${changed.length}): ${changed.join(", ")}`);
+  if (added.length > 0) driftParts.push(`added (${added.length}): ${added.join(", ")}`);
+  if (removed.length > 0) driftParts.push(`removed (${removed.length}): ${removed.join(", ")}`);
+
   return {
     id: "GATE-05",
     name: "Protected Real-Data SHA-256 Integrity",
-    status: drifted.length === 0 ? "PASS" : "FAIL",
-    detail:
-      drifted.length === 0
-        ? `100% SHA-256 preserved across ${allTrackedRel.size} protected real files (including SQLite -wal/-shm and all playwright-auth/*.json).`
-        : `SHA-256 drift detected during verification: ${drifted.join(", ")}`,
+    status: "FAIL",
+    detail: `SHA-256 drift detected (${presentCount} present unchanged, ${absentCount} absent unchanged; ${driftParts.join(" | ")})`,
   };
 }
 

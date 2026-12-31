@@ -43,6 +43,8 @@ import { isValidLmsClassObjectId } from "../lms/lms-class-url";
 import { normalizeVietnameseName } from "../utils/vietnamese-match";
 import {
   classifySubmissionAttachments,
+  isDedicatedCheckpointColumn,
+  resolveCheckpointColumnStage,
   resolveTargetMatrixColumn,
   stripMindxUploadTimestampPrefix,
 } from "../checkpoint/checkpoint-column-resolver";
@@ -461,6 +463,13 @@ export class SubmissionDownloader {
       }
 
       const lessonId = String(targetColumn.lessonId || targetColumn.columnId);
+      // Derive lessonKind strictly from `targetColumn` itself (NOT blindly from `options.lessonKind`,
+      // since an explicit `options.lessonId` takes precedence in `resolveTargetMatrixColumn`).
+      const resolvedLessonKind: "CHECKPOINT" | "HOMEWORK" =
+        isDedicatedCheckpointColumn(targetColumn) ||
+        resolveCheckpointColumnStage(targetColumn) !== null
+          ? "CHECKPOINT"
+          : "HOMEWORK";
 
       // 3. Filter all valid submissions in the lesson (skipping NOT_SUBMITTED / absent students)
       const candidates: Array<{
@@ -779,6 +788,9 @@ export class SubmissionDownloader {
                 lmsSubmittedAt: cand.lmsSubmittedAt,
                 lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
                 lmsSubmissionStatus: cand.lmsSubmissionStatus,
+                lmsColumnId: targetColumn.columnId,
+                lmsLessonId: lessonId,
+                lessonKind: resolvedLessonKind,
               });
               return {
                 originalFileName: nextOriginalFileName,
@@ -1037,6 +1049,9 @@ export class SubmissionDownloader {
               lmsSubmittedAt: cand.lmsSubmittedAt,
               lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
               lmsSubmissionStatus: cand.lmsSubmissionStatus,
+              lmsColumnId: targetColumn.columnId,
+              lmsLessonId: lessonId,
+              lessonKind: resolvedLessonKind,
             });
           });
 

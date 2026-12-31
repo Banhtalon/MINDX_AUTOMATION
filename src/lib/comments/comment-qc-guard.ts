@@ -727,25 +727,179 @@ function classifyAllIssueCategories(text: string): string[] {
   return ids;
 }
 
-function parseIssueCount(text: string): number | null {
-  const m = String(text || "").match(/(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/i);
-  if (!m) return null;
-  const n = Number(m[1] ?? m[2]);
-  return Number.isInteger(n) && n >= 1 ? n : null;
+const VI_SINGLE_NUMBER_WORDS: Readonly<Record<string, number>> = {
+  một: 1,
+  mốt: 1,
+  hai: 2,
+  ba: 3,
+  bốn: 4,
+  tư: 4,
+  năm: 5,
+  lăm: 5,
+  sáu: 6,
+  bảy: 7,
+  bẩy: 7,
+  tám: 8,
+  chín: 9,
+  mười: 10,
+};
+
+const VI_TENS_WORD_RE_PART =
+  "(?:hai|ba|bốn|năm|sáu|bảy|bẩy|tám|chín)\\s+mươi(?:\\s+(?:mốt|một|hai|ba|tư|bốn|lăm|năm|sáu|bảy|bẩy|tám|chín))?";
+const VI_TEENS_WORD_RE_PART =
+  "mười\\s+(?:một|hai|ba|tư|bốn|lăm|năm|sáu|bảy|bẩy|tám|chín)";
+const VI_UNITS_WORD_RE_PART = "(?:mười|một|hai|ba|bốn|năm|sáu|bảy|bẩy|tám|chín)";
+const VI_WORD_COUNT_RE_PART = `(?:${VI_TENS_WORD_RE_PART}|${VI_TEENS_WORD_RE_PART}|${VI_UNITS_WORD_RE_PART})`;
+const VI_COUNT_UNIT_RE_PART = "(?:lần|lượt)";
+
+const VI_COUNT_UNIT_MATCH_RE = new RegExp(
+  [
+    // 1. Parenthesized count + unit: `(2 lần)`, `(2 lượt)`, `(**2** lượt)`, `(hai lần)`, `(mười hai lượt)`
+    `\\(\\s*(?:\\*\\*|__)?(\\d+|${VI_WORD_COUNT_RE_PART})(?:\\*\\*|__)?\\s*(${VI_COUNT_UNIT_RE_PART})(?:\\*\\*|__)?\\s*\\)`,
+    // 2. Parenthesized count immediately followed by unit: `(2) lần`, `(2) lượt`, `(hai) lần`
+    `\\(\\s*(?:\\*\\*|__)?(\\d+|${VI_WORD_COUNT_RE_PART})(?:\\*\\*|__)?\\s*\\)\\s*(?:\\*\\*|__)?(${VI_COUNT_UNIT_RE_PART})(?:\\*\\*|__)?(?![\\p{L}\\p{N}])`,
+    // 3. Plain/bold digit + unit: `2 lần`, `2lần`, `**2** lượt`, `**2 lần**`
+    `(?<![\\p{L}\\p{N}.,])(?:\\*\\*|__)?(\\d+)(?:\\*\\*|__)?\\s*(?:\\*\\*|__)?(${VI_COUNT_UNIT_RE_PART})(?:\\*\\*|__)?(?![\\p{L}\\p{N}])`,
+    // 4. Plain/bold Vietnamese word-number (longest-first compound before unit) + unit: `mười hai lần`, `hai lần`, `**hai** lượt`
+    `(?<![\\p{L}\\p{N}.,])(?:\\*\\*|__)?(${VI_WORD_COUNT_RE_PART})(?:\\*\\*|__)?\\s+(?:\\*\\*|__)?(${VI_COUNT_UNIT_RE_PART})(?:\\*\\*|__)?(?![\\p{L}\\p{N}])`,
+  ].join("|"),
+  "giu"
+);
+
+const MEMORY_HOME_PRACTICE_FREQ_RE =
+  /^\s*(?:\/\s*(?:tuần|ngày|tháng)|mỗi\s+(?:tuần|ngày|tháng)|trong\s+(?:tuần|ngày|tháng)|(?:một|1)\s+(?:tuần|ngày|tháng))/i;
+
+const VI_WEEKDAY_PREFIX_RE = /(?<![\p{L}\p{N}])thứ\s+$/iu;
+const VI_LAN_NUA_SUFFIX_RE = /^\s*nữa(?![\p{L}\p{N}])/iu;
+
+export interface VietnameseCountMatch {
+  n: number;
+  unit: "lần" | "lượt";
+  start: number;
+  end: number;
+  raw: string;
 }
 
-function extractAllIssueCounts(text: string): number[] {
-  const raw = String(text || "");
-  const counts: number[] = [];
-  const re = /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    const n = Number(m[1] ?? m[2]);
-    if (Number.isInteger(n) && n >= 1) {
-      counts.push(n);
-    }
+/**
+ * Shared deterministic parser for Vietnamese count tokens (digits or Vietnamese number words 1..99,
+ * including compounds like `mười hai` -> 12, `hai mươi mốt` -> 21, and optional markdown/parens).
+ */
+export function parseVietnameseCountToken(rawToken: string): number | null {
+  const cleaned = String(rawToken || "")
+    .normalize("NFC")
+    .replace(/[*_`()]/g, " ")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  if (!cleaned) return null;
+
+  if (/^\d+$/.test(cleaned)) {
+    const n = Number(cleaned);
+    return Number.isSafeInteger(n) && n >= 1 ? n : null;
   }
-  return counts;
+
+  const words = cleaned.split(" ");
+  if (words.length === 1) {
+    if (words[0] === "mốt" || words[0] === "tư" || words[0] === "lăm") return null;
+    const val = VI_SINGLE_NUMBER_WORDS[words[0]];
+    return val !== undefined ? val : null;
+  }
+
+  if (words.length === 2 && words[0] === "mười") {
+    const unitWord = words[1];
+    if (unitWord === "mốt" || unitWord === "mười") return null;
+    const unit = VI_SINGLE_NUMBER_WORDS[unitWord];
+    return unit !== undefined && unit >= 1 && unit <= 9 ? 10 + unit : null;
+  }
+
+  if (words.length === 2 && words[1] === "mươi") {
+    const tensWord = words[0];
+    if (
+      tensWord === "một" ||
+      tensWord === "mốt" ||
+      tensWord === "tư" ||
+      tensWord === "lăm" ||
+      tensWord === "mười"
+    ) {
+      return null;
+    }
+    const tens = VI_SINGLE_NUMBER_WORDS[tensWord];
+    return tens !== undefined && tens >= 2 && tens <= 9 ? tens * 10 : null;
+  }
+
+  if (words.length === 3 && words[1] === "mươi") {
+    const tensWord = words[0];
+    const unitWord = words[2];
+    if (
+      tensWord === "một" ||
+      tensWord === "mốt" ||
+      tensWord === "tư" ||
+      tensWord === "lăm" ||
+      tensWord === "mười" ||
+      unitWord === "mười"
+    ) {
+      return null;
+    }
+    const tens = VI_SINGLE_NUMBER_WORDS[tensWord];
+    const unit = VI_SINGLE_NUMBER_WORDS[unitWord];
+    return tens !== undefined && tens >= 2 && tens <= 9 && unit !== undefined && unit >= 1 && unit <= 9
+      ? tens * 10 + unit
+      : null;
+  }
+
+  return null;
+}
+
+export function extractVietnameseCountMatches(
+  text: string,
+  options?: { skipHomePracticeFreq?: boolean; skipLanNua?: boolean }
+): VietnameseCountMatch[] {
+  const nfc = String(text || "").normalize("NFC");
+  if (!nfc.trim()) return [];
+  const matches: VietnameseCountMatch[] = [];
+  const re = new RegExp(VI_COUNT_UNIT_MATCH_RE.source, VI_COUNT_UNIT_MATCH_RE.flags);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(nfc)) !== null) {
+    const rawNumToken = m[1] ?? m[3] ?? m[5] ?? m[7];
+    const rawUnit = String(m[2] ?? m[4] ?? m[6] ?? m[8] ?? "lần").toLowerCase();
+    if (!rawNumToken) continue;
+
+    // Avoid misreading weekday phrases like "thứ hai lần đầu..." as a fault count
+    if (!/^\d+$/.test(rawNumToken.trim())) {
+      const beforeSlice = nfc.slice(Math.max(0, m.index - 12), m.index);
+      if (VI_WEEKDAY_PREFIX_RE.test(beforeSlice)) continue;
+    }
+
+    const n = parseVietnameseCountToken(rawNumToken);
+    if (n === null) continue;
+
+    const unit: "lần" | "lượt" = rawUnit === "lượt" ? "lượt" : "lần";
+    const end = m.index + m[0].length;
+    const afterSlice = nfc.slice(end, end + 32);
+    if (options?.skipHomePracticeFreq && MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) {
+      continue;
+    }
+    if (options?.skipLanNua && unit === "lần" && VI_LAN_NUA_SUFFIX_RE.test(afterSlice)) {
+      continue;
+    }
+    matches.push({ n, unit, start: m.index, end, raw: m[0] });
+  }
+  return matches;
+}
+
+function parseIssueCount(text: string): number | null {
+  const first = extractVietnameseCountMatches(stripMarkdownBold(text), {
+    skipHomePracticeFreq: true,
+    skipLanNua: true,
+  })[0];
+  return first ? first.n : null;
+}
+
+export function extractAllIssueCounts(text: string): number[] {
+  return extractVietnameseCountMatches(stripMarkdownBold(text), {
+    skipHomePracticeFreq: true,
+    skipLanNua: true,
+  }).map((m) => m.n);
 }
 
 const LEGACY_VERBATIM_QUICK_TAG_HEADING_RE =
@@ -1572,8 +1726,8 @@ export function validateAiQuickFixProposal(
     }
   }
 
-  const buildExactCountRegex = (count: number) =>
-    new RegExp(`(?:\\(\\s*${count}\\s*lần\\s*\\)|(?<![\\d.,])\\b${count}\\s*lần\\b)`, "i");
+  const hasExactIssueCount = (text: string, expectedCount: number): boolean =>
+    extractAllIssueCounts(text).includes(expectedCount);
 
   if (lockedItems.length === 1) {
     // v3.9.49: Single recorded issue may be rewritten into natural flowing prose (preferred) OR kept as a bullet.
@@ -1590,12 +1744,13 @@ export function validateAiQuickFixProposal(
         extractAllIssueCounts(line.plainLabel)
       );
       if (locked.count !== null) {
-        const exactCountRe = buildExactCountRegex(locked.count);
-        const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
+        const hasExactCount = matchingLines.some((line) =>
+          hasExactIssueCount(line.plainLabel, locked.count!)
+        );
         const hasWrongNumericCount = allCountsAcrossMatching.some((c) => c !== locked.count);
         const hasExtraLineWithoutExactCount =
           matchingLines.length > 1 &&
-          matchingLines.some((line) => !exactCountRe.test(line.plainLabel));
+          matchingLines.some((line) => !hasExactIssueCount(line.plainLabel, locked.count!));
         if (!hasExactCount || hasWrongNumericCount || hasExtraLineWithoutExactCount) {
           addReject(
             "ALTERED_ISSUE_COUNT",
@@ -1621,8 +1776,7 @@ export function validateAiQuickFixProposal(
       } else {
         const proseCounts = extractAllIssueCounts(improvementsPlain);
         if (locked.count !== null) {
-          const exactCountRe = buildExactCountRegex(locked.count);
-          const hasExactCount = exactCountRe.test(improvementsPlain);
+          const hasExactCount = proseCounts.includes(locked.count);
           const hasWrongNumericCount = proseCounts.some((c) => c !== locked.count);
           if (!hasExactCount || hasWrongNumericCount) {
             addReject(
@@ -1677,12 +1831,13 @@ export function validateAiQuickFixProposal(
       );
 
       if (locked.count !== null) {
-        const exactCountRe = buildExactCountRegex(locked.count);
-        const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
+        const hasExactCount = matchingLines.some((line) =>
+          hasExactIssueCount(line.plainLabel, locked.count!)
+        );
         const hasWrongNumericCount = allCountsAcrossMatching.some((c) => c !== locked.count);
         const hasExtraLineWithoutExactCount =
           matchingLines.length > sameLockedCount &&
-          matchingLines.some((line) => !exactCountRe.test(line.plainLabel));
+          matchingLines.some((line) => !hasExactIssueCount(line.plainLabel, locked.count!));
         if (!hasExactCount || hasWrongNumericCount || hasExtraLineWithoutExactCount) {
           addReject(
             "ALTERED_ISSUE_COUNT",
@@ -1865,7 +2020,7 @@ export interface ValidateMemoryCommentAgainstTodayEvidenceResult {
   codes: string[];
 }
 
-const MEMORY_DISCIPLINE_BLEED_RULES: readonly IssueCategoryRule[] = [
+export const MEMORY_DISCIPLINE_BLEED_RULES: readonly IssueCategoryRule[] = [
   {
     id: "di_muon",
     matchRegex:
@@ -1898,7 +2053,7 @@ const MEMORY_DISCIPLINE_BLEED_RULES: readonly IssueCategoryRule[] = [
   {
     id: "khong_chu_y",
     matchRegex:
-      /(?:mất\s*(?:sự\s+)?tập\s*trung|(?:thiếu|chưa\s+có|không\s+có|giảm|kém)\s*(?:thực\s*sự\s+|thật\s*sự\s+|đủ\s+)?(?:sự\s+|tính\s+)?(?:tập\s*trung|chú\s*ý)|cần\s*nhắc(?:\s*nhở)?\s*(?:để\s+)?(?:tập\s*trung|chú\s*ý)|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|(?:hay\s+|dễ\s+)?(?:bị\s+)?phân\s*tâm|(?:chưa|không|giảm|kém|khó|ít)\s*(?:thực\s*sự\s+|thật\s*sự\s+|thật\s+|đủ\s+|được\s+)?(?:sự\s+|tính\s+)?(?:tập\s*trung|chú\s*ý)|tập\s*trung\s+(?:còn\s+)?chưa\s+(?:cao|tốt|đủ|ổn\s*định|đều))/i,
+      /(?:mất\s*(?:sự\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|(?:thiếu|chưa\s+có|không\s+có|giảm|kém)\s*(?:thực\s*sự\s+|thật\s*sự\s+|đủ\s+)?(?:sự\s+|tính\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|cần\s*nhắc(?:\s*nhở)?\s*(?:để\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|(?:hay\s+|dễ\s+)?(?:bị\s+)?phân\s*tâm|(?:(?:dễ|hay|còn|vẫn)\s+)?(?:bị\s+)?phân\s*tán(?:\s+(?:tư\s*tưởng|chú\s*ý|tập\s*trung|khi|trong))?|(?:chưa|không|khó|ít)\s+(?:(?:có\s+)?thể\s+|dễ\s+|thực\s+sự\s+|thật\s+sự\s+)?(?:duy\s+trì|giữ|đảm\s+bảo|đạt|dành)(?:\s+được)?(?:\s+tốt|\s+ổn\s+định|\s+lâu|\s+đủ|\s+nhiều)?(?:\s+sự|\s+tính|\s+khả\s+năng|\s+mức\s+độ)?\s+(?:tập\s*trung|chú\s*ý|chú\s*tâm)|(?:chưa|không|khó)\s+(?:có\s+)?thể\s+(?:thực\s+sự\s+|thật\s+sự\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|(?:chưa|không|giảm|kém|khó|ít)\s*(?:thực\s*sự\s+|thật\s*sự\s+|thật\s+|đủ\s+|được\s+)?(?:sự\s+|tính\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|(?:(?:sự|khả\s+năng|mức\s+độ|độ|tinh\s+thần)\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)(?:\s+(?:của\s+(?:con|học\s+viên|bé|em)|trong\s+(?:giờ(?:\s+học)?|buổi(?:\s+học)?|lúc\s+học)|khi\s+(?:học|làm\s+bài|thực\s+hành|nghe\s+giảng))){0,2}\s+(?:(?:hôm\s+nay|trong\s+buổi\s+học|của\s+con)\s+)?(?:còn\s+|vẫn\s+|hơi\s+|khá\s+|tương\s+đối\s+)?(?:chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|được\s+)?(?:cao|tốt|đủ|ổn\s*định|đều|lâu|bền|sâu)|không\s+(?:cao|tốt|đủ|ổn\s*định|đều|lâu)|hạn\s*chế|kém|yếu|thấp))/i,
   },
 ];
 
@@ -1941,18 +2096,13 @@ const MEMORY_ABSOLUTE_OVERCLAIM_RULES: ReadonlyArray<{ pattern: RegExp; label: s
 ];
 
 const MEMORY_SPECIFIC_RESOLUTION_CLAIM_RE =
-  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s*(?:sự\s+)?tập\s+trung|chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|thật\s+|có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|không\s+(?:có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|thiếu\s+(?:sự\s+|tính\s+)?(?:tập\s+trung|chú\s+ý)|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm(?:\s+xong)?|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s*(?:sự\s+)?tập\s+trung|chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|thật\s+|có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|không\s+(?:có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý)|thiếu\s+(?:sự\s+|tính\s+)?(?:tập\s+trung|chú\s+ý)|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm(?:\s+xong)?|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
+  /(?:không\s+còn\s+(?:bị\s+|gặp\s+|mắc\s+)?(?:tình\s+trạng\s+|lỗi\s+|biểu\s+hiện\s+)?(?:mất\s*(?:sự\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|(?:chưa|không|khó)\s+(?:(?:có\s+)?thể\s+|dễ\s+)?(?:duy\s+trì|giữ|đảm\s+bảo|đạt|dành)(?:\s+được)?(?:\s+đủ)?(?:\s+sự|\s+tính|\s+khả\s+năng|\s+mức\s+độ)?\s+(?:tập\s*trung|chú\s*ý|chú\s*tâm)|(?:(?:sự|khả\s+năng|mức\s+độ)\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)(?:\s+của\s+con)?\s+(?:còn\s+)?(?:chưa\s+(?:cao|tốt|ổn\s*định)|hạn\s*chế|kém)|(?:chưa|không|khó)\s+(?:có\s+)?thể\s+(?:thực\s+sự\s+|thật\s+sự\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|thật\s+|có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|không\s+(?:có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|thiếu\s+(?:sự\s+|tính\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|phân\s+tán(?:\s+(?:tư\s+tưởng|chú\s+ý|tập\s+trung))?|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm(?:\s+xong)?|hoàn\s+thành)\s+btvn)|đã\s+khắc\s+phục\s+(?:được\s+)?(?:tình\s+trạng\s+|lỗi\s+|hạn\s+chế\s+|nhược\s+điểm\s+)?(?:mất\s*(?:sự\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|(?:chưa|không|khó)\s+(?:(?:có\s+)?thể\s+|dễ\s+)?(?:duy\s+trì|giữ|đảm\s+bảo|đạt|dành)(?:\s+được)?(?:\s+đủ)?(?:\s+sự|\s+tính|\s+khả\s+năng|\s+mức\s+độ)?\s+(?:tập\s*trung|chú\s*ý|chú\s*tâm)|(?:(?:sự|khả\s+năng|mức\s+độ)\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)(?:\s+của\s+con)?\s+(?:còn\s+)?(?:chưa\s+(?:cao|tốt|ổn\s*định)|hạn\s*chế|kém)|(?:chưa|không|khó)\s+(?:có\s+)?thể\s+(?:thực\s+sự\s+|thật\s+sự\s+)?(?:tập\s*trung|chú\s*ý|chú\s*tâm)|chưa\s+(?:thực\s+sự\s+|thật\s+sự\s+|thật\s+|có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|không\s+(?:có\s+)?(?:sự\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|thiếu\s+(?:sự\s+|tính\s+)?(?:tập\s+trung|chú\s+ý|chú\s+tâm)|[sx]ao\s+nhãng|lơ\s+(?:đãng|là)|phân\s+tâm|phân\s+tán(?:\s+(?:tư\s+tưởng|chú\s+ý|tập\s+trung))?|nói\s+chuyện\s+riêng|đi\s+học\s+muộn|đi\s+muộn|làm\s+việc\s+riêng|rời\s+chỗ|chưa\s+(?:làm(?:\s+xong)?|hoàn\s+thành)\s+btvn|(?:ở|từ|của)\s+(?:các\s+)?buổi\s+trước))/i;
 
 const MEMORY_PRIOR_RECALL_MARKER_RE =
   /(?:(?:ở|từ|của|so\s+với|như)\s+(?:các\s+)?buổi\s+(?:trước|học\s+trước|\d+)|buổi\s+(?:trước|học\s+trước|\d+)\s+(?:con\s+)?(?:từng|đã|bị|còn)|lần\s+trước|hôm\s+trước|trước\s+đó\s+con\s+(?:từng|bị|còn))/i;
 
 const MEMORY_GENERIC_PAST_DISCIPLINE_RE =
   /(?:(?:từng|đã)\s+(?:bị\s+(?:thầy\s+)?nhắc(?:\s*nhở)?|mắc\s+lỗi|vi\s+phạm|gặp\s+lỗi\s+(?:nề\s+nếp|kỷ\s+luật))|bị\s+(?:thầy\s+)?nhắc(?:\s*nhở)?\s+(?:về\s+(?:nề\s+nếp|kỷ\s+luật|ý\s+thức)|ở\s+(?:các\s+)?buổi\s+trước|nhiều\s+lần)|lỗi\s+(?:kỷ\s+luật|nề\s+nếp)|vi\s+phạm\s+(?:nề\s+nếp|nội\s+quy|kỷ\s+luật))/i;
-
-const MEMORY_HOME_PRACTICE_FREQ_RE =
-  /^\s*(?:\/\s*(?:tuần|ngày|tháng)|mỗi\s+(?:tuần|ngày|tháng)|trong\s+(?:tuần|ngày)|một\s+(?:tuần|ngày))/i;
-
-const MEMORY_COUNT_MATCH_RE = /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/gi;
 
 const MEMORY_CLAUSE_CONJUNCTION_RE =
   /(?:,|;|\s+(?:và|đồng\s+thời|cũng\s+như|nhưng|tuy\s+nhiên|ngoài\s+ra|bên\s+cạnh\s+đó|hơn\s+nữa)\s+)/gi;
@@ -2024,21 +2174,15 @@ function collectExplicitCountsFromText(
   uncategorizedCounts: Set<number>,
   unnegatedOnly: boolean
 ): void {
-  const nfc = String(text || "").normalize("NFC");
+  const nfc = stripMarkdownBold(String(text || "")).normalize("NFC");
   if (!nfc.trim()) return;
 
   for (const hardSeg of nfc.split(/[\n.!?]+/)) {
     if (!hardSeg.trim()) continue;
-    const matches: Array<{ n: number; start: number; end: number }> = [];
-    const re = new RegExp(MEMORY_COUNT_MATCH_RE.source, MEMORY_COUNT_MATCH_RE.flags);
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(hardSeg)) !== null) {
-      const n = Number(m[1] ?? m[2]);
-      if (!Number.isInteger(n) || n < 1) continue;
-      const afterSlice = hardSeg.slice(m.index + m[0].length, m.index + m[0].length + 28);
-      if (MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) continue;
-      matches.push({ n, start: m.index, end: m.index + m[0].length });
-    }
+    const matches = extractVietnameseCountMatches(hardSeg, {
+      skipHomePracticeFreq: true,
+      skipLanNua: true,
+    });
     for (let idx = 0; idx < matches.length; idx++) {
       const cur = matches[idx];
       const prevEnd = idx > 0 ? matches[idx - 1].end : 0;
@@ -2123,7 +2267,7 @@ export function validateMemoryCommentAgainstTodayEvidence(
   for (const tag of todayQuickTags) {
     const tagLower = tag.toLowerCase();
     if (
-      /mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|chưa\s*(?:thực\s*sự\s+|thật\s*sự\s+)?(?:tập\s*trung|chú\s*ý)|không\s*(?:tập\s*trung|chú\s*ý)|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|phân\s*tâm/i.test(
+      /mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|chưa\s*(?:thực\s*sự\s+|thật\s*sự\s+)?(?:tập\s*trung|chú\s*ý)|không\s*(?:tập\s*trung|chú\s*ý)|[sx]ao\s*nhãng|lơ\s*(?:đãng|là)|phân\s*tâm|phân\s*tán/i.test(
         tagLower
       )
     ) {
@@ -2317,25 +2461,17 @@ export function validateMemoryCommentAgainstTodayEvidence(
     }
   }
 
-  // 3. Check numeric fault counts (`2 lần` / `(2 lần)`) strictly PER CATEGORY across all 3 sections
+  // 3. Check fault counts (digits, Vietnamese word numbers, `lần` / `lượt`) strictly PER CATEGORY across all 3 sections
   const checkSectionCounts = (sectionText: string, isImprovementsSection: boolean) => {
     const nfcSeg = String(sectionText || "").normalize("NFC");
     if (!nfcSeg.trim()) return;
 
     for (const hardSeg of nfcSeg.split(/[\n.!?]+/)) {
       if (!hardSeg.trim()) continue;
-      const matches: Array<{ n: number; start: number; end: number }> = [];
-      const re = new RegExp(MEMORY_COUNT_MATCH_RE.source, MEMORY_COUNT_MATCH_RE.flags);
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(hardSeg)) !== null) {
-        const n = Number(m[1] ?? m[2]);
-        if (!Number.isInteger(n) || n < 1) continue;
-        const afterSlice = hardSeg.slice(m.index + m[0].length, m.index + m[0].length + 28);
-        if (!isImprovementsSection && MEMORY_HOME_PRACTICE_FREQ_RE.test(afterSlice)) {
-          continue;
-        }
-        matches.push({ n, start: m.index, end: m.index + m[0].length });
-      }
+      const matches = extractVietnameseCountMatches(hardSeg, {
+        skipHomePracticeFreq: !isImprovementsSection,
+        skipLanNua: false,
+      });
 
       for (let idx = 0; idx < matches.length; idx++) {
         const cur = matches[idx];
@@ -2356,11 +2492,17 @@ export function validateMemoryCommentAgainstTodayEvidence(
             if (!allowedForCat || !allowedForCat.has(cur.n)) {
               addReject(
                 "MEMORY_PRIOR_COUNT_LEAK",
-                `Nhận xét nêu số lần '${cur.n} lần' cho lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[cat] || cat}' không khớp với dữ liệu quan sát buổi học hôm nay.`
+                `Nhận xét nêu số lần '${cur.n} ${cur.unit}' cho lỗi '${MEMORY_DISCIPLINE_CATEGORY_LABELS[cat] || cat}' không khớp với dữ liệu quan sát buổi học hôm nay.`
               );
               return;
             }
           }
+          continue;
+        }
+
+        // Exempt benign non-disciplinary "một lần nữa" in Strengths / Action Plan (e.g. "kiểm tra bài một lần nữa")
+        const afterCur = hardSeg.slice(cur.end, cur.end + 16);
+        if (!isImprovementsSection && cur.unit === "lần" && VI_LAN_NUA_SUFFIX_RE.test(afterCur)) {
           continue;
         }
 
@@ -2381,7 +2523,7 @@ export function validateMemoryCommentAgainstTodayEvidence(
         if (looksDisciplinaryOrPrior) {
           addReject(
             "MEMORY_PRIOR_COUNT_LEAK",
-            `Nhận xét nêu số lần '${cur.n} lần' không có trong dữ liệu quan sát buổi học hôm nay.`
+            `Nhận xét nêu số lần '${cur.n} ${cur.unit}' không có trong dữ liệu quan sát buổi học hôm nay.`
           );
           return;
         }

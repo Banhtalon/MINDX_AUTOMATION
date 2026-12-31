@@ -251,6 +251,9 @@ function initSchema(db: Database.Database) {
       lmsSubmittedAt TEXT DEFAULT NULL,
       lmsAttachmentsFingerprint TEXT DEFAULT NULL,
       lmsSubmissionStatus TEXT DEFAULT NULL,
+      lmsColumnId TEXT DEFAULT NULL,
+      lmsLessonId TEXT DEFAULT NULL,
+      lessonKind TEXT DEFAULT NULL,
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
@@ -1038,6 +1041,9 @@ function initSchema(db: Database.Database) {
       db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsSubmissionStatus TEXT DEFAULT NULL`);
     }
   } catch {}
+
+  // Explicit, idempotent migration for v3.9.77 homework/checkpoint linkage columns (NO empty catch!)
+  migrateHomeworkSubmissionLinkageColumns(db);
 
   try {
     const clsLogCols = db
@@ -2661,7 +2667,59 @@ export interface HomeworkSubmissionRecord {
   lmsSubmittedAt?: string | null;
   lmsAttachmentsFingerprint?: string | null;
   lmsSubmissionStatus?: string | null;
+  lmsColumnId?: string | null;
+  lmsLessonId?: string | null;
+  lessonKind?: "CHECKPOINT" | "HOMEWORK" | null;
   draftVersion?: number;
+}
+
+export function normalizeHomeworkLessonKind(
+  raw: unknown
+): "CHECKPOINT" | "HOMEWORK" | null {
+  const upper = String(raw ?? "").trim().toUpperCase();
+  if (upper === "CHECKPOINT") return "CHECKPOINT";
+  if (upper === "HOMEWORK") return "HOMEWORK";
+  return null;
+}
+
+/**
+ * Explicit, idempotent migration adding `lmsColumnId`, `lmsLessonId`, and `lessonKind`
+ * to `homework_submissions`. Ignores ONLY `duplicate column name` races and rethrows
+ * any real SQLite/I/O error.
+ */
+export function migrateHomeworkSubmissionLinkageColumns(db: Database.Database): void {
+  const cols = db
+    .prepare(`PRAGMA table_info(homework_submissions)`)
+    .all() as Array<{ name: string }>;
+  if (cols.length === 0) return;
+
+  const existingNames = new Set(cols.map((c) => c.name));
+  const specs: Array<{ name: string; sql: string }> = [
+    {
+      name: "lmsColumnId",
+      sql: `ALTER TABLE homework_submissions ADD COLUMN lmsColumnId TEXT DEFAULT NULL`,
+    },
+    {
+      name: "lmsLessonId",
+      sql: `ALTER TABLE homework_submissions ADD COLUMN lmsLessonId TEXT DEFAULT NULL`,
+    },
+    {
+      name: "lessonKind",
+      sql: `ALTER TABLE homework_submissions ADD COLUMN lessonKind TEXT DEFAULT NULL`,
+    },
+  ];
+
+  for (const spec of specs) {
+    if (existingNames.has(spec.name)) continue;
+    try {
+      db.exec(spec.sql);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (!/duplicate column name/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
 }
 
 export function hasVerifiableLmsVersionMeta(
@@ -2999,7 +3057,7 @@ export const homeworkSubmissionRepo = {
       // Strict ID integrity check: prevent reassigning submissionId to a different student, class, or session
       const existing = db
         .prepare(
-          `SELECT studentId, classId, sessionId, status, contentHash, feedbackHtml, decision, calculatedScore, teacherOverrideScore, criteriaGradesJson, fileHash, parseStatus, lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus FROM homework_submissions WHERE submissionId = ?`
+          `SELECT studentId, classId, sessionId, status, contentHash, feedbackHtml, decision, calculatedScore, teacherOverrideScore, criteriaGradesJson, fileHash, parseStatus, lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus, lmsColumnId, lmsLessonId, lessonKind FROM homework_submissions WHERE submissionId = ?`
         )
         .get(record.submissionId) as
         | {
@@ -3019,6 +3077,9 @@ export const homeworkSubmissionRepo = {
             lmsSubmittedAt: string | null;
             lmsAttachmentsFingerprint: string | null;
             lmsSubmissionStatus: string | null;
+            lmsColumnId: string | null;
+            lmsLessonId: string | null;
+            lessonKind: string | null;
           }
         | undefined;
 
@@ -3034,7 +3095,7 @@ export const homeworkSubmissionRepo = {
         }
       }
 
-      // Preserve existing LMS version snapshot when callers omit these fields (e.g. AI grading / draft edits)
+      // Preserve existing LMS version snapshot & column/lesson linkage when callers omit these fields (e.g. AI grading / draft edits)
       const nextLmsSubmittedCount =
         record.lmsSubmittedCount !== undefined
           ? normalizeLmsSubmittedCount(record.lmsSubmittedCount)
@@ -3051,6 +3112,18 @@ export const homeworkSubmissionRepo = {
         record.lmsSubmissionStatus !== undefined
           ? normalizeLmsSubmissionStatus(record.lmsSubmissionStatus)
           : existing?.lmsSubmissionStatus ?? null;
+      const nextLmsColumnId =
+        record.lmsColumnId !== undefined
+          ? String(record.lmsColumnId ?? "").trim() || null
+          : existing?.lmsColumnId ?? null;
+      const nextLmsLessonId =
+        record.lmsLessonId !== undefined
+          ? String(record.lmsLessonId ?? "").trim() || null
+          : existing?.lmsLessonId ?? null;
+      const nextLessonKind =
+        record.lessonKind !== undefined
+          ? normalizeHomeworkLessonKind(record.lessonKind)
+          : normalizeHomeworkLessonKind(existing?.lessonKind);
 
       const effectiveRecordForHash = {
         ...record,
@@ -3221,6 +3294,7 @@ export const homeworkSubmissionRepo = {
           criteriaGradesJson, calculatedScore, teacherOverrideScore,
           decision, feedbackHtml, contentHash, status, verifiedAt, errorMessage,
           lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus,
+          lmsColumnId, lmsLessonId, lessonKind,
           updatedAt
         )
         VALUES (
@@ -3229,6 +3303,7 @@ export const homeworkSubmissionRepo = {
           @criteriaGradesJson, @calculatedScore, @teacherOverrideScore,
           @decision, @feedbackHtml, @contentHash, @status, @verifiedAt, @errorMessage,
           @lmsSubmittedCount, @lmsSubmittedAt, @lmsAttachmentsFingerprint, @lmsSubmissionStatus,
+          @lmsColumnId, @lmsLessonId, @lessonKind,
           datetime('now', 'localtime')
         )
         ON CONFLICT(submissionId) DO UPDATE SET
@@ -3250,6 +3325,9 @@ export const homeworkSubmissionRepo = {
           lmsSubmittedAt = excluded.lmsSubmittedAt,
           lmsAttachmentsFingerprint = excluded.lmsAttachmentsFingerprint,
           lmsSubmissionStatus = excluded.lmsSubmissionStatus,
+          lmsColumnId = excluded.lmsColumnId,
+          lmsLessonId = excluded.lmsLessonId,
+          lessonKind = excluded.lessonKind,
           updatedAt = datetime('now', 'localtime')
       `);
       const metaStmt = db.prepare(`
@@ -3284,6 +3362,9 @@ export const homeworkSubmissionRepo = {
         lmsSubmittedAt: nextLmsSubmittedAt,
         lmsAttachmentsFingerprint: nextLmsAttachmentsFingerprint,
         lmsSubmissionStatus: nextLmsSubmissionStatus,
+        lmsColumnId: nextLmsColumnId,
+        lmsLessonId: nextLmsLessonId,
+        lessonKind: nextLessonKind,
       });
       metaStmt.run(
         record.submissionId,

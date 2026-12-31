@@ -43,8 +43,10 @@ import {
 import { computeCheckpointDataForSession } from "../checkpoint/checkpoint-history-loader";
 import { resolveCheckpointSessionsForClass } from "../quick-tags";
 import {
+  extractAllIssueCounts,
   extractCheckpointHeaderLine,
   extractPlusIssueLines,
+  extractVietnameseCountMatches,
   inspectSessionCommentQc,
   isLegacyVerbatimQuickTagPlusLine,
   parseThreeBulletComment,
@@ -684,10 +686,118 @@ const FREE_NOTE_NEGATION_BEFORE_RE =
   /(?:^|\s)(?:không\s+hề(?:\s+có(?:\s+biểu\s+hiện)?)?|không\s+bao\s+giờ(?:\s+có)?|không\s+có(?:\s+biểu\s+hiện)?|không\s+còn(?:\s+bị)?|không(?:\s+bị)?|chẳng(?:\s+(?:hề|còn|bao\s+giờ|có))?|chưa\s+(?:từng|bao\s+giờ)(?:\s+(?:bị|có))?|chưa|đã\s+hết|hết|đỡ|bớt)\s*$/i;
 
 function extractExplicitIssueCount(rawText: string): number | null {
-  const m = String(rawText || "").match(/(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/i);
-  if (!m) return null;
-  const n = Number(m[1] ?? m[2]);
+  const counts = extractAllIssueCounts(String(rawText || ""));
+  if (counts.length === 0) return null;
+  const n = counts[0];
   return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+function clampUnbalancedMarkdownDelimiters(
+  raw: string,
+  start: number,
+  end: number
+): { raw: string; start: number; end: number } {
+  let curRaw = raw;
+  let curStart = start;
+  let curEnd = end;
+  for (const delim of ["**", "__"] as const) {
+    const escaped = delim === "**" ? "\\*\\*" : "__";
+    const count = (curRaw.match(new RegExp(escaped, "g")) || []).length;
+    if (count % 2 === 1) {
+      if (curRaw.endsWith(delim)) {
+        curEnd -= delim.length;
+        curRaw = curRaw.slice(0, -delim.length);
+      } else if (curRaw.startsWith(delim)) {
+        curStart += delim.length;
+        curRaw = curRaw.slice(delim.length);
+      }
+    }
+  }
+  return { raw: curRaw, start: curStart, end: curEnd };
+}
+
+function stripVietnameseIssueCounts(text: string): string {
+  const nfc = String(text || "").normalize("NFC");
+  const matches = extractVietnameseCountMatches(nfc, {
+    skipHomePracticeFreq: true,
+    skipLanNua: true,
+  });
+  if (matches.length === 0) return nfc;
+  let out = nfc;
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const m = clampUnbalancedMarkdownDelimiters(
+      matches[i].raw,
+      matches[i].start,
+      matches[i].end
+    );
+    let cutStart = m.start;
+    let cutEnd = m.end;
+    const before = out.slice(0, cutStart);
+    const after = out.slice(cutEnd);
+
+    // Check delimiter parity in `before` so we ONLY touch delimiters/whitespace strictly
+    // inside an open bold span (never pairing a closing `**` of an earlier span with the
+    // opening `**` of a following span).
+    const insideStar = (before.match(/\*\*/g) || []).length % 2 === 1;
+    const insideUnder = (before.match(/__/g) || []).length % 2 === 1;
+
+    const emptyStarBefore = insideStar ? before.match(/\*\*[ \t]*$/) : null;
+    const emptyStarAfter = insideStar ? after.match(/^[ \t]*\*\*/) : null;
+    const emptyUnderBefore = insideUnder ? before.match(/__[ \t]*$/) : null;
+    const emptyUnderAfter = insideUnder ? after.match(/^[ \t]*__/) : null;
+
+    if (emptyStarBefore && emptyStarAfter) {
+      cutStart -= emptyStarBefore[0].length;
+      cutEnd += emptyStarAfter[0].length;
+    } else if (emptyUnderBefore && emptyUnderAfter) {
+      cutStart -= emptyUnderBefore[0].length;
+      cutEnd += emptyUnderAfter[0].length;
+    } else if (
+      ((insideStar && after.startsWith("**")) || (insideUnder && after.startsWith("__"))) &&
+      /[ \t]$/.test(before)
+    ) {
+      cutStart -= before.match(/[ \t]+$/)?.[0].length ?? 0;
+    } else if (
+      ((insideStar && before.endsWith("**")) || (insideUnder && before.endsWith("__"))) &&
+      /^[ \t]/.test(after)
+    ) {
+      cutEnd += after.match(/^[ \t]+/)?.[0].length ?? 0;
+    }
+
+    out = out.slice(0, cutStart) + out.slice(cutEnd);
+  }
+  return out
+    .replace(/(\S)\s{2,}/g, "$1 ")
+    .replace(/\s+([.,;:!?])/g, "$1");
+}
+
+function replaceVietnameseIssueCounts(
+  text: string,
+  expectedCount: number,
+  options: { preferParensOnMismatch?: boolean } = {}
+): { text: string; hadCountMatch: boolean } {
+  const nfc = String(text || "").normalize("NFC");
+  const matches = extractVietnameseCountMatches(nfc, {
+    skipHomePracticeFreq: true,
+    skipLanNua: true,
+  });
+  if (matches.length === 0) return { text: nfc, hadCountMatch: false };
+  let out = nfc;
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const orig = matches[i];
+    if (orig.n === expectedCount) {
+      // Exact count already matches (e.g. `mười hai lần` === 12, `2 lượt` === 2) -> preserve cleanly
+      continue;
+    }
+    const m = clampUnbalancedMarkdownDelimiters(orig.raw, orig.start, orig.end);
+    const isParen = /^\s*\(/.test(m.raw) && /\)\s*$/.test(m.raw);
+    const replacement =
+      isParen || options.preferParensOnMismatch
+        ? `(${expectedCount} lần)`
+        : `${expectedCount} lần`;
+    out = out.slice(0, m.start) + replacement + out.slice(m.end);
+  }
+  return { text: out, hadCountMatch: true };
 }
 
 function matchUnnegatedIssueHintWithCount(
@@ -732,7 +842,14 @@ function matchUnnegatedIssueHintWithCount(
       const colonIdx = afterAll.indexOf(":");
       if (colonIdx !== -1 && colonIdx < cutIdx) {
         const afterColon = afterAll.slice(colonIdx + 1);
-        if (!/^\s*\(?\s*\d+\s*lần\b/i.test(afterColon)) {
+        const colonCountMatches = extractVietnameseCountMatches(afterColon, {
+          skipHomePracticeFreq: true,
+          skipLanNua: true,
+        });
+        const startsWithCountAfterColon =
+          colonCountMatches.length > 0 &&
+          /^\s*$/.test(afterColon.slice(0, colonCountMatches[0].start));
+        if (!startsWithCountAfterColon) {
           cutIdx = colonIdx;
         }
       }
@@ -756,13 +873,15 @@ function matchUnnegatedIssueHintWithCount(
       if (afterCount !== null) {
         extractedCount = afterCount;
       } else {
-        const beforeCountMatch = beforeInClause.match(
-          /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)\s*(?:về\s+|vì\s+|do\s+)?$/i
-        );
-        if (beforeCountMatch) {
-          const n = Number(beforeCountMatch[1] ?? beforeCountMatch[2]);
-          if (Number.isInteger(n) && n >= 1) {
-            extractedCount = n;
+        const beforeMatches = extractVietnameseCountMatches(beforeInClause, {
+          skipHomePracticeFreq: true,
+          skipLanNua: true,
+        });
+        if (beforeMatches.length > 0) {
+          const lastBefore = beforeMatches[beforeMatches.length - 1];
+          const trailingAfterMatch = beforeInClause.slice(lastBefore.end);
+          if (/^\s*(?:về\s+|vì\s+|do\s+)?$/i.test(trailingAfterMatch)) {
+            extractedCount = lastBefore.n;
           }
         }
       }
@@ -1103,12 +1222,11 @@ function bulletMatchesRequiredIssue(bulletLine: string, requiredIssue: string): 
   if (matchedRules.length > 0) {
     return matchedRules.every((r) => r.matchRegex.test(lowerLine));
   }
-  const tokens = requiredIssue
+  const tokens = stripVietnameseIssueCounts(requiredIssue)
     .toLowerCase()
-    .replace(/\(\s*\d+\s*lần\s*\)/gi, "")
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
-    .filter((t) => t.length >= 2 && t !== "lần");
+    .filter((t) => t.length >= 2 && t !== "lần" && t !== "lượt");
   if (tokens.length === 0) return false;
   const lineTokenSet = new Set(
     lowerLine
@@ -1135,39 +1253,28 @@ function issuesReferToSameKind(issueA: string, issueB: string): boolean {
 function enforceCountOnBulletLine(bulletLine: string, requiredIssue: string): string {
   const expectedCount = extractExplicitIssueCount(requiredIssue);
   if (expectedCount === null) {
-    // Strip any hallucinated numeric count on an uncounted issue while preserving leading `  + ` indentation
-    return bulletLine
-      .replace(/\s*\(\s*\d+\s*lần\s*\)/gi, "")
-      .replace(/\s+(?<![\d.,])\b\d+\s*lần\b/gi, "")
-      .replace(/(\S)\s{2,}/g, "$1 ")
-      .replace(/\s+([.,;!?])/g, "$1");
+    // Strip any hallucinated count (digits, word-numbers, `lần` / `lượt`) while preserving leading `  + ` indentation
+    return stripVietnameseIssueCounts(bulletLine);
   }
   const expectedToken = `(${expectedCount} lần)`;
-  const exactParenOrPlainRe = new RegExp(
-    `(?:\\(\\s*${expectedCount}\\s*lần\\s*\\)|(?<![\\d.,])\\b${expectedCount}\\s*lần\\b)`,
-    "i"
-  );
 
   // Count how many distinct issue rules appear on this bullet line (handles legacy combined lines cleanly)
   const matchedRulesOnLine = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(bulletLine));
   if (matchedRulesOnLine.length > 1) {
-    if (exactParenOrPlainRe.test(bulletLine)) return bulletLine;
+    if (extractAllIssueCounts(bulletLine).includes(expectedCount)) return bulletLine;
     return `${bulletLine.replace(/\.$/, "")} ${expectedToken}.`;
   }
 
-  // Single-issue bullet line: enforce exact count deterministically
-  if (/\(\s*\d+\s*lần\s*\)/i.test(bulletLine)) {
-    return bulletLine.replace(/\(\s*\d+\s*lần\s*\)/gi, expectedToken);
+  // Single-issue bullet line: enforce exact count deterministically via shared Vietnamese count parser
+  const replaced = replaceVietnameseIssueCounts(bulletLine, expectedCount, {
+    preferParensOnMismatch: true,
+  });
+  if (replaced.hadCountMatch) {
+    return replaced.text;
   }
-  if (/(?<![\d.,])\b\d+\s*lần\b/i.test(bulletLine)) {
-    return bulletLine.replace(/(?<![\d.,])\b\d+\s*lần\b/gi, (m) => {
-      const n = Number(m.match(/\d+/)?.[0] || 0);
-      return n === expectedCount ? `${expectedCount} lần` : expectedToken;
-    });
-  }
-  if (/(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|vài|một\s+vài|nhiều)\s+lần/i.test(bulletLine)) {
+  if (/(?<![\p{L}\p{N}])(?:vài|một\s+vài|nhiều)\s+(?:lần|lượt)(?![\p{L}\p{N}])/iu.test(bulletLine)) {
     return bulletLine.replace(
-      /\b(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|vài|một\s+vài|nhiều)\s+lần\b/i,
+      /(?<![\p{L}\p{N}])(?:vài|một\s+vài|nhiều)\s+(?:lần|lượt)(?![\p{L}\p{N}])/iu,
       expectedToken
     );
   }
@@ -1197,22 +1304,19 @@ function lowercaseLeadingUnlessAcronym(raw: string): string {
 }
 
 function isBareIssueText(rawBody: string, requiredIssue: string): boolean {
-  const plain = String(rawBody || "")
-    .normalize("NFC")
-    .replace(/^\s*\+\s+/, "")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/\(\s*\d+\s*lần\s*\)/gi, " ")
-    .replace(/(?<![\d.,])\b\d+\s*lần\b/gi, " ")
+  const plain = stripVietnameseIssueCounts(
+    String(rawBody || "")
+      .normalize("NFC")
+      .replace(/^\s*\+\s+/, "")
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+  )
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
   if (!plain) return true;
 
-  const reqPlain = String(requiredIssue || "")
-    .normalize("NFC")
-    .replace(/\(\s*\d+\s*lần\s*\)/gi, " ")
-    .replace(/(?<![\d.,])\b\d+\s*lần\b/gi, " ")
+  const reqPlain = stripVietnameseIssueCounts(String(requiredIssue || "").normalize("NFC"))
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -1287,10 +1391,7 @@ function buildNaturalSingleIssueSentence(requiredIssue: string): string {
         ? `Trong giờ học hôm nay con còn **tự ý rời khỏi chỗ ngồi ${cnt} lần**, cần giữ nề nếp ổn định hơn để tập trung hoàn thành bài.`
         : "Trong giờ học hôm nay con còn **tự ý rời khỏi chỗ ngồi**, cần giữ nề nếp ổn định hơn để tập trung hoàn thành bài.";
     default: {
-      const baseNoCount = cleanReq
-        .replace(/\s*\(\s*\d+\s*lần\s*\)/gi, "")
-        .replace(/\s+(?<![\d.,])\b\d+\s*lần\b/gi, "")
-        .trim();
+      const baseNoCount = stripVietnameseIssueCounts(cleanReq).trim();
       const baseLower = lowercaseLeadingUnlessAcronym(baseNoCount || cleanReq);
       return cnt !== null
         ? `Trong buổi học hôm nay con còn gặp tình trạng **${baseLower} (${cnt} lần)** làm ảnh hưởng đến nhịp thực hành trên lớp.`
@@ -1302,22 +1403,15 @@ function buildNaturalSingleIssueSentence(requiredIssue: string): string {
 function enforceCountOnProseSentence(sentence: string, requiredIssue: string): string {
   const expectedCount = extractExplicitIssueCount(requiredIssue);
   if (expectedCount === null) {
-    return sentence
-      .replace(/\s*\(\s*\d+\s*lần\s*\)/gi, "")
-      .replace(/\s+(?<![\d.,])\b\d+\s*lần\b/gi, "")
-      .replace(/\s{2,}/g, " ")
-      .replace(/\s+([.,;!?])/g, "$1")
-      .trim();
+    return stripVietnameseIssueCounts(sentence).trim();
   }
-  if (/\(\s*\d+\s*lần\s*\)/i.test(sentence)) {
-    return sentence.replace(/\(\s*\d+\s*lần\s*\)/gi, `(${expectedCount} lần)`);
+  const replaced = replaceVietnameseIssueCounts(sentence, expectedCount);
+  if (replaced.hadCountMatch) {
+    return replaced.text;
   }
-  if (/(?<![\d.,])\b\d+\s*lần\b/i.test(sentence)) {
-    return sentence.replace(/(?<![\d.,])\b\d+\s*lần\b/gi, `${expectedCount} lần`);
-  }
-  if (/\b(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|vài|một\s+vài|nhiều)\s+lần\b/i.test(sentence)) {
+  if (/(?<![\p{L}\p{N}])(?:vài|một\s+vài|nhiều)\s+(?:lần|lượt)(?![\p{L}\p{N}])/iu.test(sentence)) {
     return sentence.replace(
-      /\b(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|vài|một\s+vài|nhiều)\s+lần\b/gi,
+      /(?<![\p{L}\p{N}])(?:vài|một\s+vài|nhiều)\s+(?:lần|lượt)(?![\p{L}\p{N}])/giu,
       `${expectedCount} lần`
     );
   }
@@ -1656,8 +1750,8 @@ function extractConstructiveQuickTagBulletProse(
 ): string | null {
   const body = String(bulletBody || "").normalize("NFC").trim();
   if (!body) return null;
-  // Never treat counted `(X lần)` violations as constructive Quick Tags
-  if (/\(\s*\d+\s*lần\s*\)/i.test(body)) return null;
+  // Never treat counted `(X lần)` / `(X lượt)` / word-number violations as constructive Quick Tags
+  if (extractExplicitIssueCount(body) !== null) return null;
   if (!allowedHints || allowedHints.length === 0) return null;
 
   const tagMatch = body.match(CONSTRUCTIVE_TAG_BULLET_START_RE);
@@ -1937,11 +2031,9 @@ export function normalizeCandidImprovementsWithPlusBullets(
       if (validCandidates.length > 0) {
         let chosenIdx = 0;
         if (expectedCount !== null) {
-          const exactRe = new RegExp(
-            `(?:\\(\\s*${expectedCount}\\s*lần\\s*\\)|(?<![\\d.,])\\b${expectedCount}\\s*lần\\b)`,
-            "i"
+          const exactIdx = validCandidates.findIndex((c) =>
+            extractAllIssueCounts(c).includes(expectedCount)
           );
-          const exactIdx = validCandidates.findIndex((c) => exactRe.test(c));
           if (exactIdx !== -1) chosenIdx = exactIdx;
         } else {
           const uncountedIdx = validCandidates.findIndex(
@@ -2145,12 +2237,8 @@ export function normalizeCandidImprovementsWithPlusBullets(
       const expectedCount = extractExplicitIssueCount(requiredIssue);
       let chosenIdx = matchingIndices[0];
       if (expectedCount !== null) {
-        const exactCountRe = new RegExp(
-          `(?:\\(\\s*${expectedCount}\\s*lần\\s*\\)|(?<![\\d.,])\\b${expectedCount}\\s*lần\\b)`,
-          "i"
-        );
         const exactIdx = matchingIndices.find((idx) =>
-          exactCountRe.test(validCandidateBullets[idx])
+          extractAllIssueCounts(validCandidateBullets[idx]).includes(expectedCount)
         );
         if (exactIdx !== undefined) {
           chosenIdx = exactIdx;

@@ -155,13 +155,17 @@ export async function GET(req: Request) {
       }
     }
 
+    const hideStudentName =
+      profile.scope.scopeReason === "UNVERIFIED_ACCOUNT_SCOPE" ||
+      profile.scope.scopeReason === "LEGACY_UNVERIFIED_OWNER";
+
     return NextResponse.json(
       {
         success: true,
         classId: profile.classId,
         student: {
           studentId: profile.studentId,
-          fullName: profile.studentName,
+          fullName: hideStudentName ? "" : profile.studentName,
           isActive: profile.isActive,
         },
         upToSessionNumber: profile.upToSessionNumber,

@@ -66,11 +66,17 @@ import {
 } from "../checkpoint/checkpoint-competency";
 import {
   detectSubstituteFromLmsSlots as _detectSubstituteFromLmsSlots,
+  doesAccountIdentityMatch as _doesAccountIdentityMatch,
+  inspectSubstituteStoreForClass as _inspectSubstituteStoreForClass,
   inspectTeacherVerifiedClassesForClass as _inspectTeacherVerifiedClassesForClass,
   isClassOwnershipUnverifiedForActiveAccount as _isClassOwnershipUnverifiedForActiveAccount,
+  matchesActiveTeacherRecordStrict as _matchesActiveTeacherRecordStrict,
   matchesTeacherIdentifierStrict as _matchesTeacherIdentifierStrict,
   normalizeTeacherUsername as _normalizeTeacherUsername,
+  recordLmsTeacherIdForActiveAccount as _recordLmsTeacherIdForActiveAccount,
   recordLmsVerifiedClassesForActiveAccount as _recordLmsVerifiedClassesForActiveAccount,
+  resolveActiveTeacherAccountIdentity as _resolveActiveTeacherAccountIdentity,
+  revokeAutoVerifiedOwnershipForActiveAccount as _revokeAutoVerifiedOwnershipForActiveAccount,
   upsertAutoDetectedSubstituteClass as _upsertAutoDetectedSubstituteClass,
 } from "../classes/substitute-classes";
 
@@ -1259,6 +1265,8 @@ export interface SyncClassOptions {
   preferLmsVerified?: boolean;
   forcePlaywright?: boolean;
   myScheduledSlotIds?: Set<string> | string[] | null;
+  currentTeacherId?: string;
+  expectedOwnerAccountKey?: string;
 }
 
 export interface SyncClassResult {
@@ -1770,6 +1778,8 @@ export class ClassSyncer {
     preferLmsVerified: boolean;
     sourceLabel?: string;
     myScheduledSlotIds?: Set<string> | string[] | null;
+    currentTeacherId?: string;
+    expectedOwnerAccountKey?: string;
     studentLetters?: any[];
     studentLettersStatus?: SyncStudentLettersStatus;
   }): SyncClassResult {
@@ -2034,75 +2044,275 @@ export class ClassSyncer {
       saveTransaction();
     }
 
-    // Auto-detect substitute class (`Lớp Dạy Thay`) from LMS slot teacher rosters
+    // Auto-detect substitute class (`Lớp Dạy Thay`) & verify LMS class ownership strictly
     try {
+      const expectedOwnerKey = String(params.expectedOwnerAccountKey || "").trim();
+      const activeIdentityNow =
+        typeof _resolveActiveTeacherAccountIdentity === "function"
+          ? _resolveActiveTeacherAccountIdentity()
+          : null;
+      const ownerChangedMidSync = Boolean(
+        expectedOwnerKey &&
+          activeIdentityNow &&
+          typeof _doesAccountIdentityMatch === "function" &&
+          !_doesAccountIdentityMatch(activeIdentityNow, expectedOwnerKey, [
+            expectedOwnerKey,
+          ])
+      );
+
       if (
+        !ownerChangedMidSync &&
         classByIdGqlData &&
         typeof _detectSubstituteFromLmsSlots === "function" &&
         typeof _upsertAutoDetectedSubstituteClass === "function"
       ) {
-        const currentTeacherUsername =
+        const subInfo =
+          typeof _inspectSubstituteStoreForClass === "function"
+            ? _inspectSubstituteStoreForClass(classCode)
+            : null;
+        const verifiedInfo =
+          typeof _inspectTeacherVerifiedClassesForClass === "function"
+            ? _inspectTeacherVerifiedClassesForClass(classCode)
+            : null;
+        const ownershipBefore =
+          typeof _isClassOwnershipUnverifiedForActiveAccount === "function"
+            ? _isClassOwnershipUnverifiedForActiveAccount(classCode)
+            : { unverified: false };
+        const hasMultiAccountOrConflictContext = Boolean(
+          subInfo?.hasAnyOtherAccountInSubstituteStore ||
+            subInfo?.hasOtherAccountEntryForClass ||
+            verifiedInfo?.hasAnyOtherAccountInVerifiedStore ||
+            ownershipBefore.unverified
+        );
+
+        const rawTeacherEnv = String(
           process.env.LMS_USERNAME ||
-          process.env.MINDX_USERNAME ||
-          config.lmsUsername ||
+            process.env.MINDX_USERNAME ||
+            config.lmsUsername ||
+            ""
+        ).trim();
+        const currentTeacherEmail =
+          activeIdentityNow?.email ||
+          (rawTeacherEnv.includes("@") ? rawTeacherEnv.toLowerCase() : "");
+        const currentTeacherUsername =
+          currentTeacherEmail ||
+          rawTeacherEnv ||
+          activeIdentityNow?.username ||
           "";
+        // Strictly LMS `teacher.id` (NEVER account/Firebase `userId`)
+        const explicitCurrentTeacherId = String(params.currentTeacherId || "").trim();
+        const currentTeacherIds = Array.from(
+          new Set([
+            ...(explicitCurrentTeacherId ? [explicitCurrentTeacherId] : []),
+            ...(verifiedInfo?.activeLmsTeacherIds || []),
+          ])
+        );
+        const otherAccountTeacherIds = verifiedInfo?.otherAccountLmsTeacherIds || [];
+        const otherAccountTeacherIdSet = new Set(otherAccountTeacherIds);
+
+        if (
+          explicitCurrentTeacherId &&
+          typeof _recordLmsTeacherIdForActiveAccount === "function"
+        ) {
+          _recordLmsTeacherIdForActiveAccount(explicitCurrentTeacherId, {
+            ...(expectedOwnerKey ? { expectedOwnerKey } : {}),
+          });
+        }
+
+        const extractCandidateFields = (rawEntry: any) => {
+          const tObj =
+            rawEntry?.teacher && typeof rawEntry.teacher === "object"
+              ? rawEntry.teacher
+              : rawEntry;
+          return {
+            candidateTeacherId: String(
+              tObj?.id ?? tObj?._id ?? rawEntry?.teacherId ?? ""
+            ).trim(),
+            candidateEmail: String(tObj?.email ?? rawEntry?.email ?? "").trim(),
+            candidateUsername: String(
+              tObj?.username ?? rawEntry?.username ?? ""
+            ).trim(),
+          };
+        };
+
+        // Enrich `lmsTeacherIds` when an LMS teacher entry matches the active account by strong full email
+        const recordMatchedTeacherIdIfStrongEmail = (rawEntry: any) => {
+          if (!currentTeacherEmail) return;
+          const f = extractCandidateFields(rawEntry);
+          if (
+            !f.candidateTeacherId ||
+            otherAccountTeacherIdSet.has(f.candidateTeacherId) ||
+            (explicitCurrentTeacherId &&
+              f.candidateTeacherId !== explicitCurrentTeacherId)
+          ) {
+            return;
+          }
+          const candEmailLower = f.candidateEmail.toLowerCase();
+          const candUserLower = f.candidateUsername.toLowerCase();
+          const candFullEmail = candEmailLower.includes("@")
+            ? candEmailLower
+            : candUserLower.includes("@")
+              ? candUserLower
+              : "";
+          if (candFullEmail && candFullEmail === currentTeacherEmail) {
+            if (!currentTeacherIds.includes(f.candidateTeacherId)) {
+              currentTeacherIds.push(f.candidateTeacherId);
+            }
+            if (typeof _recordLmsTeacherIdForActiveAccount === "function") {
+              _recordLmsTeacherIdForActiveAccount(f.candidateTeacherId, {
+                ...(expectedOwnerKey ? { expectedOwnerKey } : {}),
+              });
+            }
+          }
+        };
+
+        if (Array.isArray(classByIdGqlData?.teachers)) {
+          for (const t of classByIdGqlData.teachers) {
+            if (t && typeof t === "object" && t.isActive !== false) {
+              recordMatchedTeacherIdIfStrongEmail(t);
+            }
+          }
+        }
+        if (Array.isArray(classByIdGqlData?.slots)) {
+          for (const slot of classByIdGqlData.slots) {
+            if (Array.isArray(slot?.teacherAttendance)) {
+              for (const ta of slot.teacherAttendance) {
+                recordMatchedTeacherIdIfStrongEmail(ta);
+              }
+            }
+            if (Array.isArray(slot?.teachers)) {
+              for (const st of slot.teachers) {
+                if (st && typeof st === "object" && st.isActive !== false) {
+                  recordMatchedTeacherIdIfStrongEmail(st);
+                }
+              }
+            }
+          }
+        }
+
+        // Single-teacher machine without a resolved API `teacher.id` (e.g. Playwright fallback
+        // on real GetClassById payloads that carry `{ id, fullName, username }` without `email`)
+        // still preserves all 3 strong conflict checks while allowing bare-username fallback.
+        const allowSingleTeacherBareUsernameFallback =
+          !hasMultiAccountOrConflictContext &&
+          currentTeacherIds.length === 0 &&
+          otherAccountTeacherIds.length === 0;
+        const strictTeacherIdMatch = !allowSingleTeacherBareUsernameFallback;
+
         const detection = _detectSubstituteFromLmsSlots({
           slots: classByIdGqlData?.slots,
           classTeachers: classByIdGqlData?.teachers,
           currentTeacherUsername,
+          currentTeacherEmail: currentTeacherEmail || undefined,
+          currentTeacherId: explicitCurrentTeacherId || undefined,
+          currentTeacherIds,
+          otherAccountTeacherIds,
+          hasMultiAccountOrConflictContext,
+          strictTeacherIdMatch,
           ...(params.myScheduledSlotIds !== undefined
             ? { myScheduledSlotIds: params.myScheduledSlotIds }
             : {}),
           classStatus: classByIdGqlData?.status,
         });
 
-        // Confirm whether LMS actually lists the active teacher in slots, scheduled slots,
-        // or active class teachers (comparing full lowercase email whenever both sides carry `@`).
-        const matchesActiveTeacher = (candidateRaw: unknown): boolean => {
-          if (typeof _matchesTeacherIdentifierStrict === "function") {
-            return _matchesTeacherIdentifierStrict(candidateRaw, currentTeacherUsername);
+        const matchesActiveTeacherStrict = (
+          rawEntry: any,
+          rejectUnmatchedId = strictTeacherIdMatch
+        ): boolean => {
+          const f = extractCandidateFields(rawEntry);
+          if (typeof _matchesActiveTeacherRecordStrict === "function") {
+            return _matchesActiveTeacherRecordStrict({
+              candidateTeacherId: f.candidateTeacherId,
+              candidateEmail: f.candidateEmail,
+              candidateUsername: f.candidateUsername,
+              currentTeacherId: explicitCurrentTeacherId || undefined,
+              currentTeacherIds,
+              currentEmail: currentTeacherEmail || undefined,
+              currentUsername: currentTeacherUsername,
+              otherAccountTeacherIds,
+              hasMultiAccountOrConflictContext,
+              rejectBareUsernameWhenCandidateHasUnmatchedId: rejectUnmatchedId,
+            });
           }
-          const curRaw = String(currentTeacherUsername || "").trim().toLowerCase();
-          const candRaw = String(candidateRaw || "").trim().toLowerCase();
-          if (!curRaw || !candRaw) return false;
-          if (curRaw.includes("@") && candRaw.includes("@")) return curRaw === candRaw;
-          const curNorm =
-            typeof _normalizeTeacherUsername === "function"
-              ? _normalizeTeacherUsername(curRaw)
-              : "";
-          const candNorm =
-            typeof _normalizeTeacherUsername === "function"
-              ? _normalizeTeacherUsername(candRaw)
-              : "";
-          return Boolean(curNorm && candNorm && curNorm === candNorm);
+          if (typeof _matchesTeacherIdentifierStrict === "function") {
+            return (
+              _matchesTeacherIdentifierStrict(
+                f.candidateEmail,
+                currentTeacherUsername
+              ) ||
+              _matchesTeacherIdentifierStrict(
+                f.candidateUsername,
+                currentTeacherUsername
+              )
+            );
+          }
+          return false;
         };
-        const isListedInActiveClassTeachers = Boolean(
-          Array.isArray(classByIdGqlData?.teachers) &&
-            classByIdGqlData.teachers.some((t: any) => {
-              if (!t || typeof t !== "object" || t.isActive === false) return false;
-              const tObj = t.teacher && typeof t.teacher === "object" ? t.teacher : t;
-              return (
-                matchesActiveTeacher(tObj?.email ?? t?.email) ||
-                matchesActiveTeacher(tObj?.username ?? t?.username)
-              );
-            })
+
+        const activeClassTeachers = Array.isArray(classByIdGqlData?.teachers)
+          ? classByIdGqlData.teachers.filter(
+              (t: any) => t && typeof t === "object" && t.isActive !== false
+            )
+          : [];
+        const isListedInActiveClassTeachers = activeClassTeachers.some((t: any) =>
+          matchesActiveTeacherStrict(t, strictTeacherIdMatch)
         );
         const isLmsConfirmedForActiveTeacher =
           detection.mySessionCount > 0 ||
           detection.myScheduledSessions.length > 0 ||
           isListedInActiveClassTeachers;
 
-        // NEVER persist `MAIN` via auto-detect when LMS did NOT confirm the active teacher
-        // on this class (blocks unowned-class ownership escalation via empty-schedule sync).
-        if (detection.role !== "MAIN" || isLmsConfirmedForActiveTeacher) {
-          _upsertAutoDetectedSubstituteClass(classCode, detection);
-        }
+        const hasLmsTeacherOrSlotEvidence =
+          activeClassTeachers.length > 0 ||
+          detection.totalTeacherAnnotatedSessions > 0 ||
+          (params.myScheduledSlotIds !== undefined &&
+            params.myScheduledSlotIds !== null);
 
-        if (
-          isLmsConfirmedForActiveTeacher &&
-          typeof _recordLmsVerifiedClassesForActiveAccount === "function"
-        ) {
-          _recordLmsVerifiedClassesForActiveAccount([classCode], { mode: "merge" });
+        if (isLmsConfirmedForActiveTeacher) {
+          _upsertAutoDetectedSubstituteClass(classCode, detection, {
+            verificationTier: "STRONG_V2",
+            ...(expectedOwnerKey ? { expectedOwnerKey } : {}),
+          });
+          if (typeof _recordLmsVerifiedClassesForActiveAccount === "function") {
+            _recordLmsVerifiedClassesForActiveAccount([classCode], {
+              mode: "merge",
+              ...(expectedOwnerKey ? { expectedOwnerKey } : {}),
+            });
+          }
+        } else if (hasLmsTeacherOrSlotEvidence) {
+          // On a single-teacher machine with unknown `currentTeacherId`, avoid revoking
+          // an already-verified own class merely because `teacherByUserId` wasn't available
+          // during Playwright fallback when bare username still matches with zero conflicts.
+          const isSingleTeacherUnresolvedBareUsername =
+            !hasMultiAccountOrConflictContext &&
+            currentTeacherIds.length === 0 &&
+            otherAccountTeacherIds.length === 0 &&
+            (activeClassTeachers.some((t: any) => matchesActiveTeacherStrict(t, false)) ||
+              (Array.isArray(classByIdGqlData?.slots) &&
+                classByIdGqlData.slots.some(
+                  (slot: any) =>
+                    (Array.isArray(slot?.teacherAttendance) &&
+                      slot.teacherAttendance.some((ta: any) =>
+                        matchesActiveTeacherStrict(ta, false)
+                      )) ||
+                    (Array.isArray(slot?.teachers) &&
+                      slot.teachers.some(
+                        (st: any) =>
+                          st &&
+                          typeof st === "object" &&
+                          st.isActive !== false &&
+                          matchesActiveTeacherStrict(st, false)
+                      ))
+                )));
+
+          if (
+            !isSingleTeacherUnresolvedBareUsername &&
+            typeof _revokeAutoVerifiedOwnershipForActiveAccount === "function"
+          ) {
+            _revokeAutoVerifiedOwnershipForActiveAccount(classCode, {
+              ...(expectedOwnerKey ? { expectedOwnerKey } : {}),
+            });
+          }
         }
       }
     } catch {
@@ -2137,7 +2347,8 @@ export class ClassSyncer {
   private static async syncClassViaApi(
     classCode: string,
     options: SyncClassOptions | undefined,
-    jobId: string
+    jobId: string,
+    startedOwnerKey?: string
   ): Promise<SyncClassResult> {
     safeEnsureQueueNotStoppedSync();
     const classId = classCode;
@@ -2212,6 +2423,7 @@ export class ClassSyncer {
 
     let myScheduledSlotIds: Set<string> | string[] | null | undefined =
       options?.myScheduledSlotIds;
+    let currentTeacherId = String(options?.currentTeacherId || "").trim();
     if (
       myScheduledSlotIds === undefined &&
       typeof _lmsHttpClient?.fetchMyTeacherScheduleSlotMap === "function"
@@ -2225,6 +2437,23 @@ export class ClassSyncer {
       if (schedMap) {
         myScheduledSlotIds =
           schedMap.slotIdsByClassCode.get(classCode) ?? new Set<string>();
+        if (!currentTeacherId && schedMap.teacherId) {
+          currentTeacherId = String(schedMap.teacherId).trim();
+        }
+      }
+    }
+    if (
+      !currentTeacherId &&
+      typeof _lmsHttpClient?.getTeacherProfileByCurrentToken === "function"
+    ) {
+      const teacherProfile = await _lmsHttpClient
+        .getTeacherProfileByCurrentToken("TEACHER", { noPlaywrightBootstrap: true })
+        .catch((err) => {
+          if (safeIsQueueStoppedErrorSync(err)) throw err;
+          return null;
+        });
+      if (teacherProfile?.id) {
+        currentTeacherId = String(teacherProfile.id).trim();
       }
     }
 
@@ -2278,6 +2507,8 @@ export class ClassSyncer {
       preferLmsVerified,
       sourceLabel: "API thuần",
       myScheduledSlotIds,
+      ...(currentTeacherId ? { currentTeacherId } : {}),
+      ...(startedOwnerKey ? { expectedOwnerAccountKey: startedOwnerKey } : {}),
       ...(studentLetters !== undefined ? { studentLetters } : {}),
       studentLettersStatus,
     });
@@ -2294,6 +2525,11 @@ export class ClassSyncer {
     const classCode = rawClassCode.trim().toUpperCase();
     const shouldSyncCompletion = options?.syncLmsCompletionStatus !== false;
     const preferLmsVerified = options?.preferLmsVerified ?? Boolean(options?.forceFreshDrawer);
+    const startedOwnerKey =
+      String(options?.expectedOwnerAccountKey || "").trim() ||
+      (typeof _resolveActiveTeacherAccountIdentity === "function"
+        ? _resolveActiveTeacherAccountIdentity().ownerKey
+        : undefined);
     const jobId = `sync_${classCode}_${Date.now()}`;
     jobLogRepo.add({
       jobId,
@@ -2304,7 +2540,7 @@ export class ClassSyncer {
 
     if (safeIsLmsApiReadEnabled({ forcePlaywright: options?.forcePlaywright })) {
       try {
-        return await this.syncClassViaApi(classCode, options, jobId);
+        return await this.syncClassViaApi(classCode, options, jobId, startedOwnerKey);
       } catch (apiErr: any) {
         const rawApiErrMsg = apiErr instanceof Error ? apiErr.message : String(apiErr || "");
         const isIdentityGuardErr =
@@ -2626,6 +2862,19 @@ export class ClassSyncer {
       });
       latestActiveSessionId = enrichedSchedule.latestActiveSessionId;
 
+      let pwCurrentTeacherId = String(options?.currentTeacherId || "").trim();
+      if (
+        !pwCurrentTeacherId &&
+        typeof _lmsHttpClient?.getTeacherProfileByCurrentToken === "function"
+      ) {
+        const teacherProfile = await _lmsHttpClient
+          .getTeacherProfileByCurrentToken("TEACHER", { noPlaywrightBootstrap: true })
+          .catch(() => null);
+        if (teacherProfile?.id) {
+          pwCurrentTeacherId = String(teacherProfile.id).trim();
+        }
+      }
+
       return this.persistSyncedClassData({
         jobId,
         classId,
@@ -2638,6 +2887,8 @@ export class ClassSyncer {
         shouldSyncCompletion,
         preferLmsVerified,
         myScheduledSlotIds: options?.myScheduledSlotIds,
+        ...(pwCurrentTeacherId ? { currentTeacherId: pwCurrentTeacherId } : {}),
+        ...(startedOwnerKey ? { expectedOwnerAccountKey: startedOwnerKey } : {}),
       });
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -5088,6 +5339,7 @@ export class ClassSyncer {
     jobId: string;
     sourceLabel?: string;
     rawLmsConfirmedClassCodes?: string[];
+    expectedOwnerAccountKey?: string;
   }): {
     success: boolean;
     classes: RunningClassItem[];
@@ -5101,6 +5353,7 @@ export class ClassSyncer {
       jobId,
       sourceLabel,
       rawLmsConfirmedClassCodes,
+      expectedOwnerAccountKey,
     } = params;
 
     // Capture LMS-verified class codes STRICTLY BEFORE merging previously-synced SQLite classes,
@@ -5195,14 +5448,33 @@ export class ClassSyncer {
         c.status !== "Finished" ||
         !isFinishedClassSupersededByRunningSuccessor(c.classCode, activeRunningCodeSet)
     );
-    const shouldPersist = persistToConfig !== false;
+    const cleanExpectedOwnerKey = String(expectedOwnerAccountKey || "").trim();
+    const activeIdentityNow =
+      typeof _resolveActiveTeacherAccountIdentity === "function"
+        ? _resolveActiveTeacherAccountIdentity()
+        : null;
+    const ownerChangedMidScan = Boolean(
+      cleanExpectedOwnerKey &&
+        activeIdentityNow &&
+        typeof _doesAccountIdentityMatch === "function" &&
+        !_doesAccountIdentityMatch(activeIdentityNow, cleanExpectedOwnerKey, [
+          cleanExpectedOwnerKey,
+        ])
+    );
+
+    const shouldPersist = persistToConfig !== false && !ownerChangedMidScan;
     if (shouldPersist) {
       saveRunningClasses(runningList);
       if (typeof _recordLmsVerifiedClassesForActiveAccount === "function") {
         try {
           _recordLmsVerifiedClassesForActiveAccount(
             lmsVerifiedClassCodesBeforeSqliteMerge,
-            { mode: "replace" }
+            {
+              mode: "replace",
+              ...(cleanExpectedOwnerKey
+                ? { expectedOwnerKey: cleanExpectedOwnerKey }
+                : {}),
+            }
           );
         } catch {}
       }
@@ -5237,13 +5509,20 @@ export class ClassSyncer {
       persistToConfig?: boolean;
       includeFinishedDays?: number;
       forcePlaywright?: boolean;
+      expectedOwnerAccountKey?: string;
     } | undefined,
-    jobId: string
+    jobId: string,
+    startedOwnerKey?: string
   ): Promise<{
     success: boolean;
     classes: RunningClassItem[];
   }> {
     safeEnsureQueueNotStoppedSync();
+    const effectiveOwnerKey =
+      String(startedOwnerKey || options?.expectedOwnerAccountKey || "").trim() ||
+      (typeof _resolveActiveTeacherAccountIdentity === "function"
+        ? _resolveActiveTeacherAccountIdentity().ownerKey
+        : undefined);
     const collectedMap = new Map<string, RunningClassItem>();
     const rawLmsConfirmedClassCodes = new Set<string>();
     const discoveredLmsClassIds: Record<string, string> = {};
@@ -5397,6 +5676,7 @@ export class ClassSyncer {
       jobId,
       sourceLabel: "API thuần",
       rawLmsConfirmedClassCodes: Array.from(rawLmsConfirmedClassCodes),
+      ...(effectiveOwnerKey ? { expectedOwnerAccountKey: effectiveOwnerKey } : {}),
     });
   }
 
@@ -5408,11 +5688,17 @@ export class ClassSyncer {
     persistToConfig?: boolean;
     includeFinishedDays?: number;
     forcePlaywright?: boolean;
+    expectedOwnerAccountKey?: string;
   }): Promise<{
     success: boolean;
     classes: RunningClassItem[];
     error?: string;
   }> {
+    const startedOwnerKey =
+      String(options?.expectedOwnerAccountKey || "").trim() ||
+      (typeof _resolveActiveTeacherAccountIdentity === "function"
+        ? _resolveActiveTeacherAccountIdentity().ownerKey
+        : undefined);
     const jobId = `fetch_running_classes_${Date.now()}`;
     jobLogRepo.add({
       jobId,
@@ -5423,7 +5709,7 @@ export class ClassSyncer {
 
     if (safeIsLmsApiReadEnabled({ forcePlaywright: options?.forcePlaywright })) {
       try {
-        return await this.fetchRunningClassesViaApi(options, jobId);
+        return await this.fetchRunningClassesViaApi(options, jobId, startedOwnerKey);
       } catch (apiErr: any) {
         if (
           safeIsQueueStoppedErrorSync(apiErr) ||
@@ -6172,6 +6458,7 @@ export class ClassSyncer {
         persistToConfig: options?.persistToConfig,
         jobId,
         rawLmsConfirmedClassCodes: Array.from(rawLmsConfirmedClassCodes),
+        ...(startedOwnerKey ? { expectedOwnerAccountKey: startedOwnerKey } : {}),
       });
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);
